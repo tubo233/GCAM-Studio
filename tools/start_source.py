@@ -26,8 +26,8 @@ _JOB_HANDLE = None  # Kept open until the launcher process exits; never inherite
 R_PACKAGES = ('pkgload', 'dplyr', 'tidyr', 'readr', 'data.table', 'stringr', 'xml2', 'assertthat')
 PROBE = '''import importlib.metadata as m, sys, struct, re
 assert sys.version_info >= (3,11) and struct.calcsize('P') == 8
-import uvicorn, fastapi, pandas, lxml, openpyxl, pydantic, multipart
-for package, minimum in [('fastapi',(0,115)),('uvicorn',(0,30)),('pydantic',(2,7)),('python-multipart',(0,0,9)),('pandas',(2,2)),('lxml',(5,0)),('openpyxl',(3,1))]:
+import uvicorn, fastapi, pandas, lxml, openpyxl, pydantic, multipart, httpx, docx
+for package, minimum in [('fastapi',(0,115)),('uvicorn',(0,30)),('pydantic',(2,7)),('python-multipart',(0,0,9)),('pandas',(2,2)),('lxml',(5,0)),('openpyxl',(3,1)),('httpx',(0,27)),('python-docx',(1,1))]:
     version=tuple(int(x) for x in re.match(r'([0-9.]+)',m.version(package))[1].split('.'))
     assert version >= minimum, package
 '''

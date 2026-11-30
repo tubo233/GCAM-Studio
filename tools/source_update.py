@@ -15,6 +15,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -127,7 +128,7 @@ def fetch(url: str, *, limit: int = 1024 * 1024, timeout: int = 15) -> bytes:
         try:
             # Explicit proxy selection must not inherit NO_PROXY=*.
             os.environ['NO_PROXY'] = os.environ['no_proxy'] = 'localhost,127.0.0.1'
-            with opener.open(req, timeout=timeout) as response:
+            with opener.open(req, timeout=min(timeout, 8) if proxy else timeout) as response:
                 chunks, length, started = [], 0, time.monotonic()
                 while True:
                     block = getattr(response, 'read1', response.read)(min(65536, limit + 1 - length))
@@ -151,7 +152,9 @@ def fetch(url: str, *, limit: int = 1024 * 1024, timeout: int = 15) -> bytes:
         try:
             return request(PROXY)
         except (OSError, TimeoutError) as exc:
-            print(f'[更新] 本地代理连接失败 {attempt}/3：{type(exc).__name__}', flush=True)
+            host = urlsplit(url).hostname
+            reason = getattr(exc, 'reason', exc)
+            print(f'[更新] {host} 经本地代理连接失败 {attempt}/3：{reason}', flush=True)
     print('[更新] 代理连续失败三次，改为直连。', flush=True)
     return request('')
 
@@ -301,16 +304,28 @@ def recover(root: Path) -> None:
                 raise RecoveryError(f'更新恢复失败，备份位于 {path.parent}：{exc}') from exc
 
 
+def recorded_program_files(root: Path, *, verify: bool) -> set[str]:
+    recorded = read_state(root).get('files', {})
+    if not isinstance(recorded, dict):
+        raise ValueError('本地源码清单无效。请备份当前目录后使用官方源码覆盖包更新。')
+    names = {name for name in recorded if program_file(name)}
+    if verify:
+        modified = []
+        for name in sorted(names):
+            target = target_path(root, name)
+            if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != recorded[name]:
+                modified.append(name)
+        if modified:
+            sample = '、'.join(modified[:3])
+            raise ValueError(f'本地程序文件已修改或删除（{len(modified)} 个），已保留：{sample}。'
+                             '请备份本地版本，再使用官方源码覆盖包更新。')
+    return names
+
+
 def install(root: Path, stage: Path, commit: str, transaction: Path) -> None:
     names = validate_candidate(stage)
     old_git = prepare_git(root, commit, names)
-    recorded = read_state(root).get('files', {})
-    old_names = {name for name in recorded if program_file(name)}
-    if not old_git:
-        for name in sorted(old_names):
-            target = target_path(root, name)
-            if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != recorded[name]:
-                raise ValueError(f'本地程序文件已修改或删除，已保留：{name}。请先备份并恢复原文件再更新。')
+    old_names = recorded_program_files(root, verify=not old_git)
     if old_git:
         old_names |= {name for name in git(root, 'ls-files', '-z').stdout.split('\x00') if program_file(name)}
     try:
@@ -377,6 +392,8 @@ def confirm_update(message: str) -> bool:
 
 def check_updates(root: Path, confirm=None) -> bool:
     try:
+        if not git_root(root):
+            recorded_program_files(root, verify=True)
         print(f'[更新] 正在检查 GitHub {REPOSITORY} / {BRANCH}…', flush=True)
         head = json.loads(fetch(f'https://api.github.com/repos/{REPOSITORY}/commits/{BRANCH}'))
         commit = head['sha']

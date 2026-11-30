@@ -9,6 +9,7 @@ import {
   SlidersOutlined,
   ApartmentOutlined,
   ExperimentOutlined,
+  MessageOutlined,
 } from '@ant-design/icons'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useProfiles } from '../context/ProfileContext'
@@ -60,7 +61,7 @@ export default function AppLayout() {
   const currentStep = stepForPath(loc.pathname)
   const selectedKey =
     (currentStep ? WORKFLOW_STEPS.find((s) => s.step === currentStep)?.key : null) ||
-    (loc.pathname.startsWith('/settings') ? '/settings' : '/')
+    (['/chat', '/settings'].includes(loc.pathname) ? loc.pathname : '/')
 
   const menuItems: any[] = [
     { key: '/', icon: <DashboardOutlined />, label: '工作台总览' },
@@ -87,6 +88,7 @@ export default function AppLayout() {
   ]
 
   if (localConsole) {
+    menuItems.push({ key: '/chat', icon: <MessageOutlined />, label: '数据对话' })
     menuItems.push({
       type: 'group',
       label: '系统',
@@ -123,7 +125,7 @@ export default function AppLayout() {
         <div style={{ padding: '18px 18px 10px', color: '#fff' }}>
           <div style={{ fontSize: 17, fontWeight: 700, letterSpacing: 0.2 }}>GCAM-China Studio</div>
           <div style={{ fontSize: 11, color: '#8ba3c7', marginTop: 4 }}>
-            情景与数据工作台 · v{health?.version || '0.1.4'}
+            情景与数据工作台 · v{health?.version || '0.1.5'}
           </div>
         </div>
         <Menu

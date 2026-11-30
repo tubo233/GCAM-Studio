@@ -27,6 +27,11 @@ class AppSettings(BaseModel):
     data_dir: str = os.environ.get("GCAM_STUDIO_DATA_DIR", str(HOME / "data"))
     rscript: str = ""
     java: str = ""
+    llm_base_url: str = ""
+    llm_model: str = ""
+    llm_temperature: float = Field(default=0.2, ge=0, le=2)
+    llm_max_tool_rounds: int = Field(default=4, ge=1, le=8)
+    llm_max_rows: int = Field(default=80, ge=20, le=200)
     max_builds: int = 3
     max_runs_kept: int = 20
     theme: str = "light"
@@ -270,3 +275,11 @@ def alias_path(path: str | Path) -> Path:
     if any(ord(ch) > 127 for ch in str(p)):
         raise RuntimeError(f"工具输入文件需要英文路径：{p}。请将该文件放入模型或 Studio 数据目录。")
     return p
+
+
+def chat_template_file() -> Path:
+    return PATHS.data / "chat" / "template.txt"
+
+
+def llm_api_key() -> str:
+    return os.environ.get("GCAM_STUDIO_LLM_API_KEY", "").strip()

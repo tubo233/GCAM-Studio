@@ -1,6 +1,6 @@
 {
   "name": "gcam-china-studio",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "GCAM-China Studio - scenario and data workbench for GCAM-China v8",
   "main": "desktop/main.js",

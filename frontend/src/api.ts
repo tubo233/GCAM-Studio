@@ -40,3 +40,55 @@ export function fmtSize(n: number): string {
   }
   return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`
 }
+
+export type StreamEvent = { event: string; data: any }
+
+export async function apiStream(
+  url: string,
+  body: any,
+  onEvent: (evt: StreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    let detail = `HTTP ${res.status}`
+    try {
+      const j = await res.json()
+      if (j?.detail) detail = j.detail
+    } catch { /* ignore */ }
+    throw new Error(detail)
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+  let currentEvent = 'message'
+  const flush = () => {
+    const idx = buffer.indexOf('\n\n')
+    if (idx < 0) return false
+    const frame = buffer.slice(0, idx)
+    buffer = buffer.slice(idx + 2)
+    let dataText = ''
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('event:')) currentEvent = line.slice(6).trim()
+      else if (line.startsWith('data:')) dataText += line.slice(5).trim()
+    }
+    if (dataText) {
+      onEvent({ event: currentEvent, data: JSON.parse(dataText) })
+    }
+    currentEvent = 'message'
+    return true
+  }
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    while (flush()) { /* drain */ }
+  }
+  buffer += decoder.decode()
+  while (flush()) { /* drain */ }
+}
