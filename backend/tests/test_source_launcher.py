@@ -14,6 +14,7 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[2] / 'tools'
 sys.path.insert(0, str(TOOLS))
 import start_source as launcher
+from tools import download_proxy
 import package_source
 
 
@@ -91,15 +92,20 @@ def test_build_script_runs_without_npm_bin_command_shims(tmp_path):
     assert 'compiler called' in result.stdout and 'vite called' in result.stdout
 
 
+PROXY = "http://127.0.0.1:3128"
+TARGET = "https://example.invalid/package"
+
+
 def test_download_falls_back_only_after_three_proxy_failures(tmp_path, monkeypatch):
     calls = []
     def run(command, **kwargs):
         calls.append(kwargs['env'])
         return SimpleNamespace(returncode=1 if len(calls) < 4 else 0)
+    monkeypatch.setattr(download_proxy, 'system_proxy', lambda url: PROXY)
     monkeypatch.setattr(launcher.subprocess, 'run', run)
-    launcher.download(['example'], cwd=tmp_path, env={'HTTP_PROXY': 'old', 'CUSTOM': 'keep'})
+    launcher.download(['example'], cwd=tmp_path, target_url=TARGET, env={'HTTP_PROXY': 'old', 'CUSTOM': 'keep'})
     assert len(calls) == 4
-    assert all(call['HTTP_PROXY'] == launcher.PROXY for call in calls[:3])
+    assert all(call['HTTP_PROXY'] == PROXY for call in calls[:3])
     assert calls[3]['HTTP_PROXY'] == '' and calls[3]['CUSTOM'] == 'keep'
 
 
@@ -108,9 +114,10 @@ def test_download_stops_after_proxy_success(tmp_path, monkeypatch):
     def run(command, **kwargs):
         calls.append(kwargs['env'])
         return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(download_proxy, 'system_proxy', lambda url: PROXY)
     monkeypatch.setattr(launcher.subprocess, 'run', run)
-    launcher.download(['example'], cwd=tmp_path)
-    assert len(calls) == 1 and calls[0]['HTTPS_PROXY'] == launcher.PROXY
+    launcher.download(['example'], cwd=tmp_path, target_url=TARGET)
+    assert len(calls) == 1 and calls[0]['HTTPS_PROXY'] == PROXY
 
 
 @pytest.mark.parametrize('command', [['python', '-m', 'pip', 'install', 'example'], ['npm.cmd', 'ci']])
@@ -119,17 +126,52 @@ def test_explicit_proxy_overrides_pip_npm_configuration(tmp_path, monkeypatch, c
     def run(args, **kwargs):
         calls.append((args, kwargs['env']))
         return SimpleNamespace(returncode=1 if len(calls) < 4 else 0)
+    monkeypatch.setattr(download_proxy, 'system_proxy', lambda url: PROXY)
     monkeypatch.setattr(launcher.subprocess, 'run', run)
-    launcher.download(command, cwd=tmp_path, env={'PIP_PROXY': 'wrong', 'npm_config_proxy': 'wrong', 'NPM_CONFIG_HTTPS_PROXY': 'wrong'})
+    launcher.download(command, cwd=tmp_path, target_url=TARGET, env={'PIP_PROXY': 'wrong', 'npm_config_proxy': 'wrong', 'NPM_CONFIG_HTTPS_PROXY': 'wrong'})
     assert len(calls) == 4
-    assert all(env['PIP_PROXY'] == launcher.PROXY and env['npm_config_proxy'] == launcher.PROXY for _, env in calls[:3])
+    assert all(env['PIP_PROXY'] == PROXY and env['npm_config_proxy'] == PROXY for _, env in calls[:3])
     assert calls[3][1]['PIP_PROXY'] == calls[3][1]['NPM_CONFIG_HTTPS_PROXY'] == ''
     if command[0] == 'python':
-        assert calls[0][0][3:5] == ['--proxy', launcher.PROXY]
+        assert calls[0][0][3:5] == ['--proxy', PROXY]
         assert calls[3][0][3:5] == ['--proxy', '']
     else:
-        assert '--proxy=' + launcher.PROXY in calls[0][0]
+        assert '--proxy=' + PROXY in calls[0][0]
         assert '--proxy=' in calls[3][0] and '--https-proxy=' in calls[3][0]
+
+
+def test_download_uses_direct_immediately_when_system_bypasses_proxy(tmp_path, monkeypatch):
+    lookups, calls = [], []
+
+    def lookup(url):
+        lookups.append(url)
+        return ''
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs['env']))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(download_proxy, 'system_proxy', lookup)
+    monkeypatch.setattr(launcher.subprocess, 'run', run)
+    launcher.download(['git', 'fetch', TARGET], cwd=tmp_path, target_url=TARGET,
+                      env={'HTTPS_PROXY': 'old', 'NO_PROXY': 'old'})
+    assert lookups == [TARGET] and len(calls) == 1
+    args, child_env = calls[0]
+    assert f'http.{TARGET}.proxy=' in args and 'http.proxy=' in args
+    assert child_env['HTTPS_PROXY'] == '' and child_env['NO_PROXY'] == '*'
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows system proxy lookup')
+@pytest.mark.parametrize('reply', [PROXY + '/\n', ''])
+def test_windows_system_proxy_obeys_os_route(monkeypatch, reply):
+    def run(args, **kwargs):
+        assert Path(args[0]).name == 'powershell.exe'
+        assert kwargs['env']['GCAM_STUDIO_PROXY_DESTINATION'] == TARGET
+        assert 'GetSystemWebProxy' in args[-1]
+        return SimpleNamespace(returncode=0, stdout=reply)
+
+    monkeypatch.setattr(download_proxy.subprocess, 'run', run)
+    assert download_proxy.system_proxy(TARGET) == reply.strip()
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows process tree lifetime')

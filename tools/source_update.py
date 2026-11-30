@@ -21,9 +21,10 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+from tools.download_proxy import LOCAL_BYPASS, system_proxy
+
 REPOSITORY = 'tubo233/GCAM-Studio'
 BRANCH = 'main'
-PROXY = 'http://127.0.0.1:1080'
 STATE = '.studio-version.json'
 ROOT_FILES = {'package.json', 'package-lock.json', 'README.md', '.gitignore', '.gitattributes', '启动.bat', 'build/backend.spec', 'frontend/index.html'}
 REQUIRED = {'package.json', 'package-lock.json', '启动.bat', 'tools/start_source.py', 'tools/start-source.ps1', 'backend/run_server.py', 'frontend/index.html'}
@@ -120,15 +121,17 @@ def source_lock(root: Path):
 
 
 def fetch(url: str, *, limit: int = 1024 * 1024, timeout: int = 15) -> bytes:
-    def request(proxy):
-        handler = urllib.request.ProxyHandler({'http': proxy, 'https': proxy} if proxy else {})
+    proxy = system_proxy(url)
+
+    def request(selected_proxy):
+        handler = urllib.request.ProxyHandler({'http': selected_proxy, 'https': selected_proxy} if selected_proxy else {})
         opener = urllib.request.build_opener(handler)
         req = urllib.request.Request(url, headers={'User-Agent': 'GCAM-Studio-source-updater', 'Accept': 'application/vnd.github+json'})
         old_bypass = {key: os.environ.get(key) for key in ('NO_PROXY', 'no_proxy')}
         try:
             # Explicit proxy selection must not inherit NO_PROXY=*.
-            os.environ['NO_PROXY'] = os.environ['no_proxy'] = 'localhost,127.0.0.1'
-            with opener.open(req, timeout=min(timeout, 8) if proxy else timeout) as response:
+            os.environ['NO_PROXY'] = os.environ['no_proxy'] = LOCAL_BYPASS
+            with opener.open(req, timeout=min(timeout, 8) if selected_proxy else timeout) as response:
                 chunks, length, started = [], 0, time.monotonic()
                 while True:
                     block = getattr(response, 'read1', response.read)(min(65536, limit + 1 - length))
@@ -148,14 +151,15 @@ def fetch(url: str, *, limit: int = 1024 * 1024, timeout: int = 15) -> bytes:
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
-    for attempt in range(1, 4):
-        try:
-            return request(PROXY)
-        except (OSError, TimeoutError) as exc:
-            host = urlsplit(url).hostname
-            reason = getattr(exc, 'reason', exc)
-            print(f'[更新] {host} 经本地代理连接失败 {attempt}/3：{reason}', flush=True)
-    print('[更新] 代理连续失败三次，改为直连。', flush=True)
+    if proxy:
+        for attempt in range(1, 4):
+            try:
+                return request(proxy)
+            except OSError as exc:
+                host = urlsplit(url).hostname
+                reason = getattr(exc, 'reason', exc)
+                print(f'[更新] {host} 经系统代理连接失败 {attempt}/3：{reason}', flush=True)
+        print('[更新] 代理连续失败三次，改为直连。', flush=True)
     return request('')
 
 
@@ -261,8 +265,9 @@ def prepare_git(root: Path, commit: str, names: list[str]) -> str | None:
     if collisions:
         raise RuntimeError('更新将与本地未跟踪文件重名，请先处理：' + ', '.join(sorted(collisions)[:5]))
     if git(root, 'cat-file', '-e', commit + '^{commit}', check=False).returncode:
-        from tools.start_source import download
-        download([shutil.which('git'), '-c', 'http.proxy=' + PROXY, '-C', str(root), 'fetch', 'https://github.com/' + REPOSITORY + '.git', commit], cwd=root,
+        from tools.download_proxy import download
+        url = 'https://github.com/' + REPOSITORY + '.git'
+        download([shutil.which('git'), '-C', str(root), 'fetch', url, commit], cwd=root, target_url=url,
                  env={**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never'})
     old = git(root, 'rev-parse', 'HEAD').stdout.strip()
     if git(root, 'merge-base', '--is-ancestor', old, commit, check=False).returncode:
@@ -409,6 +414,15 @@ def check_updates(root: Path, confirm=None) -> bool:
                 return False
         package = json.loads(fetch(f'https://raw.githubusercontent.com/{REPOSITORY}/{commit}/package.json'))
         current_version = json.loads((root / 'package.json').read_text(encoding='utf-8'))['version']
+        remote_version = package["version"]
+        # An overlay package may be shared before main is published. Do not
+        # silently undo an installed release when main still has a lower version.
+        if all(isinstance(v, str) and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', v)
+               for v in (current_version, remote_version)):
+            local_parts, remote_parts = [tuple(map(int, v.split('.'))) for v in (current_version, remote_version)]
+            if remote_parts < local_parts:
+                print(f'[更新] 远端版本 {remote_version} 低于本地 {current_version}，继续使用本地版本。', flush=True)
+                return False
         title = ''.join(c if c.isprintable() else ' ' for c in head.get('commit', {}).get('message', '').split('\n')[0])[:180]
         label = '发现更新' if local else '本地没有提交记录，可同步远端源码'
         message = f'[更新] {label}：{current_version} → {package["version"]}，{commit[:8]}\n{title}\n更新前将备份程序源码，现有数据、配置和 release 保留。'

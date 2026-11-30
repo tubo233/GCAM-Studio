@@ -55,7 +55,7 @@ GCAM-China Studio 用于编辑 GCAM-China v8 的情景、政策和输入数据�
 - **GCAM-China v8 模型、64 位 JDK 21 和 R 4.4.x**。在“设置与诊断”中选择本机路径。Rscript 已配置时，入口检查并自动补装所需 R 包；第一次在界面配置 R 后重新启动一次即可。
 - 更新包已经附带网页文件，日常运行不需要 Node.js。只有网页源码变化、网页文件缺失，或直接从 GitHub 克隆源码时，才需要 **Node.js 20.19+ 或22.12+**；入口会自动安装 npm 依赖并重新生成网页。
 
-所有依赖下载先使用本地代理 `http://127.0.0.1:1080`。当前下载操作连续失败三次后，会明确提示并改用直连。安装依赖及源码服务均不要求管理员权限。
+源码更新和依赖下载默认读取当前 Windows 用户的系统代理设置。下载地址没有对应代理或在绕过列表中时直接连接。经代理连续失败三次后，启动器会提示并改用直连。安装依赖及源码服务均不要求管理员权限。
 
 端口被占用时先退出旧启动窗口。需要其他端口可运行 `启动.bat -Port 8876`；只检查并准备环境可运行 `启动.bat -CheckOnly`；不自动打开浏览器可加 `-NoBrowser`。
 
@@ -86,7 +86,7 @@ powershell -ExecutionPolicy Bypass -File tools/setup-runtime.ps1
 npm run build
 ```
 
-`setup-runtime.ps1` 安装开发用 Python、npm 和 R 依赖，下载同样遵循代理三次失败后直连的规则。编译产物写入本机 `release`，不上传到源码仓库；覆盖更新也不会改动本机已有 `release`。
+`setup-runtime.ps1` 安装开发用 Python、npm 和 R 依赖，下载同样使用系统代理。也可以通过 `-ProxyUri` 为这次开发环境安装指定代理。编译产物写入本机 `release`，不上传到源码仓库；覆盖更新也不会改动本机已有 `release`。
 
 ```powershell
 npm run test:backend

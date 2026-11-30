@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Add the project root before loading the updater or backend packages.
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-PROXY = 'http://127.0.0.1:1080'
+from tools.download_proxy import NPM_REGISTRY, PYPI_INDEX, CRAN, download
 _JOB_HANDLE = None  # Kept open until the launcher process exits; never inherited.
 R_PACKAGES = ('pkgload', 'dplyr', 'tidyr', 'readr', 'data.table', 'stringr', 'xml2', 'assertthat')
 PROBE = '''import importlib.metadata as m, sys, struct, re
@@ -80,41 +80,6 @@ def own_process_tree() -> None:
     _JOB_HANDLE = handle
 
 
-def download(command: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> None:
-    """Each installation operation gets three explicit proxy attempts first."""
-    original = dict(env if env is not None else os.environ)
-    def network_mode(proxy):
-        env = original.copy()
-        proxy_keys = {'http_proxy', 'https_proxy', 'all_proxy', 'pip_proxy', 'npm_config_proxy', 'npm_config_https_proxy', 'npm_config_http_proxy'}
-        for key in set(env) | {name.upper() for name in proxy_keys} | proxy_keys:
-            if key.lower() in proxy_keys:
-                env[key] = proxy
-        env['NO_PROXY'] = env['no_proxy'] = 'localhost,127.0.0.1'
-        args = list(command)
-        if '-m' in args and args[args.index('-m') + 1] == 'pip':
-            index = args.index('-m') + 2
-            args[index:index] = ['--proxy', proxy]
-        elif Path(args[0]).name.lower() in ('npm', 'npm.cmd'):
-            args += [f'--proxy={proxy}', f'--https-proxy={proxy}', '--noproxy=localhost,127.0.0.1']
-        elif Path(args[0]).stem.lower() == 'git':
-            args[1:1] = ['-c', 'http.proxy=' + proxy]
-            # The last -c wins: remove any older proxy override.
-            for index in range(len(args) - 1, 3, -1):
-                if args[index].startswith('http.proxy=') and args[index - 1] == '-c':
-                    del args[index - 1:index + 1]
-        return args, env
-
-    proxied_command, proxied = network_mode(PROXY)
-    for attempt in range(1, 4):
-        say(f'[网络] 本地代理下载尝试 {attempt}/3')
-        if subprocess.run(proxied_command, cwd=cwd, env=proxied).returncode == 0:
-            return
-    say('[网络] 本次操作通过本地代理连续失败三次，改为直连。')
-    direct_command, direct = network_mode('')
-    if subprocess.run(direct_command, cwd=cwd, env=direct).returncode:
-        raise RuntimeError('依赖下载失败，请检查网络后重新运行启动.bat。')
-
-
 def usable_backend(python: Path) -> bool:
     if not python.is_file():
         return False
@@ -137,7 +102,7 @@ def backend_python(root: Path) -> Path:
     if Path(sys.executable).resolve() != python.resolve():
         subprocess.run([sys.executable, '-m', 'venv', str(environment)], cwd=root, check=True)
     download([str(python), '-m', 'pip', 'install', '--upgrade', '--retries', '0', '--timeout', '20',
-              '--disable-pip-version-check', '-r', str(root / 'backend/requirements.txt')], cwd=root)
+              '--disable-pip-version-check', '-r', str(root / 'backend/requirements.txt')], cwd=root, target_url=os.environ.get('PIP_INDEX_URL') or PYPI_INDEX)
     if not usable_backend(python):
         raise RuntimeError('Python 依赖无法加载，请查看上方输出。')
     return python
@@ -211,7 +176,7 @@ def prepare_web(root: Path) -> None:
         env = os.environ.copy()
         # Running the source edition needs web dependencies, not Electron.exe.
         env['ELECTRON_SKIP_BINARY_DOWNLOAD'] = '1'
-        download([npm, 'ci', '--include=dev', '--bin-links=true', '--fetch-retries=0', '--fetch-timeout=20000'], cwd=root, env=env)
+        download([npm, 'ci', '--include=dev', '--bin-links=true', '--fetch-retries=0', '--fetch-timeout=20000'], cwd=root, env=env, target_url=env.get('npm_config_registry') or NPM_REGISTRY)
         if not usable_web_dependencies(root, node):
             raise RuntimeError('前端依赖安装后仍无法加载 TypeScript 或 Vite，请检查上方安装输出。')
         marker.write_text(lock, encoding='ascii')
@@ -241,7 +206,7 @@ def prepare_r(root: Path) -> None:
                'options(download.file.method="libcurl"); '
                'if(length(need)) install.packages(need,lib=lib,repos="https://cloud.r-project.org",type="binary"); '
                'for(p in pkgs) loadNamespace(p)')
-    download([SETTINGS.rscript, '--vanilla', '-e', install], cwd=root, env=env)
+    download([SETTINGS.rscript, '--vanilla', '-e', install], cwd=root, env=env, target_url=CRAN)
 
 
 def cleanup_legacy(root: Path) -> None:
