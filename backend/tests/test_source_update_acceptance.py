@@ -413,3 +413,13 @@ if handle:
                             creationflags=subprocess.CREATE_NO_WINDOW)
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads((tools_dir.parent / "passes.json").read_text()) == ["first", "restarted", 1]
+
+
+
+def test_dirty_zip_reports_conflict_before_network(installed, monkeypatch, capsys):
+    modified = installed / "backend/run_server.py"
+    modified.write_text("locally changed", encoding="utf-8")
+    monkeypatch.setattr(updater, "fetch", lambda *args, **kwargs: pytest.fail("conflict should be found locally"))
+    assert updater.check_updates(installed) is False
+    assert modified.read_text(encoding="utf-8") == "locally changed"
+    assert "官方源码覆盖包" in capsys.readouterr().out

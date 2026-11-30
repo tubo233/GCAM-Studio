@@ -267,6 +267,16 @@ export default function Settings() {
             <Form.Item name="java" label="java.exe（JDK 21）">
               <PathField placeholder="选择 java.exe" onBrowse={() => setPicker({ field: 'java', mode: 'file', title: '选择 java.exe', initial: form.getFieldValue('java') || '' })} />
             </Form.Item>
+            <Typography.Title level={5}>数据对话模型</Typography.Title>
+            <Typography.Paragraph type="secondary">
+              使用支持工具调用和流式输出的接口。API Key 通过主机环境变量 GCAM_STUDIO_LLM_API_KEY 设置，设置后重开启动窗口。
+            </Typography.Paragraph>
+            <Form.Item name="llm_base_url" label="API Base URL" extra="填写到 API 根路径，例如以 /v1 结尾。">
+              <Input placeholder="https://provider.example/v1" />
+            </Form.Item>
+            <Form.Item name="llm_model" label="模型名">
+              <Input placeholder="服务商提供的模型 ID" />
+            </Form.Item>
             <Form.Item name="max_builds" label="每个 Profile 保留的构建数">
               <InputNumber min={1} max={20} />
             </Form.Item>

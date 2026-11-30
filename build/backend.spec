@@ -7,7 +7,7 @@ datas = []
 binaries = []
 hiddenimports = []
 
-for pkg in ("uvicorn", "fastapi", "starlette", "pydantic", "pandas", "duckdb", "lxml", "openpyxl", "sse_starlette"):
+for pkg in ("uvicorn", "fastapi", "starlette", "pydantic", "pandas", "duckdb", "lxml", "openpyxl", "httpx", "docx", "sse_starlette"):
     try:
         d, b, h = collect_all(pkg, include_py_files=False,
                               filter_submodules=lambda name: ".tests" not in name)
@@ -31,6 +31,7 @@ hiddenimports += [
     "app.services.queries",
     "app.services.profiles",
     "app.services.catalog",
+    "app.services.chat",
     "app.services.files",
     "app.services.csv_engine",
     "app.services.jobs",

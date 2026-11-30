@@ -9,6 +9,7 @@ import ConfigEditor from './pages/ConfigEditor'
 import Runs from './pages/Runs'
 import Results from './pages/Results'
 import Settings from './pages/Settings'
+import Chat from './pages/Chat'
 import { isLocalConsole } from './localAccess'
 
 function LegacyRedirect({
@@ -40,6 +41,7 @@ export default function App() {
           <Route path="/parameters" element={<ParameterHub />} />
           <Route path="/runs" element={<Runs />} />
           <Route path="/results" element={<Results />} />
+          <Route path="/chat" element={isLocalConsole() ? <Chat /> : <Navigate to="/" replace />} />
           <Route path="/settings" element={isLocalConsole() ? <Settings /> : <Navigate to="/" replace />} />
 
           {/* 无损兼容旧路径 */}

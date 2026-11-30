@@ -281,3 +281,5 @@ body {
   cursor: not-allowed;
   background: #f8fafc;
 }
+
+.chat-cursor { opacity: 0.6; }

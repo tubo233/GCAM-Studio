@@ -5,27 +5,31 @@ from collections import defaultdict, deque
 from copy import deepcopy
 import io
 import json
+import logging
 import shutil
 import zipfile
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any
 
 from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from lxml import etree
+from pydantic import ValidationError
 
-from .config import HOME, PATHS, SETTINGS, AppSettings, env_for_tools, load_settings, save_settings
+from .config import HOME, PATHS, SETTINGS, AppSettings, chat_template_file, env_for_tools, llm_api_key, load_settings, save_settings
 from .hostnet import HostPathError, is_local_client, list_directory, list_drives
 from .db import connect, get_row, list_rows, utcnow
 from .services import catalog as catalog_svc
+from .services import chat as chat_svc
 from .services import files as files_svc
 from .services import input_history, parameter_editor, gcam_run, jobs, profiles, queries, r_build, scenario_config
 from .services.data_migrate import DataMigrateError, migrate_data_dir, same_data_dir
 from .services.processes import JobCancelled
 from .services.diagnostics import tool_checks
 
-app = FastAPI(title="GCAM-China Studio API", version="0.1.4")
+app = FastAPI(title="GCAM-China Studio API", version="0.1.5")
 
 
 @app.exception_handler(ValueError)
@@ -64,7 +68,7 @@ def health(request: Request) -> dict[str, Any]:
     return _ok({
         **tool_checks(),
         "app": "GCAM-China Studio",
-        "version": "0.1.4",
+        "version": app.version,
         "home": str(HOME),
         "gcam_root": str(PATHS.root),
         "gcam_root_exists": PATHS.gcam_exe.is_file() and PATHS.baseline_xml.is_dir(),
@@ -101,9 +105,18 @@ def _require_idle_profile(pid: str) -> None:
 @app.put("/api/settings")
 def put_settings(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _require_local(request)
+    if any(key.startswith("llm_") for key in body):
+        _require_chat_console(request)
     merged = SETTINGS.model_dump()
     merged.update({k: v for k, v in body.items() if k in merged})
-    new = AppSettings(**merged).resolved()
+    try:
+        new = AppSettings(**merged).resolved()
+    except ValidationError as exc:
+        raise HTTPException(400, "设置字段格式无效。") from exc
+    new.llm_base_url = new.llm_base_url.strip()
+    new.llm_model = new.llm_model.strip()
+    if new.llm_base_url and not chat_svc.valid_base_url(new.llm_base_url):
+        raise HTTPException(400, "数据对话地址须为 HTTP 或 HTTPS，不能包含凭据、查询参数或片段。")
     if _running_job() and any(getattr(new, k) != getattr(SETTINGS, k) for k in ("gcam_root", "java", "rscript", "data_dir")):
         raise HTTPException(409, "有任务正在排队或运行，请结束后再修改模型、工具或数据目录。")
     old_dir = Path(SETTINGS.data_dir)
@@ -954,3 +967,121 @@ def api_update_parameter_source(pid: str, body: dict = Body(...)):
     path.parent.mkdir(parents=True, exist_ok=True)
     scenario_config.write_config(path, raw)
     return _ok()
+
+
+# --------------------------------------------------------------------------- data chat
+_CHAT_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_MAX_CHAT_UPLOAD = 8 * 1024 * 1024
+
+
+def _require_chat_console(request: Request) -> None:
+    if not is_local_client(_client_host(request)) or request.url.hostname not in _CHAT_HOSTS:
+        raise HTTPException(403, "数据对话仅在模型主机的本地网页开放。")
+    origin = request.headers.get("origin")
+    if origin:
+        try:
+            local_origin = urlsplit(origin).hostname in _CHAT_HOSTS
+        except ValueError:
+            local_origin = False
+        if not local_origin or request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "请从本机 Studio 页面使用数据对话。")
+
+
+@app.get("/api/chat/status")
+def chat_status(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    return _ok({"configured": chat_svc.configured(), "model": SETTINGS.llm_model,
+                "api_key_configured": bool(llm_api_key())})
+
+
+@app.post("/api/chat")
+async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> StreamingResponse:
+    _require_chat_console(request)
+    question = body.get("question")
+    if not isinstance(question, str) or not question.strip() or len(question) > 12000:
+        raise HTTPException(400, "请输入 1 至 12000 个字符的问题。")
+    if not chat_svc.configured():
+        raise HTTPException(400, "请先配置数据对话的服务地址、模型和 API Key。")
+    history = body.get("history")
+    history = [item for item in history[-12:] if isinstance(item, dict)] if isinstance(history, list) else []
+    pid = body.get("profile_id") or ""
+    if not isinstance(pid, str):
+        raise HTTPException(400, "情景 ID 无效。")
+    if pid:
+        pid = _require_profile(pid)["id"]
+
+    def frame(event, payload):
+        return f"event: {event}\ndata: " + json.dumps(chat_svc.json_safe(payload), ensure_ascii=False, allow_nan=False) + "\n\n"
+
+    async def generate():
+        try:
+            async for event, payload in chat_svc.stream_answer(question, history, pid):
+                yield frame(event, payload)
+        except Exception:
+            logging.getLogger(__name__).exception("GCAM chat stream failed")
+            yield frame("error", {"message": "数据对话异常中断，请重试。"})
+
+    return StreamingResponse(generate(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/chat/template")
+def chat_template(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    path = chat_template_file()
+    return _ok({"exists": path.is_file(), "name": path.name,
+                "content": chat_svc.load_template()[:chat_svc.MAX_TEMPLATE_CHARS],
+                "size": path.stat().st_size if path.is_file() else 0})
+
+
+def _template_text(raw: bytes, suffix: str) -> str:
+    if suffix in {".md", ".txt"}:
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return raw.decode("gb18030")
+    from docx import Document
+
+    # Limit the expanded Office package as well as the uploaded bytes.
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = archive.infolist()
+        if len(entries) > 1000 or sum(entry.file_size for entry in entries) > 32 * 1024 * 1024:
+            raise ValueError("范例文档展开后过大。")
+    document = Document(io.BytesIO(raw))
+    parts = [paragraph.text for paragraph in document.paragraphs]
+    parts.extend("\t".join(cell.text for cell in row.cells) for table in document.tables for row in table.rows)
+    return "\n".join(parts)
+
+
+@app.post("/api/chat/template")
+async def chat_template_upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    _require_chat_console(request)
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in {".md", ".txt", ".docx"}:
+        raise HTTPException(400, "请上传 .md、.txt 或 .docx 范例。")
+    raw = await file.read(_MAX_CHAT_UPLOAD + 1)
+    if len(raw) > _MAX_CHAT_UPLOAD:
+        raise HTTPException(400, "范例文档不能超过 8 MB。")
+    try:
+        text = (await asyncio.to_thread(_template_text, raw, suffix)).strip()
+    except Exception as exc:
+        raise HTTPException(400, "无法解析范例文档。") from exc
+    if not text:
+        raise HTTPException(400, "范例文档内容为空。")
+    text = text[:chat_svc.MAX_TEMPLATE_CHARS]
+    path = chat_template_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temp.write_text(text, encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return _ok({"name": path.name, "chars": len(text), "size": path.stat().st_size})
+
+
+@app.delete("/api/chat/template")
+def chat_template_delete(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    chat_template_file().unlink(missing_ok=True)
+    return _ok({"deleted": True})

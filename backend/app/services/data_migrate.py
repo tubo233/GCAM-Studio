@@ -17,6 +17,7 @@ from urllib.parse import quote
 PAYLOAD_NAMES = (
     "profiles",
     "input-history",
+    "chat",
     "cache",
     "logs",
     "studio.db",
@@ -327,7 +328,7 @@ def _db_has_rows(path: Path) -> bool:
 
 def _real_payload(root: Path) -> list[str]:
     names: list[str] = []
-    for name in ("profiles", "cache", "logs"):
+    for name in ("profiles", "cache", "logs", "chat"):
         if _contains_file(root / name):
             names.append(name)
     if _db_has_rows(root / "studio.db"):
