@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import zipfile
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -101,6 +102,8 @@ def test_network_failure_keeps_local_installation(installed, monkeypatch):
 
 
 def test_fetch_overrides_no_proxy_and_falls_back_after_three_failures(monkeypatch):
+    proxy = "http://127.0.0.1:3128"
+    monkeypatch.setattr(updater, "system_proxy", lambda url: proxy)
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("no_proxy", "*")
     modes = []
@@ -108,19 +111,33 @@ def test_fetch_overrides_no_proxy_and_falls_back_after_three_failures(monkeypatc
         modes.append(dict(handler.proxies))
         class Opener:
             def open(self, request, timeout):
-                assert os.environ["NO_PROXY"] == "localhost,127.0.0.1"
+                assert os.environ["NO_PROXY"] == updater.LOCAL_BYPASS
                 if len(modes) < 4:
                     raise OSError("fixture proxy offline")
                 return io.BytesIO(b"fixture body")
         return Opener()
     monkeypatch.setattr(updater.urllib.request, "build_opener", opener)
     assert updater.fetch("https://example.invalid/fixture") == b"fixture body"
-    assert modes[:3] == [{"http": updater.PROXY, "https": updater.PROXY}] * 3
+    assert modes[:3] == [{"http": proxy, "https": proxy}] * 3
     assert modes[3] == {}
     assert os.environ["NO_PROXY"] == os.environ["no_proxy"] == "*"
 
 
+def test_fetch_without_configured_system_proxy_uses_a_single_direct_attempt(monkeypatch):
+    modes = []
+    monkeypatch.setattr(updater, "system_proxy", lambda url: "")
+
+    def opener(handler):
+        modes.append(handler.proxies)
+        return SimpleNamespace(open=lambda *args, **kw: io.BytesIO(b"fixture body"))
+
+    monkeypatch.setattr(updater.urllib.request, "build_opener", opener)
+    assert updater.fetch("https://example.invalid/fixture") == b"fixture body"
+    assert modes == [{}]
+
+
 def test_http_error_does_not_trigger_unnecessary_direct_fallback(monkeypatch):
+    monkeypatch.setattr(updater, "system_proxy", lambda url: "http://127.0.0.1:3128")
     calls = []
     def opener(handler):
         calls.append(handler)
@@ -423,3 +440,19 @@ def test_dirty_zip_reports_conflict_before_network(installed, monkeypatch, capsy
     assert updater.check_updates(installed) is False
     assert modified.read_text(encoding="utf-8") == "locally changed"
     assert "官方源码覆盖包" in capsys.readouterr().out
+
+
+def test_overlay_ahead_of_remote_version_does_not_downgrade(installed, monkeypatch):
+    current = json.loads((installed / 'package.json').read_text(encoding='utf-8'))['version']
+    assert current != '0.0.1'
+
+    def fetch(url, **kwargs):
+        if url.endswith('package.json'):
+            return b'{"version":"0.0.1"}'
+        assert not url.startswith('https://codeload.'), 'Do not download an older release'
+        return json.dumps({"sha": NEW}).encode()
+
+    monkeypatch.setattr(updater, 'fetch', fetch)
+    before = bytes_under(installed)
+    assert updater.check_updates(installed) is False
+    assert bytes_under(installed) == before
