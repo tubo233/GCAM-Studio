@@ -43,9 +43,115 @@ class AppSettings(BaseModel):
         # colleague); re-detect tools whose saved path does not exist here.
         if not data.rscript or not Path(data.rscript).is_file():
             data.rscript = detect_rscript()
-        if not data.java or not Path(data.java).is_file():
+        normalized_java = normalize_java_path(data.java)
+        if normalized_java and Path(normalized_java).is_file():
+            data.java = normalized_java
+        else:
             data.java = detect_java()
         return data
+
+
+def strip_tool_path(value: str | Path | None) -> str:
+    """Trim surrounding whitespace and matching quotes from a configured tool path."""
+    text = str(value or "").strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    if os.name == "nt":
+        text = text.strip('"').strip()
+    return text
+
+
+def normalize_java_path(value: str | Path | None) -> str:
+    """Normalize a Java executable, bin directory, JDK home, or JRE home to java.exe."""
+    text = strip_tool_path(value)
+    if not text:
+        return ""
+    candidate = Path(text)
+    exe_names = ("java.exe",) if os.name == "nt" else ("java", "java.exe")
+    if candidate.is_dir():
+        for base in (candidate, candidate / "bin", candidate / "jre" / "bin"):
+            for name in exe_names:
+                exe = base / name
+                if exe.is_file():
+                    return str(exe)
+        return text
+    if candidate.is_file():
+        if candidate.name.lower() == "javaw.exe" and (candidate.parent / "java.exe").is_file():
+            return str(candidate.parent / "java.exe")
+        return str(candidate)
+    return text
+
+
+def resolve_java_layout(value: str | Path | None) -> dict[str, Any]:
+    """Resolve Java home, jvm.dll location (JDK9+/JRE or JDK8), and child PATH entries."""
+    normalized = normalize_java_path(value)
+    if not normalized or not Path(normalized).is_file():
+        return {
+            "normalized": normalized,
+            "executable": None,
+            "home": None,
+            "bin_dir": None,
+            "jvm_dll": None,
+            "jvm_dir": None,
+            "dep_bin_dir": None,
+            "layout": "missing",
+            "path_entries": [],
+        }
+    exe = Path(normalized).resolve()
+    bin_dir = exe.parent
+    home = bin_dir.parent if bin_dir.name.lower() == "bin" else bin_dir
+    modern_dll = bin_dir / "server" / "jvm.dll"
+    jdk8_dll = home / "jre" / "bin" / "server" / "jvm.dll"
+    if modern_dll.is_file():
+        jvm_dll: Path | None = modern_dll
+        layout = "bin_server"
+    elif jdk8_dll.is_file():
+        jvm_dll = jdk8_dll
+        layout = "jre_bin_server"
+    else:
+        jvm_dll = None
+        layout = "missing"
+
+    if jvm_dll is not None:
+        jvm_dir: Path | None = jvm_dll.parent
+        dep_bin_dir: Path | None = jvm_dir.parent
+        raw_entries = [bin_dir, dep_bin_dir, jvm_dir]
+    else:
+        jvm_dir = None
+        dep_bin_dir = None
+        raw_entries = [bin_dir]
+
+    path_entries: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_entries:
+        entry_str = str(entry)
+        key = entry_str.casefold() if os.name == "nt" else entry_str
+        if key not in seen:
+            seen.add(key)
+            path_entries.append(entry_str)
+
+    return {
+        "normalized": normalized,
+        "executable": exe,
+        "home": home,
+        "bin_dir": bin_dir,
+        "jvm_dll": jvm_dll,
+        "jvm_dir": jvm_dir,
+        "dep_bin_dir": dep_bin_dir,
+        "layout": layout,
+        "path_entries": path_entries,
+    }
+
+
+def apply_java_env(env: dict[str, str], java_value: str | Path | None) -> dict[str, str]:
+    """Populate JAVA_HOME and prepend Java bin / jvm.dll dirs onto child PATH."""
+    layout = resolve_java_layout(java_value)
+    if layout["executable"] is not None:
+        env["JAVA_HOME"] = str(layout["home"])
+        existing_path = env.get("PATH", "")
+        parts = [*layout["path_entries"], *([existing_path] if existing_path else [])]
+        env["PATH"] = os.pathsep.join(parts)
+    return env
 
 
 def detect_rscript() -> str:
@@ -64,14 +170,16 @@ def detect_rscript() -> str:
 def detect_java() -> str:
     candidates = [
         os.environ.get("GCAM_STUDIO_JAVA", ""),
+        os.environ.get("JAVA_HOME", ""),
         r"F:\Environment Dependency\jdk-21.0.13.0.2\bin\java.exe",
         r"C:\Program Files\Microsoft\jdk-21.0.13.0.2\bin\java.exe",
+        shutil.which("java") or "",
     ]
     for c in candidates:
-        if c and Path(c).is_file():
-            return c
-    found = shutil.which("java")
-    return found or ""
+        normalized = normalize_java_path(c)
+        if normalized and Path(normalized).is_file():
+            return normalized
+    return ""
 
 
 def require_file(path: str | Path, label: str) -> Path:
@@ -182,12 +290,10 @@ def env_for_tools(settings: AppSettings) -> dict[str, str]:
             if key.startswith("LC_") or key in ("LANG", "LANGUAGE"):
                 env.pop(key)
         env["LC_ALL"] = "English_United States.utf8"
-    java = Path(settings.java).resolve() if settings.java else None
-    if java and java.is_file():
-        env["JAVA_HOME"] = str(java.parent.parent)
-        env["PATH"] = str(java.parent) + os.pathsep + str(java.parent / "server") + os.pathsep + env.get("PATH", "")
-    if settings.rscript:
-        rscript = Path(settings.rscript)
+    apply_java_env(env, settings.java)
+    rscript_text = strip_tool_path(settings.rscript)
+    if rscript_text:
+        rscript = Path(rscript_text)
         env["R_HOME"] = str(rscript.parents[2] if rscript.parent.name.lower() == "x64" else rscript.parent.parent)
     rlib = str(HOME / "runtime" / "r-lib")
     env["R_LIBS_USER"] = rlib
