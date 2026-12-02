@@ -210,6 +210,146 @@ export interface PreflightFinding {
   components?: string[]
 }
 
+export interface EnvToolCandidate {
+  path: string
+  home?: string
+  version?: string | null
+  bits?: number | null
+  vendor?: string | null
+  sources?: string[]
+  selected?: boolean
+  usable?: boolean
+  status?: string
+  message?: string | null
+}
+
+export interface EnvVcRuntime {
+  status?: 'installed' | 'missing' | 'unknown' | string
+  version?: string | null
+  message?: string | null
+}
+
+export interface EnvGcamInfo {
+  root?: string | null
+  usable?: boolean
+  checks?: {
+    exe?: boolean
+    baseline_xml?: boolean
+    model_interface?: boolean
+  }
+}
+
+export interface EnvPackagesInfo {
+  locked?: number | null
+  checked?: boolean
+  missing?: number | null
+}
+
+export interface EnvDownloadArtifact {
+  artifact_id: string
+  component: 'gcam' | 'java' | 'r' | string
+  version?: string | null
+  vendor?: string | null
+  available?: boolean
+  reason?: string | null
+  sources?: string[]
+  default_target_dir?: string | null
+  archive_bytes?: number | null
+  unpacked_bytes_estimate?: number | null
+}
+
+export interface EnvDetect {
+  java?: EnvToolCandidate[]
+  r?: EnvToolCandidate[]
+  r_recommended?: string | null
+  r_recommendation_source?: string | null
+  vc_runtime?: EnvVcRuntime
+  gcam?: EnvGcamInfo
+  packages?: EnvPackagesInfo
+  downloads?: EnvDownloadArtifact[]
+}
+
+export interface EnvDownloadProgress {
+  component?: string
+  phase?: string
+  source_id?: string | null
+  bytes_received?: number | null
+  bytes_total?: number | null
+  speed_bps?: number | null
+  error_code?: string
+}
+
+export interface EnvJob extends Job {
+  download?: EnvDownloadProgress
+  error_code?: string
+}
+
+export interface StorageProfileUsage {
+  profile_id: string
+  build_count?: number
+  run_count?: number
+  runs_over_limit?: number
+}
+
+export interface StorageInfo {
+  used_bytes?: number | null
+  runs_bytes?: number | null
+  builds_bytes?: number | null
+  other_bytes?: number | null
+  free_bytes?: number | null
+  reclaimable_bytes?: number | null
+  profiles?: StorageProfileUsage[]
+  max_builds?: number | null
+  max_runs_kept?: number | null
+  complete?: boolean
+  warnings?: string[]
+}
+
+export interface StorageCleanupCandidate {
+  profile_id: string
+  build_id: string
+  bytes?: number
+}
+
+export interface StorageCleanupPreview {
+  dry_run?: boolean
+  preview_id: string
+  candidates?: StorageCleanupCandidate[]
+  estimated_bytes?: number
+  warnings?: string[]
+}
+
+export interface StorageCleanupResult {
+  deleted?: { profile_id: string; build_id: string }[]
+  skipped?: any[]
+  failed?: { profile_id?: string; build_id?: string; reason?: string }[]
+  freed_bytes?: number
+  complete?: boolean
+  warnings?: string[]
+}
+
+export interface ChatKeyInfo {
+  source?: 'saved' | 'environment' | 'none' | string
+  state?: 'set' | 'unset' | 'unreadable' | string
+  last4?: string | null
+  message?: string
+}
+
+export interface ChatStatus {
+  configured?: boolean
+  model?: string
+  api_key_configured?: boolean
+  key?: ChatKeyInfo
+}
+
+export interface HealthNetwork {
+  bind_host?: string | null
+  bind_port?: number | null
+  lan_urls?: string[]
+  local_ipv4?: string[]
+  lan_enabled?: boolean
+}
+
 export interface FileInfo {
   kind: string
   path: string

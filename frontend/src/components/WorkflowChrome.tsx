@@ -70,7 +70,7 @@ export function StepHeader({
   extra,
 }: {
   step?: number
-  eyebrow?: string
+  eyebrow?: React.ReactNode
   title: string
   description?: string
   tags?: React.ReactNode
