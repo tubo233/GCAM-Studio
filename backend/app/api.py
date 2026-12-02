@@ -33,7 +33,21 @@ from .services.data_migrate import DataMigrateError, migrate_data_dir, same_data
 from .services.processes import JobCancelled
 from .services.diagnostics import tool_checks
 
-app = FastAPI(title="GCAM-China Studio API", version="0.1.5")
+# 版本号以仓库根目录 package.json 为准（启动器显示的也是它），免得多处各改一次。
+# 打包成 exe 后没有 package.json，退回下面的固定值；发版时两处保持一致（有测试核对）。
+FALLBACK_VERSION = "0.2.0"
+
+
+def _studio_version() -> str:
+    try:
+        data = json.loads((Path(__file__).resolve().parents[2] / "package.json").read_text(encoding="utf-8"))
+        version = str(data.get("version") or "").strip()
+        return version or FALLBACK_VERSION
+    except (OSError, ValueError):
+        return FALLBACK_VERSION
+
+
+app = FastAPI(title="GCAM-China Studio API", version=_studio_version())
 
 
 class CodedHTTPException(Exception):

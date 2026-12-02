@@ -26,6 +26,18 @@ from backend.app import api, hostnet
 from backend.app.services import chat
 
 
+def _package_version() -> str:
+    """版本号以仓库根目录 package.json 为准。"""
+    root = Path(__file__).resolve().parents[2]
+    return json.loads((root / "package.json").read_text(encoding="utf-8"))["version"]
+
+
+def test_fallback_version_matches_package_json():
+    """打包 exe 时用的固定版本号必须与 package.json 一致。"""
+    assert api.FALLBACK_VERSION == _package_version()
+
+
+
 class _FakeSock:
     def __init__(self, family: int, addr: tuple, v6only: bool = True) -> None:
         self.family = family
@@ -106,7 +118,7 @@ def test_embedded_health_keeps_existing_fields_version_and_reports_unknown_netwo
     data = resp.json()["data"]
 
     assert data["app"] == "GCAM-China Studio"
-    assert data["version"] == "0.1.5"
+    assert data["version"] == _package_version()
     for key in (
         "java_ok", "rscript_ok", "java_message", "rscript_message",
         "home", "gcam_root", "gcam_root_exists", "gcam_exe", "gcam_exe_exists",
@@ -180,7 +192,7 @@ def test_run_server_cli_subprocess_reports_confirmed_bind():
             except (OSError, urllib.error.URLError):
                 time.sleep(0.15)
         assert payload is not None, f"run_server did not become ready (rc={proc.poll()})"
-        assert payload["version"] == "0.1.5"
+        assert payload["version"] == _package_version()
         assert payload["network"]["bind_host"] == "127.0.0.1"
         assert payload["network"]["bind_port"] == port
         assert payload["network"]["lan_urls"] == []
