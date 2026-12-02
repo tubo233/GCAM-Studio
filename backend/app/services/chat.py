@@ -844,6 +844,34 @@ def build_system_prompt() -> str:
 
 
 # --------------------------------------------------------------------------- LLM client
+_MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
+_MODELS_CONNECT_TIMEOUT = 10.0
+_MODELS_READ_TIMEOUT = 15.0
+_MODELS_TOTAL_TIMEOUT = 20.0
+
+
+class ModelListError(Exception):
+    """Sanitized failure from probing the upstream /models endpoint."""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        detail: str,
+        *,
+        transport_error: bool = False,
+    ) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.code = code
+        self.detail = detail
+        self.transport_error = transport_error
+
+
+def normalize_base_url(base: str | None) -> str:
+    return str(base or "").strip().rstrip("/")
+
+
 def valid_base_url(base: str) -> bool:
     try:
         url = urlsplit(base)
@@ -851,7 +879,7 @@ def valid_base_url(base: str) -> bool:
         return (url.scheme in {"http", "https"} and bool(url.hostname)
                 and url.username is None and url.password is None
                 and not url.query and not url.fragment and (port is None or port > 0)
-                and not any(c.isspace() for c in base))
+                and not any(c.isspace() or ord(c) < 32 for c in base))
     except ValueError:
         return False
 
@@ -899,6 +927,115 @@ def _llm_error_hint(resp: httpx.Response) -> str:
     return "请检查服务与模型配置。"
 
 
+def _parse_openai_models_payload(raw_bytes: bytes) -> list[dict[str, str]]:
+    payload: Any = None
+    parse_failed = False
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        parse_failed = True
+    if parse_failed:
+        raise ModelListError(502, "provider_format", "模型列表格式不符合 OpenAI 兼容协议。")
+    if not isinstance(payload, dict):
+        raise ModelListError(502, "provider_format", "模型列表格式不符合 OpenAI 兼容协议。")
+    data = payload.get("data")
+    if not isinstance(data, list):
+        raise ModelListError(502, "provider_format", "模型列表格式不符合 OpenAI 兼容协议。")
+    if payload.get("error") is not None:
+        raise ModelListError(502, "provider_error", "模型服务请求失败。")
+
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in data:
+        if not isinstance(item, dict):
+            raise ModelListError(502, "provider_format", "模型列表格式不符合 OpenAI 兼容协议。")
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str):
+            raise ModelListError(502, "provider_format", "模型列表格式不符合 OpenAI 兼容协议。")
+        model_id = raw_id.strip()
+        if not model_id:
+            raise ModelListError(502, "provider_format", "模型列表格式不符合 OpenAI 兼容协议。")
+        if model_id not in seen:
+            seen.add(model_id)
+            models.append({"id": model_id})
+    return models
+
+
+async def _read_limited_response(resp: httpx.Response, limit: int) -> bytes:
+    raw_len = resp.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            if int(raw_len) > limit:
+                raise ModelListError(502, "provider_format", "模型列表格式不符合 OpenAI 兼容协议。")
+        except ValueError:
+            pass
+    total = 0
+    chunks: list[bytes] = []
+    async for chunk in resp.aiter_bytes():
+        total += len(chunk)
+        if total > limit:
+            raise ModelListError(502, "provider_format", "模型列表格式不符合 OpenAI 兼容协议。")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _fetch_models_with_client(client: Any, base: str, api_key: str) -> list[dict[str, str]]:
+    url = normalize_base_url(base) + "/models"
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    async def _do_fetch() -> list[dict[str, str]]:
+        if hasattr(client, "stream"):
+            async with client.stream("GET", url, headers=headers) as resp:
+                if resp.status_code in (401, 403):
+                    raise ModelListError(502, "provider_auth", "模型服务拒绝凭据，请检查 Key。")
+                if resp.status_code >= 300:
+                    raise ModelListError(502, "provider_error", "模型服务请求失败。")
+                raw_bytes = await _read_limited_response(resp, _MAX_MODELS_RESPONSE_BYTES)
+        else:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code in (401, 403):
+                raise ModelListError(502, "provider_auth", "模型服务拒绝凭据，请检查 Key。")
+            if resp.status_code >= 300:
+                raise ModelListError(502, "provider_error", "模型服务请求失败。")
+            raw_bytes = bytes(getattr(resp, "content", b""))
+            if len(raw_bytes) > _MAX_MODELS_RESPONSE_BYTES:
+                raise ModelListError(502, "provider_format", "模型列表格式不符合 OpenAI 兼容协议。")
+        return _parse_openai_models_payload(raw_bytes)
+
+    err: ModelListError | None = None
+    try:
+        return await asyncio.wait_for(_do_fetch(), timeout=_MODELS_TOTAL_TIMEOUT)
+    except ModelListError:
+        raise
+    except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
+        err = ModelListError(504, "provider_timeout", "获取模型列表超时。", transport_error=True)
+    except httpx.HTTPError:
+        err = ModelListError(502, "provider_error", "模型服务请求失败。", transport_error=True)
+    raise err
+
+
+async def list_models() -> dict[str, Any]:
+    """Fetch available models using the saved base URL and active API key."""
+    base = normalize_base_url(SETTINGS.llm_base_url)
+    api_key = llm_api_key()
+    if not valid_base_url(base) or not api_key:
+        raise ModelListError(400, "llm_config", "请先保存有效的接口地址和 Key。")
+    timeout = httpx.Timeout(_MODELS_READ_TIMEOUT, connect=_MODELS_CONNECT_TIMEOUT)
+    err: ModelListError | None = None
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            models = await _fetch_models_with_client(client, base, api_key)
+    except ModelListError:
+        raise
+    except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
+        err = ModelListError(504, "provider_timeout", "获取模型列表超时。", transport_error=True)
+    except httpx.HTTPError:
+        err = ModelListError(502, "provider_error", "模型服务请求失败。", transport_error=True)
+    if err is not None:
+        raise err
+    return {"models": models, "count": len(models)}
+
+
 async def test_connection() -> dict[str, Any]:
     """Probe the configured endpoint so users can validate settings up front.
 
@@ -906,29 +1043,27 @@ async def test_connection() -> dict[str, Any]:
     model. Returns a machine-readable result instead of raising, so the UI can
     show the provider's own wording (wrong model name, bad key, wrong URL).
     """
-    if not valid_base_url(SETTINGS.llm_base_url.strip()):
+    base = normalize_base_url(SETTINGS.llm_base_url)
+    if not valid_base_url(base):
         return {"ok": False, "stage": "config", "message": "接口地址无效，请填写以 /v1 结尾的 OpenAI 兼容地址。"}
-    if not SETTINGS.llm_model.strip():
+    model = SETTINGS.llm_model.strip()
+    if not model:
         return {"ok": False, "stage": "config", "message": "请填写模型名。"}
-    if not llm_api_key():
+    api_key = llm_api_key()
+    if not api_key:
         return {"ok": False, "stage": "config", "message": "未读到 API Key。请为启动进程设置环境变量 GCAM_STUDIO_LLM_API_KEY 后重开启动窗口。"}
 
-    base = SETTINGS.llm_base_url.strip().rstrip("/")
-    model = SETTINGS.llm_model.strip()
-    headers = {"Authorization": f"Bearer {llm_api_key()}"}
+    headers = {"Authorization": f"Bearer {api_key}"}
     available: list[str] = []
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=20.0)) as client:
         try:
-            resp = await client.get(base + "/models", headers=headers)
-        except httpx.HTTPError:
-            return {"ok": False, "stage": "connect", "message": "无法连接大模型服务，请检查地址、网络及代理设置。"}
-        if resp.status_code < 400:
-            try:
-                payload = resp.json()
-                available = [str(m.get("id")) for m in payload.get("data", []) if isinstance(m, dict) and m.get("id")]
-            except ValueError:
-                available = []
+            models = await _fetch_models_with_client(client, base, api_key)
+            available = [item["id"] for item in models]
+        except ModelListError as exc:
+            if exc.transport_error:
+                return {"ok": False, "stage": "connect", "message": "无法连接大模型服务，请检查地址、网络及代理设置。"}
+            available = []
 
         try:
             resp = await client.post(

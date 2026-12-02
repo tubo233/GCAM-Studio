@@ -20,7 +20,7 @@ from lxml import etree
 from pydantic import ValidationError
 
 from .config import HOME, PATHS, SETTINGS, AppSettings, chat_template_file, env_for_tools, llm_api_key, load_settings, save_settings
-from .hostnet import HostPathError, is_local_client, list_directory, list_drives
+from .hostnet import HostPathError, is_local_client, list_directory, list_drives, network_status
 from .db import connect, get_row, list_rows, utcnow
 from .services import catalog as catalog_svc
 from .services import chat as chat_svc
@@ -34,6 +34,19 @@ from .services.processes import JobCancelled
 from .services.diagnostics import tool_checks
 
 app = FastAPI(title="GCAM-China Studio API", version="0.1.5")
+
+
+class CodedHTTPException(Exception):
+    def __init__(self, status_code: int, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.code = code
+        self.detail = detail
+
+
+@app.exception_handler(CodedHTTPException)
+async def coded_http_error(request: Request, exc: CodedHTTPException):
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "code": exc.code})
 
 
 @app.exception_handler(ValueError)
@@ -86,6 +99,7 @@ def health(request: Request) -> dict[str, Any]:
         "model_interface_exists": PATHS.model_interface_jar.is_file(),
         "profiles": len(profiles.list_profiles()),
         "can_edit_settings": is_local_client(_client_host(request)),
+        "network": network_status(),
     })
 
 
@@ -1399,7 +1413,8 @@ def _require_chat_console(request: Request) -> None:
     origin = request.headers.get("origin")
     if origin:
         try:
-            local_origin = urlsplit(origin).hostname in _CHAT_HOSTS
+            parsed_origin = urlsplit(origin)
+            local_origin = parsed_origin.scheme in {"http", "https"} and parsed_origin.hostname in _CHAT_HOSTS
         except ValueError:
             local_origin = False
         if not local_origin or request.headers.get("sec-fetch-site") == "cross-site":
@@ -1411,6 +1426,25 @@ def chat_status(request: Request) -> dict[str, Any]:
     _require_chat_console(request)
     return _ok({"configured": chat_svc.configured(), "model": SETTINGS.llm_model,
                 "api_key_configured": bool(llm_api_key())})
+
+
+@app.post("/api/chat/models")
+async def chat_models(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    raw = await request.body()
+    if raw.strip():
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            raise CodedHTTPException(400, "invalid_input", "请求参数无效，请检查后重试。") from None
+        if not isinstance(body, dict) or body:
+            raise CodedHTTPException(400, "invalid_input", "请求参数无效，请检查后重试。")
+    try:
+        return _ok(await chat_svc.list_models())
+    except chat_svc.ModelListError as exc:
+        raise CodedHTTPException(exc.status_code, exc.code, exc.detail) from None
+    except Exception:
+        raise CodedHTTPException(500, "internal_error", "操作失败，请查看本机诊断信息。") from None
 
 
 @app.post("/api/chat/test")
