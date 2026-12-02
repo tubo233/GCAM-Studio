@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
+from collections import defaultdict
+from dataclasses import asdict
 import subprocess
 import uuid
 from pathlib import Path
@@ -12,6 +15,14 @@ from lxml import etree
 
 from ..config import PATHS, SETTINGS, alias_path, env_for_tools, require_file
 from .catalog import build_catalog
+from .agent_assets import (
+    AGGREGATE_LABELS,
+    MetricAggregationError,
+    _REGION_KEYS,
+    _norm_metric,
+    _norm_unit,
+    apply_corrections_long,
+)
 from .processes import JobCancelled, run_streaming
 
 
@@ -199,7 +210,7 @@ def trim_result_years(path: Path, last_year: int) -> None:
     temporary.replace(path)
 
 
-def parse_result_csv(path: Path) -> list[dict[str, Any]]:
+def parse_result_csv(path: Path, *, include_block: bool = False) -> list[dict[str, Any]]:
     """Parse ModelInterface batch CSV which may contain multiple titled sections."""
     import csv
 
@@ -208,6 +219,7 @@ def parse_result_csv(path: Path) -> list[dict[str, Any]]:
         reader = csv.reader(fh)
         header: list[str] | None = None
         section = ""
+        block = 0
         for raw in reader:
             if not raw:
                 continue
@@ -215,72 +227,392 @@ def parse_result_csv(path: Path) -> list[dict[str, Any]]:
             if first.startswith('"') and first.endswith('"'):
                 first = first[1:-1]
             # A title line is a single non-empty cell followed by a header line starting with scenario
-            if len([c for c in raw if c.strip()]) == 1 and not first.lower().startswith("scenario"):
+            if first and len([c for c in raw if c.strip()]) == 1 and not first.lower().startswith("scenario"):
                 section = first
                 header = None
                 continue
             if first.lower() == "scenario":
                 header = [c.strip() for c in raw]
+                labels = [c.casefold() for c in header if c]
+                if len(labels) != len(set(labels)):
+                    raise ValueError("Duplicate columns in the result CSV.")
+                block += 1
                 continue
             if header and len(raw) >= 2:
+                if len(raw) > len(header) and any(str(c).strip() for c in raw[len(header):]):
+                    raise ValueError("Malformed row in the result CSV.")
                 rec = {header[i]: raw[i] for i in range(min(len(header), len(raw))) if header[i]}
                 rec["__section"] = section
+                if include_block:
+                    rec["__section_block"] = block
                 rows.append(rec)
     return rows
+
+
+_YEAR_COLUMN = re.compile(r"(?:19|20|21)\d{2}")
+_NON_ADDITIVE_TITLE = re.compile(
+    r"\b(?:prices?|rates?|shares?|ratios?|intensit(?:y|ies)|efficienc(?:y|ies)|"
+    r"concentration|temperature|forcing|yield|productivity|cost\s+per|capacity\s+factor|"
+    r"load\s+factor|utilization|average|index|elasticity|multiplier|coefficients?|"
+    r"per\s+capita|per\s+unit|unit\s+cost|leveli[sz]ed\s+cost|lcoe|abatement\s+cost|"
+    r"shadow\s+price|carbon\s+tax|tax\s+rate|discount\s+rate|markup|margin)\b"
+    r"|价格|碳价|电价|油价|气价|煤价|单价|增速|增长率|占比|份额|比例|强度|浓度|效率|温度|人均|比率|税率|负荷率|利用率|折现率|指数|平均|系数|乘数|单位成本|平准化成本|边际减排成本",
+    re.IGNORECASE,
+)
+_NON_ADDITIVE_UNIT = re.compile(
+    r"%|°|/\s*cap|\b(?:percent|percentage|fraction|ratio|ppm|ppb|pje|index|dimensionless|unitless|"
+    r"deg\s*[cf]|celsius|kelvin|fahrenheit|ph)\b|^(?:val|na|n/a|none|1|k|-)$",
+    re.IGNORECASE,
+)
+_AGGREGATES = AGGREGATE_LABELS | {
+    "all regions", "all sectors", "all fuels", "all technologies", "all markets",
+    "all commodities", "all industries", "all crops", "subtotal", "sub-total",
+    "grand total", "national total", "regional total", "rest of china",
+}
+_AGGREGATE_PATTERN = re.compile(
+    r"^(?:(?:grand|national|regional)\s+|sub[-\s]*)?total$|^all\s+(?:regions|sectors|fuels|technologies|markets|commodities|industries|crops|categories)$"
+)
+_CHINA_NATIONAL = {"china", "中国"}
+_CHINA_GRIDS = {
+    "central china grid",
+    "china southern power grid",
+    "east china grid",
+    "north china grid",
+    "northeast china grid",
+    "northwest china grid",
+    "华中电网", "南方电网", "华东电网", "华北电网", "东北电网", "西北电网",
+}
+_CHINA_PROVINCES_BASE = {
+    "ah", "bj", "cq", "fj", "gd", "gs", "gx", "gz", "ha", "hb", "he", "hi", "hk",
+    "hl", "hn", "jl", "js", "jx", "ln", "mc", "nm", "nx", "qh", "sc", "sd", "sh",
+    "sn", "sx", "tj", "xj", "xz", "yn", "zj",
+    "anhui", "beijing", "chongqing", "fujian", "guangdong", "gansu", "guangxi",
+    "guizhou", "henan", "hubei", "hebei", "hainan", "hong kong", "heilongjiang",
+    "hunan", "jilin", "jiangsu", "jiangxi", "liaoning", "macau", "inner mongolia",
+    "neimenggu", "ningxia", "qinghai", "sichuan", "shandong", "shanghai", "shaanxi",
+    "shanxi", "tianjin", "xinjiang", "tibet", "xizang", "yunnan", "zhejiang",
+    "安徽", "北京", "重庆", "福建", "广东", "甘肃", "广西", "贵州", "河南", "湖北",
+    "河北", "海南", "香港", "黑龙江", "湖南", "吉林", "江苏", "江西", "辽宁", "澳门",
+    "内蒙古", "宁夏", "青海", "四川", "山东", "上海", "陕西", "山西", "天津", "新疆",
+    "西藏", "云南", "浙江",
+}
+
+
+def _china_provinces() -> set[str]:
+    provinces = set(_CHINA_PROVINCES_BASE)
+    mapping = PATHS.extdata / "gcam-china" / "province_names_mappings.csv"
+    if mapping.is_file():
+        try:
+            from . import csv_engine
+
+            header = csv_engine.read_header(mapping)
+            frame = csv_engine.read_dataframe(mapping, header)
+            for col in ("province", "province.name", "region", "name"):
+                if col in frame.columns:
+                    provinces.update(
+                        _norm_metric(val)
+                        for val in frame[col].tolist()
+                        if str(val).strip()
+                    )
+        except Exception:
+            pass
+    return provinces
+
+
+def metric_is_non_additive(section: str, unit: str) -> bool:
+    unit = _norm_unit(unit).casefold()
+    if _NON_ADDITIVE_TITLE.search(section) or _NON_ADDITIVE_UNIT.search(unit):
+        return True
+    # Physical flows per time remain additive over disjoint regions or sectors.
+    # Other denominators, including energy, people and area, have no such rule.
+    parts = re.split(r"\s*(?:/|\bper\b)\s*", unit)
+    return len(parts) > 1 and not (
+        len(parts) == 2 and parts[1] in {"yr", "year", "a", "years", "yrs", "day", "d", "hour", "hr", "h", "s"}
+    ) or bool(re.search(r"[−-]1\b|⁻¹", unit))
+
+
+def result_cells(
+    records: list[dict[str, Any]],
+    *,
+    year_keys: tuple[str, ...] = (),
+    default_unit: str = "",
+    value_column: str = "",
+) -> list[dict[str, Any]]:
+    """Normalize wide and long result rows into numeric source cells with their full grain."""
+    cells = []
+    val_col = value_column.casefold().strip()
+    fallback_unit = _norm_unit(default_unit)
+    for rec in records:
+        columns = {str(key).casefold().strip(): key for key in rec}
+        wide = [key for key in columns if _YEAR_COLUMN.fullmatch(key)]
+        if wide:
+            values = [(key, columns[key]) for key in wide if not year_keys or key in year_keys]
+            excluded_val = set()
+        elif "year" in columns and (val_col or "value") in columns:
+            target_val_key = val_col or "value"
+            year = str(rec[columns["year"]]).strip()
+            values = [(year, columns[target_val_key])] if _YEAR_COLUMN.fullmatch(year) else []
+            excluded_val = {target_val_key}
+        else:
+            continue
+        dimensions = {
+            key: str(rec[column] or "").strip()
+            for key, column in columns.items()
+            if key not in {"__section", "__section_block", "unit", "units", "year", "value"} | excluded_val
+            and key not in wide
+        }
+        units_val = _norm_unit(rec.get(columns.get("units"), "")) if "units" in columns else ""
+        unit_val = _norm_unit(rec.get(columns.get("unit"), "")) if "unit" in columns else ""
+        unit_conflict = bool(units_val and unit_val and units_val != unit_val)
+        unit = units_val or unit_val or fallback_unit
+        for year, column in values:
+            raw_value = rec[column]
+            if isinstance(raw_value, bool):
+                value = math.nan
+            else:
+                try:
+                    value = float(raw_value)
+                except (ValueError, TypeError, OverflowError):
+                    value = math.nan
+            cell = {
+                "section": rec.get("__section", ""),
+                "block": rec.get("__section_block", 0),
+                "dimensions": dimensions,
+                "unit": unit,
+                "year": int(year),
+                "value_key": column,
+                "value": value if math.isfinite(value) else None,
+            }
+            if unit_conflict:
+                cell["__unit_conflict"] = True
+            cells.append(cell)
+    return cells
+
+
+def cell_coordinates(cell: dict[str, Any], *, ignore_scenario: bool = False) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        sorted(
+            (key, _norm_metric(value))
+            for key, value in cell["dimensions"].items()
+            if not (ignore_scenario and key == "scenario")
+        )
+    )
+
+
+def aggregate_metric(
+    cells: list[dict[str, Any]],
+    *,
+    allow_unknown_single: bool = False,
+    spatial_sum: bool = False,
+    ignore_scenario: bool = False,
+) -> tuple[float, str]:
+    """Sum compatible source cells at one year and grain, or read a singleton directly."""
+    if not cells:
+        raise MetricAggregationError("missing_data", "No rows match the selected year and filters.")
+    if len({cell["block"] for cell in cells}) != 1:
+        raise MetricAggregationError("ambiguous_section", "The section title identifies more than one table.")
+    if any(
+        cell["value"] is None or isinstance(cell["value"], bool) or not math.isfinite(cell["value"])
+        for cell in cells
+    ):
+        raise MetricAggregationError("missing_data", "The selection contains missing or invalid numbers.")
+    if any(cell.get("__unit_conflict") for cell in cells):
+        raise MetricAggregationError("incompatible_units", "The selection has conflicting unit columns.")
+    units = {_norm_unit(cell["unit"]) for cell in cells}
+    if len(units) != 1 or ("" in units and (len(cells) > 1 or not allow_unknown_single)):
+        raise MetricAggregationError("incompatible_units", "The selection needs one explicit, consistent unit.")
+    unit = next(iter(units))
+    coordinates = [cell_coordinates(cell, ignore_scenario=ignore_scenario) for cell in cells]
+    if len(set(coordinates)) != len(cells):
+        raise MetricAggregationError("ambiguous_grain", "The selection contains duplicate rows at the same grain.")
+    dimensions = defaultdict(set)
+    for coordinate in coordinates:
+        for key, value in coordinate:
+            dimensions[key].add(value)
+    if len({tuple(key for key, _ in coordinate) for coordinate in coordinates}) > 1 or (
+        not ignore_scenario and len(dimensions["scenario"]) > 1
+    ):
+        raise MetricAggregationError("ambiguous_grain", "Filter to one scenario and a consistent set of dimensions.")
+    provinces = _china_provinces()
+    for key, members in dimensions.items():
+        if len(members) > 1:
+            if "" in members or members & _AGGREGATES or any(_AGGREGATE_PATTERN.fullmatch(m) for m in members):
+                raise MetricAggregationError(
+                    "double_counting",
+                    "The selection mixes totals or missing scope with detail, or overlaps aggregates.",
+                )
+            if key in _REGION_KEYS:
+                has_china = bool(members & _CHINA_NATIONAL)
+                has_grid = bool(members & _CHINA_GRIDS)
+                has_province = bool(members & provinces)
+                if (has_china and (has_province or has_grid)) or (has_grid and has_province):
+                    raise MetricAggregationError(
+                        "double_counting",
+                        "The selection mixes China national, regional grid, and provincial rows.",
+                    )
+    if (spatial_sum or len(cells) > 1) and metric_is_non_additive(cells[0]["section"], unit):
+        raise MetricAggregationError("non_additive", "This metric cannot be summed. Select a single observation per year.")
+    try:
+        total = math.fsum(cell["value"] for cell in cells)
+    except OverflowError:
+        raise MetricAggregationError("invalid_value", "The sum exceeds the numeric range.") from None
+    if not math.isfinite(total):
+        raise MetricAggregationError("invalid_value", "The sum exceeds the numeric range.")
+    return total, unit
+
+
+def _match_hit_for_cell(cell: dict[str, Any], file_hits: list[Any]) -> Any | None:
+    dims = {str(k).casefold().strip(): v for k, v in (cell.get("dimensions") or {}).items()}
+    scenario = str(dims.get("scenario") or "").strip()
+    section = str(cell.get("section") or "")
+    year = cell.get("year")
+    unit = _norm_unit(cell.get("unit") or "")
+    for hit in file_hits:
+        if (
+            hit.result_id == cell.get("result_id", "")
+            and hit.section == section
+            and hit.year == year
+            and hit.unit == unit
+            and hit.scenario == scenario
+            and (not hit.region_level or _norm_metric(dims.get(hit.region_level)) == _norm_metric(hit.region))
+            and (not hit.sector_level or _norm_metric(dims.get(hit.sector_level)) == _norm_metric(hit.sector))
+        ):
+            return hit
+    return None
 
 
 def compare_result_files(
     items: list[dict[str, Any]],
     section: str = "",
     group_by: str = "total",
+    *,
+    basis: str = "raw",
 ) -> dict[str, Any]:
-    """Build a long-format comparison dataset from several exported result CSVs."""
-    import re
+    """Build chart rows. Total uses one safe value per result, section and year."""
+    if basis not in ("raw", "corrected"):
+        raise ValueError("basis must be raw or corrected.")
+    if group_by not in ("total", "region", "sector"):
+        raise ValueError("group_by must be total, region or sector.")
+    rows = []
+    issues = []
+    seen_issues: set[tuple[Any, ...]] = set()
+    sections = set()
+    groups = defaultdict(list)
+    hits = []
+    section_units = defaultdict(set)
+    hits_by_cell: dict[tuple[str, str, int, tuple[tuple[str, str], ...]], Any] = {}
+    ungrouped_candidates: list[tuple[dict[str, Any], Any | None]] = []
 
-    rows: list[dict[str, Any]] = []
-    sections: set[str] = set()
+    def add_issue(result_id: str, metric: str, year: Any, code: str, message: str) -> None:
+        key = (result_id, metric, year, code)
+        if key not in seen_issues:
+            seen_issues.add(key)
+            issues.append({
+                "result_id": result_id,
+                "section": metric,
+                "year": year,
+                "error_code": code,
+                "error": message,
+            })
+
     for item in items:
         path = Path(item["path"])
         if not path.is_file():
             continue
-        for rec in parse_result_csv(path):
-            sec = rec.get("__section", "")
-            if not sec:
+        records = parse_result_csv(path, include_block=True)
+        sections.update(rec["__section"] for rec in records if rec["__section"])
+        cells = [
+            {**cell, "result_id": item["id"], "run_id": item.get("run_id", ""),
+             "name": item.get("name", item["id"])}
+            for cell in result_cells(records)
+            if cell["section"] and (not section or cell["section"] == section)
+        ]
+        file_hits = []
+        if basis == "corrected":
+            try:
+                cells, file_hits = apply_corrections_long(cells)
+            except MetricAggregationError as exc:
+                add_issue(item["id"], section, None, exc.code, str(exc))
                 continue
-            sections.add(sec)
-            if section and sec != section:
+        for cell in cells:
+            if cell["value"] is not None:
+                section_units[cell["section"]].add(cell["unit"])
+            if group_by == "total":
+                if "original_value" in cell:
+                    key_hit = _match_hit_for_cell(cell, file_hits)
+                    if key_hit is not None:
+                        hits_by_cell[(cell["result_id"], cell["section"], cell["year"], cell_coordinates(cell))] = key_hit
+                groups[(cell["result_id"], cell["section"], cell["year"])].append(cell)
                 continue
-            year_cols = [c for c in rec.keys() if re.fullmatch(r"(19|20|21)\d{2}", str(c))]
-            if not year_cols:
-                continue
-            if group_by == "region":
-                group = rec.get("region") or rec.get("province") or "National"
-            elif group_by == "sector":
-                group = rec.get("sector") or rec.get("subsector") or rec.get("fuel") or "Total"
-            else:
-                group = "Total"
-            for y in year_cols:
-                raw = rec.get(y, "")
-                try:
-                    val = float(raw)
-                except (TypeError, ValueError):
-                    continue
-                rows.append(
-                    {
-                        "result_id": item["id"],
-                        "run_id": item.get("run_id", ""),
-                        "name": item.get("name", item["id"]),
-                        "section": sec,
-                        "group": str(group),
-                        "year": int(y),
-                        "value": val,
-                    }
+            if cell["value"] is None:
+                add_issue(
+                    cell["result_id"],
+                    cell["section"],
+                    cell["year"],
+                    "missing_data",
+                    "The cell contains missing or invalid numbers.",
                 )
+                continue
+            dims = cell["dimensions"]
+            keys = ("region", "province") if group_by == "region" else ("sector", "subsector", "fuel")
+            group = next((dims[k] for k in keys if dims.get(k)), "National" if group_by == "region" else "Total")
+            row = {k: v for k, v in cell.items() if k not in {"block", "value_key", "__unit_conflict"}} | {
+                "group": group,
+                "aggregation": "source_cell",
+                "basis": basis,
+            }
+            if "original_value" in cell:
+                row["corrected_value"] = cell["value"]
+            matched_hit = _match_hit_for_cell(cell, file_hits) if "original_value" in cell else None
+            ungrouped_candidates.append((row, matched_hit, bool(cell.get("__unit_conflict"))))
+
+    if group_by != "total":
+        for row, matched_hit, unit_conflict in ungrouped_candidates:
+            if len(section_units[row["section"]]) > 1 or unit_conflict:
+                add_issue(
+                    row["result_id"],
+                    row["section"],
+                    row["year"],
+                    "incompatible_units",
+                    "Comparison requires the same unit throughout a section.",
+                )
+                continue
+            rows.append(row)
+            if matched_hit is not None:
+                hits.append(matched_hit)
+
+    for (result_id, metric, year), cells in groups.items():
+        try:
+            if len(section_units[metric]) > 1:
+                raise MetricAggregationError("incompatible_units", "Comparison requires the same unit throughout a section.")
+            value, unit = aggregate_metric(cells, allow_unknown_single=True)
+        except MetricAggregationError as exc:
+            add_issue(result_id, metric, year, exc.code, str(exc))
+            continue
+        sample = cells[0]
+        row = {
+            "result_id": result_id, "run_id": sample["run_id"], "name": sample["name"], "section": metric,
+            "group": "Total", "year": year, "value": value, "unit": unit, "basis": basis,
+            "aggregation": "sum" if len(cells) > 1 else "single_observation",
+        }
+        if any("original_value" in cell for cell in cells):
+            originals = [{**cell, "value": cell.get("original_value", cell["value"])} for cell in cells]
+            try:
+                row["original_value"] = aggregate_metric(originals, allow_unknown_single=True)[0]
+            except MetricAggregationError as exc:
+                add_issue(result_id, metric, year, exc.code, str(exc))
+                continue
+            row["corrected_value"] = value
+        rows.append(row)
+        for cell in cells:
+            if "original_value" in cell:
+                hit = hits_by_cell.get((cell["result_id"], cell["section"], cell["year"], cell_coordinates(cell)))
+                if hit is not None:
+                    hits.append(hit)
     return {
-        "sections": sorted(sections),
-        "group_by": group_by,
-        "rows": rows[:200000],
-        "total": len(rows),
+        "sections": sorted(sections), "group_by": group_by, "rows": rows[:200000], "total": len(rows),
+        "basis": basis, "issues": issues, "corrections_applied": len(hits),
+        "correction_hits": [asdict(hit) for hit in hits],
     }
 
 

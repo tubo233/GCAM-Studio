@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict, deque
 from copy import deepcopy
+import inspect
 import io
 import json
 import logging
@@ -23,6 +24,9 @@ from .hostnet import HostPathError, is_local_client, list_directory, list_drives
 from .db import connect, get_row, list_rows, utcnow
 from .services import catalog as catalog_svc
 from .services import chat as chat_svc
+from .services import agent_assets as agent_svc
+from .services import agent_export as export_svc
+from .services import agent_reports
 from .services import files as files_svc
 from .services import input_history, parameter_editor, gcam_run, jobs, preflight, profiles, provincial_integration, queries, r_build, scenario_config
 from .services.data_migrate import DataMigrateError, migrate_data_dir, same_data_dir
@@ -116,7 +120,7 @@ def put_settings(request: Request, body: dict[str, Any] = Body(...)) -> dict[str
     new.llm_base_url = new.llm_base_url.strip()
     new.llm_model = new.llm_model.strip()
     if new.llm_base_url and not chat_svc.valid_base_url(new.llm_base_url):
-        raise HTTPException(400, "数据对话地址须为 HTTP 或 HTTPS，不能包含凭据、查询参数或片段。")
+        raise HTTPException(400, "AI 智能体地址须为 HTTP 或 HTTPS，不能包含凭据、查询参数或片段。")
     if _running_job() and any(getattr(new, k) != getattr(SETTINGS, k) for k in ("gcam_root", "java", "rscript", "data_dir")):
         raise HTTPException(409, "有任务正在排队或运行，请结束后再修改模型、工具或数据目录。")
     old_dir = Path(SETTINGS.data_dir)
@@ -701,6 +705,26 @@ def _provincial_component_year(value: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+@app.get("/api/profiles/{pid}/preflight")
+def api_preflight(pid: str) -> dict[str, Any]:
+    """Check the profile configuration before a run and report what to fix.
+
+    Findings never block the run on their own; the UI presents them so the
+    user can decide whether to proceed.
+    """
+    _require_profile(pid)
+    raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
+    tree = scenario_config.parse_config(raw)
+    info = scenario_config.summary(tree)
+    try:
+        findings = scenario_config.preflight(tree, info, fast_mode=False)
+    except RuntimeError as exc:
+        return _ok({"findings": [{"level": "blocker", "code": "missing_input",
+                                   "message": str(exc), "hint": "", "components": []}],
+                    "inputs": info})
+    return _ok({"findings": [f.as_dict() for f in findings], "inputs": info})
+
+
 @app.get("/api/profiles/{pid}/config")
 def api_get_config(pid: str) -> dict[str, Any]:
     _require_profile(pid)
@@ -884,9 +908,117 @@ def api_start_run(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str
     return _ok(job.to_dict(), preflight=report)
 
 
+_DIAGNOSTIC_NOTE = (
+    "模型各计算期已全部求解完毕，结果数据库可用；但政策目标搜索未达标或未确认，"
+    "仅可用于诊断分析，不能作为目标达标结论。"
+)
+
+
+def _run_scope_payload(run: dict[str, Any]) -> dict[str, Any]:
+    usable = gcam_run.results_usable(run)
+    raw_scope = agent_svc.run_scope(run)
+    run_status = str(run.get("status") or "unknown")
+    target_status = raw_scope["target_status"]
+    allowed_uses = list(raw_scope["allowed_uses"])
+    validation_only = bool(run.get("validation_only"))
+    diagnostic = False
+    if not usable:
+        result_scope = "unavailable"
+        result_status = "unavailable"
+        allowed_uses = []
+    elif run_status != "success" or target_status in ("not_achieved", "unconfirmed"):
+        diagnostic = True
+        result_scope = "diagnostic"
+        result_status = "diagnostic"
+        if "target_achieved_claim" in allowed_uses:
+            allowed_uses.remove("target_achieved_claim")
+    elif validation_only:
+        diagnostic = True
+        result_scope = "validation_only"
+        result_status = "diagnostic"
+    elif target_status == "achieved":
+        result_scope = "target_achieved"
+        result_status = "available"
+    else:
+        result_scope = "scenario_analysis"
+        result_status = "available"
+
+    result_note = str(run.get("result_note") or "")
+    if usable and diagnostic and not result_note:
+        result_note = (
+            "本次为快速验证运行，结果仅限计算范围，不用于目标达标结论。"
+            if validation_only and run_status == "success"
+            else _DIAGNOSTIC_NOTE
+        )
+
+    return {
+        "target_status": target_status,
+        "allowed_uses": allowed_uses,
+        "target_status_source": raw_scope.get("target_status_source"),
+        "run_status": run_status,
+        "results_available": usable,
+        "result_scope": result_scope,
+        "result_status": result_status,
+        "scope": result_scope,
+        "diagnostic": diagnostic,
+        "result_note": result_note,
+    }
+
+
+def _scope_for_result(row: dict[str, Any], run_cache: dict[str, dict[str, Any] | None] | None = None) -> dict[str, Any]:
+    rid = str(row.get("run_id") or "")
+    run = None
+    if rid:
+        if run_cache is not None and rid in run_cache:
+            run = run_cache[rid]
+        else:
+            try:
+                run = gcam_run.find_run(rid)
+            except FileNotFoundError:
+                run = None
+            if run_cache is not None:
+                run_cache[rid] = run
+    if run is not None:
+        return _run_scope_payload(run)
+    meta = row.get("meta")
+    if isinstance(meta, dict) and meta.get("result_scope"):
+        return {
+            "target_status": meta.get("target_status", "unconfirmed"),
+            "allowed_uses": list(meta.get("allowed_uses") or []),
+            "target_status_source": meta.get("target_status_source"),
+            "run_status": meta.get("run_status", "unknown"),
+            "results_available": bool(meta.get("results_available", False)),
+            "result_scope": meta.get("result_scope", "unavailable"),
+            "result_status": meta.get("result_status", "unavailable"),
+            "scope": meta.get("scope", meta.get("result_scope", "unavailable")),
+            "diagnostic": bool(meta.get("diagnostic", False)),
+            "result_note": str(meta.get("result_note") or ""),
+        }
+    return {
+        "target_status": "unconfirmed",
+        "allowed_uses": [],
+        "target_status_source": None,
+        "run_status": "unknown",
+        "results_available": False,
+        "result_scope": "unavailable",
+        "result_status": "unavailable",
+        "scope": "unavailable",
+        "diagnostic": False,
+        "result_note": "",
+    }
+
+
+def _enrich_results(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    run_cache: dict[str, dict[str, Any] | None] = {}
+    return [{**row, **_scope_for_result(row, run_cache)} for row in rows]
+
+
 @app.get("/api/runs")
 def api_runs(profile_id: str = "") -> dict[str, Any]:
-    return _ok(gcam_run.list_runs(profile_id or None))
+    runs = gcam_run.list_runs(profile_id or None)
+    for item in runs:
+        item.update(_run_scope_payload(item))
+    return _ok(runs)
 
 
 @app.get("/api/runs/{run_id}")
@@ -895,13 +1027,16 @@ def api_run_detail(run_id: str) -> dict[str, Any]:
         data = gcam_run.find_run(run_id)
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc))
-    data["results"] = list_rows("SELECT * FROM results WHERE run_id = ? ORDER BY created_at DESC", (run_id,))
+    data.update(_run_scope_payload(data))
+    rows = list_rows("SELECT * FROM results WHERE run_id = ? ORDER BY created_at DESC", (run_id,))
+    data["results"] = _enrich_results(rows)
     return _ok(data)
 
 
 @app.get("/api/runs/{run_id}/results")
 def api_run_results(run_id: str) -> dict[str, Any]:
-    return _ok(list_rows("SELECT * FROM results WHERE run_id = ? ORDER BY created_at DESC", (run_id,)))
+    rows = list_rows("SELECT * FROM results WHERE run_id = ? ORDER BY created_at DESC", (run_id,))
+    return _ok(_enrich_results(rows))
 
 
 @app.post("/api/runs/{run_id}/query")
@@ -913,11 +1048,18 @@ def api_run_query(run_id: str, body: dict[str, Any] = Body(...)) -> dict[str, An
     query_ids = body.get("query_ids") or []
     name = body.get("name") or "查询结果"
     db_path = Path(run["db"]) if run.get("db") else None
-    if run.get("status") != "success" or db_path is None or not db_path.is_dir() or not any(db_path.glob("*.basex")):
+    has_db = db_path is not None and db_path.is_dir() and any(db_path.glob("*.basex"))
+    if not has_db:
+        raise HTTPException(400, "该运行没有有效数据库。")
+    # A run may have failed in the policy target search after the model body
+    # already solved every period. Those results are sound and queryable; the
+    # run is flagged as diagnostic and not meeting the climate target.
+    if run.get("status") != "success" and not gcam_run.results_usable(run):
         raise HTTPException(400, "该运行尚未成功完成，或没有有效数据库。")
 
+    scope_info = _run_scope_payload(run)
+
     def fn(job: jobs.Job) -> Any:
-        result_id = f"{run_id}-{len(job.logs)}"
         job.check_cancelled()
         out_dir = Path(run["run_dir"]) / "results" / f"query-{uuid.uuid4().hex}"
         job.log(f"开始查询 {len(query_ids)} 条，数据库：{db_path}")
@@ -925,12 +1067,13 @@ def api_run_query(run_id: str, body: dict[str, Any] = Body(...)) -> dict[str, An
                                   process_cb=job.register_process, stop_year=gcam_run.last_calculated_year(run))
         job.check_cancelled()
         result_id = f"{run_id}-{uuid.uuid4().hex[:12]}"
+        res["result_id"] = result_id
+        res.update(scope_info)
         with connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO results(id,run_id,query_set_id,name,path,rows,created_at,meta) VALUES(?,?,?,?,?,?,?,?)",
                 (result_id, run_id, body.get("query_set_id", ""), name, res["csv"], res["rows"], jobs.utcnow(), json.dumps(res, ensure_ascii=False)),
             )
-        res["result_id"] = result_id
         return res
 
     job = jobs.MANAGER.submit("query", f"查询导出 · {run_id}", fn, profile_id=run["profile_id"])
@@ -985,12 +1128,24 @@ async def api_job_events(job_id: str, request: Request, after: int = -1):
 @app.get("/api/results")
 def api_results(run_id: str = "") -> dict[str, Any]:
     if run_id:
-        return _ok(list_rows("SELECT * FROM results WHERE run_id = ? ORDER BY created_at DESC", (run_id,)))
-    return _ok(list_rows("SELECT * FROM results ORDER BY created_at DESC"))
+        rows = list_rows("SELECT * FROM results WHERE run_id = ? ORDER BY created_at DESC", (run_id,))
+    else:
+        rows = list_rows("SELECT * FROM results ORDER BY created_at DESC")
+    return _ok(_enrich_results(rows))
+
+
+@app.get("/api/results/{result_id}")
+def api_result_detail(result_id: str) -> dict[str, Any]:
+    row = get_row("SELECT * FROM results WHERE id = ?", (result_id,))
+    if not row:
+        raise HTTPException(404, "结果不存在")
+    return _ok({**row, **_scope_for_result(row), "file_exists": Path(row["path"]).is_file()})
 
 
 @app.get("/api/compare/results")
-def api_compare_results(ids: str, section: str = "", group_by: str = "total") -> dict[str, Any]:
+def api_compare_results(ids: str, section: str = "", group_by: str = "total", basis: str = "raw") -> dict[str, Any]:
+    if basis not in ("raw", "corrected"):
+        raise HTTPException(400, "basis 必须是 raw 或 corrected。")
     result_ids = [x for x in ids.split(",") if x]
     if len(result_ids) < 2:
         raise HTTPException(400, "至少选择两个结果")
@@ -1001,15 +1156,63 @@ def api_compare_results(ids: str, section: str = "", group_by: str = "total") ->
             items.append(row)
     if len(items) < 2:
         raise HTTPException(404, "结果记录不足")
-    return _ok(queries.compare_result_files(items, section=section, group_by=group_by))
+    data = queries.compare_result_files(items, section=section, group_by=group_by, basis=basis)
+    run_cache: dict[str, dict[str, Any] | None] = {}
+    item_scopes = [
+        {"result_id": row["id"], "run_id": row["run_id"], "name": row.get("name", row["id"]), **_scope_for_result(row, run_cache)}
+        for row in items
+    ]
+    any_diagnostic = any(s["diagnostic"] for s in item_scopes)
+    all_available = all(s["results_available"] for s in item_scopes)
+    all_achieved = all(s["target_status"] == "achieved" for s in item_scopes)
+    any_not_achieved = any(s["target_status"] == "not_achieved" for s in item_scopes)
+    common_uses = list(item_scopes[0]["allowed_uses"])
+    for s in item_scopes[1:]:
+        allowed_set = set(s["allowed_uses"])
+        common_uses = [u for u in common_uses if u in allowed_set]
+    if all_achieved:
+        agg_target = "achieved"
+    elif any_not_achieved:
+        agg_target = "not_achieved"
+    elif all(s["target_status"] == "not_applicable" for s in item_scopes):
+        agg_target = "not_applicable"
+    else:
+        agg_target = "unconfirmed"
+    if not all_available:
+        agg_scope = "unavailable"
+        agg_status = "unavailable"
+    elif any_diagnostic:
+        agg_scope = "diagnostic"
+        agg_status = "diagnostic"
+    elif all_achieved:
+        agg_scope = "target_achieved"
+        agg_status = "available"
+    else:
+        agg_scope = "scenario_analysis"
+        agg_status = "available"
+    notes = "；".join(dict.fromkeys(s["result_note"] for s in item_scopes if s.get("result_note")))
+    data.update({
+        "scopes": item_scopes,
+        "scope": agg_scope,
+        "result_scope": agg_scope,
+        "result_status": agg_status,
+        "target_status": agg_target,
+        "allowed_uses": common_uses,
+        "diagnostic": any_diagnostic,
+        "results_available": all_available,
+        "result_note": notes,
+    })
+    return _ok(data)
 
 
 @app.get("/api/results/{result_id}/preview")
 def api_result_preview(result_id: str, offset: int = 0, limit: int = 200) -> dict[str, Any]:
     row = get_row("SELECT * FROM results WHERE id = ?", (result_id,))
-    if not row:
+    if not row or not Path(row["path"]).is_file():
         raise HTTPException(404, "结果不存在")
-    return _ok(queries.result_preview(Path(row["path"]), offset=offset, limit=limit))
+    preview = queries.result_preview(Path(row["path"]), offset=offset, limit=limit)
+    preview.update({"result_id": row["id"], "run_id": row["run_id"], "name": row.get("name", ""), **_scope_for_result(row)})
+    return _ok(preview)
 
 
 @app.get("/api/results/{result_id}/download")
@@ -1192,7 +1395,7 @@ _MAX_CHAT_UPLOAD = 8 * 1024 * 1024
 
 def _require_chat_console(request: Request) -> None:
     if not is_local_client(_client_host(request)) or request.url.hostname not in _CHAT_HOSTS:
-        raise HTTPException(403, "数据对话仅在模型主机的本地网页开放。")
+        raise HTTPException(403, "AI 智能体仅在模型主机的本地网页开放。")
     origin = request.headers.get("origin")
     if origin:
         try:
@@ -1200,7 +1403,7 @@ def _require_chat_console(request: Request) -> None:
         except ValueError:
             local_origin = False
         if not local_origin or request.headers.get("sec-fetch-site") == "cross-site":
-            raise HTTPException(403, "请从本机 Studio 页面使用数据对话。")
+            raise HTTPException(403, "请从本机 Studio 页面使用 AI 智能体。")
 
 
 @app.get("/api/chat/status")
@@ -1210,6 +1413,12 @@ def chat_status(request: Request) -> dict[str, Any]:
                 "api_key_configured": bool(llm_api_key())})
 
 
+@app.post("/api/chat/test")
+async def chat_test(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    return _ok(await chat_svc.test_connection())
+
+
 @app.post("/api/chat")
 async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> StreamingResponse:
     _require_chat_console(request)
@@ -1217,7 +1426,7 @@ async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> Str
     if not isinstance(question, str) or not question.strip() or len(question) > 12000:
         raise HTTPException(400, "请输入 1 至 12000 个字符的问题。")
     if not chat_svc.configured():
-        raise HTTPException(400, "请先配置数据对话的服务地址、模型和 API Key。")
+        raise HTTPException(400, "请先配置 AI 智能体的服务地址、模型和 API Key。")
     history = body.get("history")
     history = [item for item in history[-12:] if isinstance(item, dict)] if isinstance(history, list) else []
     pid = body.get("profile_id") or ""
@@ -1226,16 +1435,108 @@ async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> Str
     if pid:
         pid = _require_profile(pid)["id"]
 
+    raw_basis = body.get("basis")
+    if "basis" not in body or raw_basis is None:
+        basis = "raw"
+    elif isinstance(raw_basis, str) and raw_basis.strip() in ("raw", "corrected"):
+        basis = raw_basis.strip()
+    else:
+        raise HTTPException(400, "数据口径无效，请选择 raw 或 corrected。")
+
+    raw_require_target = body.get("require_target")
+    if "require_target" not in body or raw_require_target is None:
+        require_target = False
+    elif isinstance(raw_require_target, bool):
+        require_target = raw_require_target
+    else:
+        raise HTTPException(400, "require_target 必须是布尔值。")
+
+    raw_template_id = body.get("template_id")
+    if "template_id" not in body or raw_template_id is None:
+        template_id = ""
+    elif isinstance(raw_template_id, str):
+        template_id = raw_template_id.strip()
+    else:
+        raise HTTPException(400, "报告模版 ID 无效。")
+    if template_id and agent_svc.load_template(template_id) is None:
+        raise HTTPException(400, "所选报告模版不存在。")
+
+    sig = inspect.signature(chat_svc.stream_answer)
+    params = sig.parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    stream_kwargs: dict[str, Any] = {}
+    if has_varkw or "basis" in params:
+        stream_kwargs["basis"] = basis
+    if has_varkw or "require_target" in params:
+        stream_kwargs["require_target"] = require_target
+    if has_varkw or "template_id" in params:
+        stream_kwargs["template_id"] = template_id
+
     def frame(event, payload):
         return f"event: {event}\ndata: " + json.dumps(chat_svc.json_safe(payload), ensure_ascii=False, allow_nan=False) + "\n\n"
 
     async def generate():
         try:
-            async for event, payload in chat_svc.stream_answer(question, history, pid):
-                yield frame(event, payload)
+            async for event, payload in chat_svc.stream_answer(question, history, pid, **stream_kwargs):
+                if event == "done":
+                    done_data = payload if isinstance(payload, dict) else {}
+                    report_id = done_data.get("report_id")
+                    if report_id:
+                        report = agent_reports.load_report(str(report_id))
+                        if (
+                            report.get("basis") != basis
+                            or (require_target and not report.get("require_target"))
+                            or report.get("template_id") != template_id
+                        ):
+                            raise ValueError("报告参数与请求不一致。")
+                        done_payload = {
+                            **done_data,
+                            "report_id": report["report_id"],
+                            "report_url": done_data.get("report_url") or report["report_url"],
+                            "answer": done_data["answer"] if "answer" in done_data else report["answer"],
+                            "answer_source": done_data.get("answer_source") or report["answer_source"],
+                            "artifacts": done_data["artifacts"] if "artifacts" in done_data else report["artifacts"],
+                            "evidence": done_data["evidence"] if "evidence" in done_data else report["evidence"],
+                            "tools": done_data["tools"] if "tools" in done_data else report["tools"],
+                            "basis": report["basis"],
+                            "require_target": report["require_target"],
+                            "template_id": report["template_id"],
+                            "template": report.get("template"),
+                        }
+                    else:
+                        report = agent_reports.create_report(
+                            question=question,
+                            draft=str(done_data.get("answer") or ""),
+                            evidence=done_data.get("evidence") or (),
+                            trace=done_data.get("tools") or (),
+                            template_id=template_id,
+                            basis=basis,
+                            require_target=require_target,
+                        )
+                        if report["artifacts"]:
+                            yield frame("artifacts", {"items": report["artifacts"]})
+                        done_payload = {
+                            **done_data,
+                            "report_id": report["report_id"],
+                            "report_url": report["report_url"],
+                            "answer": report["answer"],
+                            "answer_source": report["answer_source"],
+                            "artifacts": report["artifacts"],
+                            "evidence": report["evidence"],
+                            "tools": report["tools"],
+                            "basis": report["basis"],
+                            "require_target": report["require_target"],
+                            "template_id": report["template_id"],
+                            "template": report.get("template"),
+                        }
+                    yield frame("done", done_payload)
+                else:
+                    yield frame(event, payload)
+        except (ValueError, FileNotFoundError) as exc:
+            yield frame("error", {"message": str(exc)})
         except Exception:
             logging.getLogger(__name__).exception("GCAM chat stream failed")
-            yield frame("error", {"message": "数据对话异常中断，请重试。"})
+            yield frame("error", {"message": "AI 智能体异常中断，请重试。"})
 
     return StreamingResponse(generate(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -1301,3 +1602,165 @@ def chat_template_delete(request: Request) -> dict[str, Any]:
     _require_chat_console(request)
     chat_template_file().unlink(missing_ok=True)
     return _ok({"deleted": True})
+
+
+# --------------------------------------------------------------------------- agent assets
+# The correction library and the template library only ever feed the AI agent.
+# They are read-only with respect to the model: no endpoint here writes to the
+# model directory, to a profile overlay or to an exported result CSV.
+_MAX_AGENT_UPLOAD = 20 * 1024 * 1024
+
+
+def _agent_upload_name(file: UploadFile) -> str:
+    name = Path(file.filename or "").name
+    suffix = Path(name).suffix.lower()
+    if suffix not in agent_svc.SUPPORTED_SUFFIXES:
+        raise HTTPException(400, f"暂不支持的文件格式：{suffix or name}。请上传 Excel、Word、CSV、PDF 或文本文件。")
+    return name
+
+
+@app.get("/api/agent/corrections")
+def agent_corrections_list(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    return _ok({"items": agent_svc.list_corrections()})
+
+
+@app.post("/api/agent/corrections")
+async def agent_corrections_upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    _require_chat_console(request)
+    name = _agent_upload_name(file)
+    raw = await file.read(_MAX_AGENT_UPLOAD + 1)
+    if len(raw) > _MAX_AGENT_UPLOAD:
+        raise HTTPException(400, "文件不能超过 20 MB。")
+    if not raw:
+        raise HTTPException(400, "文件内容为空。")
+    try:
+        payload = await asyncio.to_thread(agent_svc.add_correction, Path(name).stem, name, raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Could not parse the correction file")
+        raise HTTPException(400, "解析校正文件失败，请确认表格含指标、年份、数值三列。") from exc
+    return _ok({"id": payload["id"], "name": payload["name"], "rows": len(payload["rows"]),
+                "notes": payload.get("notes", [])})
+
+
+@app.post("/api/agent/corrections/{corr_id}/toggle")
+def agent_corrections_toggle(request: Request, corr_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _require_chat_console(request)
+    enabled = bool(body.get("enabled", True))
+    try:
+        item = agent_svc.toggle_correction(corr_id, enabled)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return _ok(item)
+
+
+@app.delete("/api/agent/corrections/{corr_id}")
+def agent_corrections_delete(request: Request, corr_id: str) -> dict[str, Any]:
+    _require_chat_console(request)
+    agent_svc.delete_correction(corr_id)
+    return _ok({"deleted": True, "id": corr_id})
+
+
+@app.get("/api/agent/templates")
+def agent_templates_list(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    return _ok({"items": agent_svc.list_templates()})
+
+
+@app.post("/api/agent/templates")
+async def agent_templates_upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    _require_chat_console(request)
+    name = _agent_upload_name(file)
+    raw = await file.read(_MAX_AGENT_UPLOAD + 1)
+    if len(raw) > _MAX_AGENT_UPLOAD:
+        raise HTTPException(400, "文件不能超过 20 MB。")
+    if not raw:
+        raise HTTPException(400, "文件内容为空。")
+    try:
+        payload = await asyncio.to_thread(agent_svc.add_template, Path(name).stem, name, raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Could not parse the template file")
+        raise HTTPException(400, "解析模版文件失败。") from exc
+    return _ok({"id": payload["id"], "name": payload["name"], "modes": payload.get("modes", []),
+                "sections": payload.get("sections", [])[:12]})
+
+
+@app.delete("/api/agent/templates/{tpl_id}")
+def agent_templates_delete(request: Request, tpl_id: str) -> dict[str, Any]:
+    _require_chat_console(request)
+    agent_svc.delete_template(tpl_id)
+    return _ok({"deleted": True, "id": tpl_id})
+
+
+@app.get("/api/agent/corrections/log")
+def agent_corrections_log(request: Request, limit: int = Query(200, ge=1, le=2000)) -> dict[str, Any]:
+    """Return the audit trail of the corrections that were applied."""
+    _require_chat_console(request)
+    path = agent_svc.agent_root() / "logs" / "corrections.log"
+    if not path.is_file():
+        return _ok({"exists": False, "text": ""})
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return _ok({"exists": False, "text": ""})
+    lines = text.splitlines()
+    return _ok({"exists": True, "text": "\n".join(lines[-limit:])})
+
+
+@app.get("/api/agent/reports/{report_id}")
+def agent_report_get(request: Request, report_id: str) -> dict[str, Any]:
+    _require_chat_console(request)
+    try:
+        report = agent_reports.load_report(report_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _ok(report)
+
+
+@app.get("/api/agent/reports/{report_id}/evidence/{evidence_id}")
+def agent_report_evidence_get(request: Request, report_id: str, evidence_id: str) -> dict[str, Any]:
+    _require_chat_console(request)
+    try:
+        record = agent_reports.load_evidence(report_id, evidence_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _ok(record)
+
+
+@app.post("/api/agent/export")
+def agent_export(request: Request, body: Any = Body(...)) -> FileResponse:
+    _require_chat_console(request)
+    if not isinstance(body, dict):
+        raise HTTPException(400, "导出请求格式无效。")
+    extra_keys = set(body) - {"report_id", "format", "template_id"}
+    if extra_keys:
+        raise HTTPException(400, "导出请求仅允许 report_id、format 和 template_id，禁止传入伪造内容。")
+    report_id = body.get("report_id")
+    fmt = body.get("format")
+    if not isinstance(report_id, str) or not report_id.strip():
+        raise HTTPException(400, "缺少有效的 report_id。")
+    if not isinstance(fmt, str) or not fmt.strip():
+        raise HTTPException(400, "缺少有效的导出格式。")
+    if "template_id" in body and body["template_id"] is not None and not isinstance(body["template_id"], str):
+        raise HTTPException(400, "模版 ID 无效。")
+    template_id = body.get("template_id") if body.get("template_id") is not None else ""
+    try:
+        content, filename, media_type = export_svc.export_report(report_id.strip(), fmt, template_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    saved_path = export_svc.save_export(content, filename)
+    return FileResponse(
+        path=str(saved_path),
+        media_type=media_type,
+        filename=filename,
+    )

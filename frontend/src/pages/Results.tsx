@@ -33,6 +33,73 @@ import type { Job, QueryItem, RunInfo } from '../types'
 
 const { Text } = Typography
 
+type ResultRun = RunInfo
+
+type ResultRow = { id: string; name: string; path?: string; rows?: number; created_at?: string }
+type ResultPreview = { columns: string[]; rows: Record<string, unknown>[]; total: number; offset: number }
+
+const RUN_STATUS_LABELS: Record<string, string> = {
+  success: '完成', failed: '失败', cancelled: '已取消', running: '运行中', pending: '等待中',
+  queued: '排队中', interrupted: '已中断', 'dry-run': '仅检查',
+}
+
+function describeRun(run: ResultRun) {
+  const target = String(run.target_status ?? '').toLowerCase()
+  const outcome = String(run.target_outcome ?? '').toLowerCase()
+  const resultStatus = run.result_status?.toLowerCase()
+  const scope = run.result_scope?.toLowerCase()
+  const findPath = run.find_path ?? run.inputs?.find_path
+  const diagnostic =
+    scope === 'diagnostic' ||
+    resultStatus === 'diagnostic' ||
+    run.status !== 'success' ||
+    ['0', 'failed', 'unmet', 'not_achieved'].includes(target) ||
+    outcome === 'not_achieved' ||
+    Boolean(run.target_error)
+  let targetLabel = '目标未确认'
+  let targetColor = 'gold'
+  if (run.validation_only) {
+    targetLabel = '快速验证 · 目标未确认'
+    targetColor = 'orange'
+  } else if (['0', 'unmet', 'not_achieved'].includes(target) || outcome === 'not_achieved') {
+    targetLabel = '目标未达成'
+    targetColor = 'orange'
+  } else if (
+    target === 'failed' ||
+    (Boolean(run.target_error) && !['1', 'confirmed', 'achieved', 'target_met', 'target_achieved'].includes(target))
+  ) {
+    targetLabel = '目标搜索失败'
+    targetColor = 'red'
+  } else if (
+    findPath === false ||
+    ['no_target', 'not_required', 'not_requested', 'not_applicable'].includes(target) ||
+    outcome === 'not_applicable'
+  ) {
+    targetLabel = '无目标'
+    targetColor = 'default'
+  } else if (
+    (['1', 'confirmed', 'achieved', 'target_met', 'target_achieved'].includes(target) || outcome === 'achieved') &&
+    !run.target_error &&
+    run.status === 'success'
+  ) {
+    targetLabel = '目标已确认'
+    targetColor = 'green'
+  } else if (target === 'unknown' || outcome === 'unknown' || (findPath == null && !target)) {
+    targetLabel = '目标未知（历史记录）'
+    targetColor = 'default'
+  }
+  return {
+    runLabel: RUN_STATUS_LABELS[run.status || ''] || run.status || '未提供',
+    targetLabel,
+    targetColor,
+    diagnostic,
+  }
+}
+
+const PREVIEW_LIMIT = 300
+const CHART_LIMIT = 12
+
+
 export default function Results() {
   const nav = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -41,16 +108,20 @@ export default function Results() {
   const tab = searchParams.get('tab') === 'compare' ? 'compare' : 'query'
   const urlRunId = searchParams.get('runId') || ''
 
-  const [runs, setRuns] = useState<RunInfo[]>([])
+  const [runs, setRuns] = useState<ResultRun[]>([])
   const [runsLoaded, setRunsLoaded] = useState(false)
+  const [runsError, setRunsError] = useState(false)
+  const [excludedUrlRun, setExcludedUrlRun] = useState<ResultRun | null>(null)
   const [runId, setRunId] = useState(urlRunId)
   const [queries, setQueries] = useState<QueryItem[]>([])
   const [group, setGroup] = useState('')
   const [search, setSearch] = useState('')
   const [selected, setSelected] = useState<string[]>([])
-  const [results, setResults] = useState<any[]>([])
-  const [preview, setPreview] = useState<any>(null)
+  const [results, setResults] = useState<ResultRow[]>([])
+  const [resultsError, setResultsError] = useState(false)
+  const [preview, setPreview] = useState<ResultPreview | null>(null)
   const [previewId, setPreviewId] = useState('')
+  const [previewError, setPreviewError] = useState(false)
   const [jobId, setJobId] = useState('')
   const [drawer, setDrawer] = useState(false)
   const [running, setRunning] = useState(false)
@@ -68,35 +139,45 @@ export default function Results() {
   }, [profiles])
 
   const activeRun = runs.find((run) => run.run_id === runId)
+  const activeRunStatus = activeRun && describeRun(activeRun)
+  const activeResult = results.find((result) => result.id === previewId)
 
   const pickDefaultRunId = useCallback(
-    (successful: RunInfo[], preferredUrlId: string, curId: string) => {
-      if (preferredUrlId && successful.some((r) => r.run_id === preferredUrlId)) {
+    (usableRuns: ResultRun[], preferredUrlId: string, curId: string) => {
+      if (preferredUrlId && usableRuns.some((r) => r.run_id === preferredUrlId)) {
         return preferredUrlId
       }
-      if (curId && successful.some((r) => r.run_id === curId)) {
+      if (curId && usableRuns.some((r) => r.run_id === curId)) {
         return curId
       }
-      const activeProfileRun = activeId ? successful.find((r) => r.profile_id === activeId) : undefined
-      return activeProfileRun?.run_id || successful[0]?.run_id || ''
+      const activeProfileRun = activeId ? usableRuns.find((r) => r.profile_id === activeId) : undefined
+      return activeProfileRun?.run_id || usableRuns[0]?.run_id || ''
     },
     [activeId],
   )
 
   const load = useCallback(async () => {
-    const [r, q] = await Promise.all([apiGet<RunInfo[]>('/api/runs'), apiGet<any>('/api/catalog/queries')])
-    const successful = r.filter((x) => x.status === 'success')
-    setRuns(successful)
+    setRunsError(false)
+    const [r, q] = await Promise.all([apiGet<ResultRun[]>('/api/runs'), apiGet<any>('/api/catalog/queries')])
+    // A run may have failed in the policy target search while the model body
+    // still solved every period. Its numbers are usable, but flagged.
+    const usable = r.filter((x) => x.results_available ?? x.status === 'success')
+    const urlMissing = urlRunId ? r.find((x) => x.run_id === urlRunId && !(x.results_available ?? x.status === 'success')) || null : null
+    setExcludedUrlRun(urlMissing)
+    setRuns(usable)
     setRunsLoaded(true)
     setQueries(q.flat)
-    const nextRunId = pickDefaultRunId(successful, urlRunId, currentRun.current)
+    const nextRunId = pickDefaultRunId(usable, urlRunId, currentRun.current)
     if (nextRunId !== currentRun.current) {
       setRunId(nextRunId)
     }
   }, [pickDefaultRunId, urlRunId])
 
   useEffect(() => {
-    load().catch(() => setRunsLoaded(true))
+    load().catch(() => {
+      setRunsError(true)
+      setRunsLoaded(true)
+    })
   }, [load])
 
   useEffect(() => {
@@ -107,27 +188,39 @@ export default function Results() {
 
   const loadResults = useCallback(async (id = currentRun.current) => {
     if (!id) return []
-    const data = await apiGet<any[]>(`/api/runs/${id}/results`)
+    setResultsError(false)
+    const data = await apiGet<ResultRow[]>(`/api/runs/${id}/results`)
     if (currentRun.current === id) setResults(data)
     return data
   }, [])
 
   useEffect(() => {
     setResults([])
+    setResultsError(false)
     setPreview(null)
     setPreviewId('')
+    setPreviewError(false)
     previewGeneration.current++
-    if (runId) loadResults(runId).catch(() => message.error('无法读取该运行的查询结果'))
+    if (runId) {
+      loadResults(runId).catch(() => {
+        setResultsError(true)
+        message.error('无法读取该运行的查询结果')
+      })
+    }
   }, [runId, loadResults])
 
   const showPreview = useCallback(async (id: string) => {
     setPreviewId(id)
     setPreview(null)
+    setPreviewError(false)
     const generation = ++previewGeneration.current
     const requestedRun = currentRun.current
-    const p = await apiGet<any>(`/api/results/${id}/preview`, { limit: 300 })
-    if (generation === previewGeneration.current && currentRun.current === requestedRun) {
-      setPreview(p)
+    const isCurrent = () => generation === previewGeneration.current && currentRun.current === requestedRun
+    try {
+      const data = await apiGet<ResultPreview>(`/api/results/${id}/preview`, { limit: PREVIEW_LIMIT })
+      if (isCurrent()) setPreview(data)
+    } catch {
+      if (isCurrent()) setPreviewError(true)
     }
   }, [])
 
@@ -213,33 +306,42 @@ export default function Results() {
     title: c,
     dataIndex: c,
     key: c,
-    ellipsis: true,
     width: 130,
+    render: (value: unknown) => <span style={{ overflowWrap: 'anywhere' }}>{String(value ?? '')}</span>,
   }))
 
-  const chartOption = useMemo(() => {
-    if (!preview?.rows?.length) return null
+  const chartState = useMemo(() => {
+    if (!preview?.rows?.length) return { option: null, emptyReason: '该查询结果没有数据行，无法绘图。' }
     const cols: string[] = preview.columns || []
     const years = cols.filter((c) => /^(19|20|21)\d{2}$/.test(c))
-    if (!years.length) return null
-    const groupCol = cols.find((c) => ['region', 'sector', 'fuel', 'technology'].includes(c)) || cols[0]
-    const chartGroups = Array.from(new Set(preview.rows.map((r: any) => String(r[groupCol] ?? '')))).slice(0, 12)
-    const series = chartGroups.map((g) => ({
-      name: g,
-      type: 'line',
-      smooth: true,
-      data: years.map((y) => {
-        const row = preview.rows.find((r: any) => String(r[groupCol] ?? '') === g)
-        return Number(row?.[y] ?? 0)
-      }),
-    }))
+    if (!years.length) return { option: null, emptyReason: '该结果没有年份列，无法绘图。' }
+    const dimensions = cols.filter((column) => !years.includes(column))
+    const series = preview.rows.slice(0, CHART_LIMIT).map((row, index) => {
+      const label = dimensions.map((column) => row[column]).filter((value) => value != null && value !== '').join(' / ')
+      return {
+        name: label ? `${index + 1}. ${label}` : `第 ${index + 1} 行`,
+        type: 'line',
+        smooth: true,
+        data: years.map((year) => {
+          const value = row[year]
+          if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null
+          const number = Number(value)
+          return Number.isFinite(number) ? number : null
+        }),
+      }
+    })
+    const hasValues = series.some((item) => item.data.some((value) => value !== null))
+    if (!hasValues) return { option: null, emptyReason: '预览行的年份列均无有效数值，无法绘图。' }
     return {
-      tooltip: { trigger: 'axis' },
-      legend: { type: 'scroll', top: 0 },
-      grid: { left: 50, right: 20, top: 40, bottom: 30 },
-      xAxis: { type: 'category', data: years },
-      yAxis: { type: 'value' },
-      series,
+      option: {
+        tooltip: { trigger: 'axis' },
+        legend: { type: 'scroll', top: 0 },
+        grid: { left: 50, right: 20, top: 40, bottom: 30 },
+        xAxis: { type: 'category', data: years },
+        yAxis: { type: 'value' },
+        series,
+      },
+      emptyReason: '',
     }
   }, [preview])
 
@@ -258,9 +360,28 @@ export default function Results() {
           {
             key: 'query',
             label: '单次运行查询与分析',
-            children: runsLoaded && !runs.length ? (
+            children: runsError ? (
               <Card>
-                <Empty description="暂无成功完成的 GCAM 运行记录">
+                <Alert
+                  type="error"
+                  showIcon
+                  message="无法读取运行列表"
+                  description="请确认后端服务正常运行后刷新重试。"
+                  action={<Button size="small" onClick={() => load().catch(() => setRunsError(true))}>重试</Button>}
+                />
+              </Card>
+            ) : runsLoaded && !runs.length ? (
+              <Card>
+                {excludedUrlRun && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    style={{ marginBottom: 16 }}
+                    message={`指定的运行 ${excludedUrlRun.run_id} 当前不可用于查询分析`}
+                    description={excludedUrlRun.error || '该运行未完整求解或缺少有效 BaseX 结果数据库。'}
+                  />
+                )}
+                <Empty description="暂无可用于分析的 GCAM 运行记录">
                   <Button type="primary" onClick={() => nav('/runs')}>
                     前往 ④ 检查与运行 →
                   </Button>
@@ -268,35 +389,76 @@ export default function Results() {
               </Card>
             ) : (
               <div>
+                {excludedUrlRun && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    style={{ marginBottom: 16 }}
+                    message={`链接指定的运行 ${excludedUrlRun.run_id} 不可用于结果分析，已切换至其他可用运行`}
+                    description={excludedUrlRun.error || '该运行未完整求解或缺少有效 BaseX 结果数据库。'}
+                  />
+                )}
                 <Card style={{ marginBottom: 16 }}>
                   <Space wrap>
                     <Text strong>选择运行：</Text>
                     <Select
                       style={{ width: 460 }}
                       value={runId || undefined}
-                      placeholder="选择一次成功的运行"
+                      placeholder="选择有可查询结果的运行"
+                      aria-label="选择有可查询结果的运行"
                       onChange={(nextId) => {
                         setRunId(nextId)
                         updateUrlParams({ runId: nextId })
                       }}
-                      options={runs.map((r) => ({
-                        value: r.run_id,
-                        label: `${r.scenario_name || r.run_id} · ${profileNameMap.get(r.profile_id) || r.profile_id}${
-                          r.validation_only ? ' · 快速验证' : ''
-                        } · ${String(r.created_at || '').slice(0, 10)}`,
-                      }))}
+                      options={runs.map((r) => {
+                        const info = describeRun(r)
+                        return {
+                          value: r.run_id,
+                          label: `${r.scenario_name || r.run_id} · ${profileNameMap.get(r.profile_id) || r.profile_id} · ${String(r.created_at || '').slice(0, 10)} · ${info.runLabel} · ${info.targetLabel}${info.diagnostic ? ' · 仅供诊断' : ''}`,
+                        }
+                      })}
                     />
                     <Button
                       icon={<ReloadOutlined />}
                       onClick={() => {
-                        load()
-                        loadResults()
+                        load().catch(() => setRunsError(true))
+                        loadResults().catch(() => setResultsError(true))
                       }}
                     >
                       刷新
                     </Button>
                   </Space>
                 </Card>
+
+                {activeRun && activeRunStatus && (
+                  <Alert
+                    type={activeRunStatus.diagnostic ? 'warning' : 'info'}
+                    showIcon
+                    style={{ marginBottom: 16 }}
+                    message={<Space wrap>
+                      <Tag color={activeRun.status === 'success' ? 'green' : 'red'}>运行 · {activeRunStatus.runLabel}</Tag>
+                      <Tag color={activeRunStatus.diagnostic ? 'orange' : 'blue'}>结果 · {activeRunStatus.diagnostic ? '可查询，仅供诊断' : '可查询'}</Tag>
+                      <Tag color={activeRunStatus.targetColor}>{activeRunStatus.targetLabel}</Tag>
+                    </Space>}
+                    description={(
+                      <Space direction="vertical" size={2}>
+                        <Text type="secondary">运行 ID · <Text code>{activeRun.run_id}</Text></Text>
+                        {(activeRun.target_status !== undefined || activeRun.result_status) && (
+                          <Text type="secondary">
+                            {activeRun.target_status !== undefined && `目标状态码 · ${activeRun.target_status}`}
+                            {activeRun.target_status !== undefined && activeRun.result_status && '　'}
+                            {activeRun.result_status && `结果状态码 · ${activeRun.result_status}`}
+                          </Text>
+                        )}
+                        {activeRunStatus.targetLabel === '目标未知（历史记录）' && (
+                          <Text type="secondary">该历史运行缺少目标搜索配置记录，无法据此证明已满足气候目标。</Text>
+                        )}
+                        {(activeRun.target_error || activeRun.error) && <Text>{activeRun.target_error || activeRun.error}</Text>}
+                        {activeRun.result_note && <Text>{activeRun.result_note}</Text>}
+                      </Space>
+                    )}
+                  />
+                )}
 
                 {activeRun?.validation_only && (
                   <Alert
@@ -384,6 +546,14 @@ export default function Results() {
 
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <Card title="已查询结果集" style={{ marginBottom: 16 }}>
+                      {resultsError && (
+                        <Alert
+                          type="error"
+                          showIcon
+                          style={{ marginBottom: 12 }}
+                          message="无法读取该运行的已查询结果列表。"
+                        />
+                      )}
                       <Table
                         size="small"
                         rowKey="id"
@@ -433,7 +603,7 @@ export default function Results() {
                     </Card>
 
                     <Card
-                      title={previewId ? `数据预览（表格 / ECharts 折线图）· ${preview?.total || 0} 行` : '数据预览（表格 / ECharts 折线图）'}
+                      title="数据预览"
                       extra={
                         previewId ? (
                           <Space wrap>
@@ -450,37 +620,58 @@ export default function Results() {
                         ) : undefined
                       }
                     >
+                      {previewId && (
+                        <div style={{ marginBottom: 8, overflowWrap: 'anywhere' }}>
+                          <Text type="secondary">结果 ID · <Text code>{previewId}</Text></Text>
+                          {activeResult?.path && <div><Text type="secondary">来源文件 · {activeResult.path}</Text></div>}
+                          {preview && (
+                            <div><Text type="secondary">
+                              已加载 {preview.rows.length} / {preview.total} 行。
+                              {preview.rows.length < preview.total && '下载 CSV 或 Excel 查看完整结果。'}
+                            </Text></div>
+                          )}
+                        </div>
+                      )}
                       {preview ? (
-                        <Tabs
-                          items={[
-                            {
-                              key: 'table',
-                              label: '表格',
-                              children: (
-                                <Table
-                                  size="small"
-                                  bordered
-                                  rowKey={(_, i) => String(i)}
-                                  dataSource={preview.rows}
-                                  columns={previewColumns}
-                                  scroll={{ x: 'max-content', y: 420 }}
-                                  pagination={{ pageSize: 30, showSizeChanger: false }}
-                                />
-                              ),
-                            },
-                            {
-                              key: 'chart',
-                              label: '图表',
-                              children: chartOption ? (
-                                <ReactECharts option={chartOption} style={{ height: 460 }} />
-                              ) : (
-                                <Alert type="info" showIcon message="该结果没有年份列，无法绘图。" />
-                              ),
-                            },
-                          ]}
-                        />
+                        preview.rows.length === 0 ? (
+                          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该查询结果没有数据行" />
+                        ) : (
+                          <Tabs
+                            items={[
+                              {
+                                key: 'table',
+                                label: '表格',
+                                children: (
+                                  <Table
+                                    size="small"
+                                    bordered
+                                    rowKey={(_, i) => String(i)}
+                                    dataSource={preview.rows}
+                                    columns={previewColumns}
+                                    scroll={{ x: 'max-content', y: 420 }}
+                                    pagination={{ pageSize: 30, showSizeChanger: false }}
+                                  />
+                                ),
+                              },
+                              {
+                                key: 'chart',
+                                label: '图表',
+                                children: chartState.option ? (
+                                  <>
+                                    <Text type="secondary">图表绘制预览中的前 {chartState.option.series.length} 行，共 {preview.total} 行。</Text>
+                                    <ReactECharts option={chartState.option} style={{ height: 460 }} />
+                                  </>
+                                ) : (
+                                  <Alert type="info" showIcon message={chartState.emptyReason} />
+                                ),
+                              },
+                            ]}
+                          />
+                        )
+                      ) : previewError ? (
+                        <Alert type="error" showIcon message="无法读取该结果的预览。" />
                       ) : (
-                        <Alert type="info" showIcon message="在左侧选择查询并运行，或点击上方结果表中的“查看预览”。" />
+                        <Alert type="info" showIcon message={previewId ? '正在读取数据预览。' : '在左侧选择查询并运行，或点击上方结果表中的“查看预览”。'} />
                       )}
                     </Card>
                   </div>

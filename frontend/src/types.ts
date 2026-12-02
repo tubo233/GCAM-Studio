@@ -165,7 +165,16 @@ export interface PreflightReport {
 export interface RunInfo {
   input_warnings?: string[]
   input_errors?: string[]
-  preflight?: PreflightReport
+  errors?: string[]
+  warnings?: string[]
+  preflight?: PreflightReport | PreflightFinding[]
+  preflight_blockers?: PreflightFinding[]
+  results_available?: boolean
+  result_note?: string
+  result_status?: string
+  result_scope?: string
+  find_path?: boolean | null
+  inputs?: { find_path?: boolean; [key: string]: any }
   stage?: string
   run_id: string
   profile_id: string
@@ -181,7 +190,17 @@ export interface RunInfo {
   stop_year?: number
   calculated_through?: number
   target_status?: string
+  target_outcome?: string
+  target_error?: string
   error?: string
+}
+
+export interface PreflightFinding {
+  level: 'blocker' | 'warning' | 'info'
+  code: string
+  message: string
+  hint?: string
+  components?: string[]
 }
 
 export interface FileInfo {

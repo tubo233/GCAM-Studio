@@ -5,9 +5,37 @@ import hashlib
 import re
 import threading
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
 from lxml import etree
+
+from ..config import PATHS
+
+# Severity levels used by preflight findings.
+BLOCKER = "blocker"
+WARNING = "warning"
+INFO = "info"
+
+
+@dataclass
+class Finding:
+    """A single preflight observation about the current configuration."""
+
+    level: str
+    code: str
+    message: str
+    hint: str = ""
+    components: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return {
+            "level": self.level,
+            "code": self.code,
+            "message": self.message,
+            "hint": self.hint,
+            "components": self.components,
+        }
 
 
 def read_xml(path: Path):
@@ -15,6 +43,21 @@ def read_xml(path: Path):
         return etree.parse(str(path), etree.XMLParser(resolve_entities=False, no_network=True))
     except etree.XMLSyntaxError as exc:
         raise ValueError(f"{path.name} 第 {exc.lineno} 行 XML 无法解析：{exc.msg}") from exc
+
+
+def resolve_component(path_text: str) -> Path:
+    """Expand a component path from a configuration file into a real file.
+
+    Configurations store paths relative to the model's exe directory, e.g.
+    ``../input/gcamdata/xml/hector.xml``. Absolute paths are kept as they are.
+    """
+    raw = (path_text or "").strip()
+    if not raw:
+        return Path(raw)
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    return (PATHS.exe_dir / path).resolve()
 
 
 def parse_config(raw: bytes):
@@ -159,9 +202,47 @@ def validate_inputs(tree, info, *, fast_mode: bool):
     New callers should use ``services.preflight`` so they can present errors,
     warnings and uncertainty separately.
     """
-    from . import preflight
+    from . import preflight as unified_preflight
 
-    report = preflight.evaluate_tree(tree, info, fast_mode=fast_mode)
+    report = unified_preflight.evaluate_tree(tree, info, fast_mode=fast_mode)
     if report["errors"]:
         raise RuntimeError("\n".join(report["error_messages"]))
     return report["warning_messages"]
+
+
+def preflight(tree, info, *, fast_mode: bool) -> list[Finding]:
+    """Expose the configuration-only check in the /preflight findings format."""
+    from . import preflight as unified_preflight
+
+    report = unified_preflight.evaluate_tree(tree, info, fast_mode=fast_mode)
+    return preflight_findings(report)
+
+
+def preflight_findings(report: dict) -> list[Finding]:
+    codes = {
+        "input_file_missing": "missing_input",
+        "carbon_price_missing": "target_price_unused",
+        "policy_root_unexpected": "policy_root",
+        "policy_xml_invalid": "policy_parse",
+    }
+    findings = [
+        Finding(
+            BLOCKER if issue["severity"] == "error" else WARNING,
+            codes.get(issue["code"], issue["code"]),
+            issue["message"],
+            ("请启用与目标文件配套的区域碳市场组件，或关闭「全球气候目标搜索」。"
+             if issue["code"] == "carbon_price_missing" else issue.get("detail", "")),
+            [issue["file"]] if issue.get("file") else [],
+        )
+        for issue in report["issues"]
+    ]
+    consumption = report["policy_consumption"]
+    if consumption["status"] == "consumed":
+        files = list(dict.fromkeys(item["file"] for item in consumption["evidence"] if item.get("file")))
+        names = "、".join(Path(path).name for path in files)
+        findings.append(Finding(
+            INFO, "target_price_ok",
+            f"目标碳价市场 {consumption['target']} 已有价格连接。" + (f"生效组件：{names}。" if names else ""),
+            components=files,
+        ))
+    return findings

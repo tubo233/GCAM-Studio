@@ -9,7 +9,7 @@ import ConfigEditor from './pages/ConfigEditor'
 import Runs from './pages/Runs'
 import Results from './pages/Results'
 import Settings from './pages/Settings'
-import Chat from './pages/Chat'
+import Agent from './pages/Agent'
 import { isLocalConsole } from './localAccess'
 
 function LegacyRedirect({
@@ -41,10 +41,11 @@ export default function App() {
           <Route path="/parameters" element={<ParameterHub />} />
           <Route path="/runs" element={<Runs />} />
           <Route path="/results" element={<Results />} />
-          <Route path="/chat" element={isLocalConsole() ? <Chat /> : <Navigate to="/" replace />} />
+          <Route path="/agent" element={isLocalConsole() ? <Agent /> : <Navigate to="/" replace />} />
           <Route path="/settings" element={isLocalConsole() ? <Settings /> : <Navigate to="/" replace />} />
 
           {/* 无损兼容旧路径 */}
+          <Route path="/chat" element={<LegacyRedirect target="/agent" />} />
           <Route path="/policy" element={<LegacyRedirect target="/scenario" preset={{ openPolicy: '1' }} />} />
           <Route
             path="/parameter-table"

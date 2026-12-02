@@ -14,6 +14,7 @@ import {
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd'
@@ -92,6 +93,46 @@ function labelWarning(name: string, inputs: RunInputs) {
   if (requested && global.length && !global.some((s) => s.toUpperCase() === `SOCIOECONOMICS_SSP${requested}.XML`))
     return `结果名含 SSP${requested}，当前全球社会经济输入为 ${global.join('、')}。`
   return ''
+}
+
+function describeTargetStatus(run: RunInfo): { label: string; color: string; diagnostic: boolean } | null {
+  if (run.validation_only) {
+    return { label: '快速验证 · 目标未确认', color: 'orange', diagnostic: false }
+  }
+  const status = run.status || ''
+  if (['running', 'queued', 'dry-run', 'cancelled', 'interrupted'].includes(status)) {
+    return null
+  }
+  const target = String(run.target_status ?? '').toLowerCase()
+  const outcome = String(run.target_outcome ?? '').toLowerCase()
+  const findPath = run.find_path ?? run.inputs?.find_path
+  if (['0', 'unmet', 'not_achieved'].includes(target) || outcome === 'not_achieved') {
+    return { label: '目标未达成', color: 'orange', diagnostic: true }
+  }
+  if (
+    target === 'failed' ||
+    (Boolean(run.target_error) && !['1', 'confirmed', 'achieved', 'target_met', 'target_achieved'].includes(target))
+  ) {
+    return { label: '目标搜索失败', color: 'red', diagnostic: true }
+  }
+  if (
+    findPath === false ||
+    ['no_target', 'not_required', 'not_requested', 'not_applicable'].includes(target) ||
+    outcome === 'not_applicable'
+  ) {
+    return { label: '无目标', color: 'default', diagnostic: false }
+  }
+  if (
+    (['1', 'confirmed', 'achieved', 'target_met', 'target_achieved'].includes(target) || outcome === 'achieved') &&
+    !run.target_error &&
+    status === 'success'
+  ) {
+    return { label: '目标已确认', color: 'green', diagnostic: false }
+  }
+  if (target === 'unknown' || outcome === 'unknown' || (findPath == null && !target)) {
+    return { label: '目标未知（历史记录）', color: 'default', diagnostic: false }
+  }
+  return { label: '目标未确认', color: 'gold', diagnostic: status !== 'success' }
 }
 
 export default function Runs() {
@@ -206,6 +247,58 @@ export default function Runs() {
     }
     setStarting(true)
     try {
+      // Refresh unified preflight with the chosen fast_mode so deterministic
+      // errors stop pre-submit while provisional rebuild previews warn clearly.
+      if (!isDry) {
+        const check = await apiGet<PreflightReport>(`/api/profiles/${activeId}/run-preflight`, {
+          fast_mode: isFast,
+        })
+        setPreview((prev) =>
+          prev && prev.id === activeId
+            ? {
+                ...prev,
+                inputs: {
+                  ...prev.inputs,
+                  preflight: check,
+                  errors: check.error_messages || prev.inputs.errors,
+                  warnings: check.warning_messages || prev.inputs.warnings,
+                },
+              }
+            : prev,
+        )
+        if (check.blocking && !rebuildRequested) {
+          message.error(check.errors?.[0]?.message || '输入预检未通过，已阻止正式运行')
+          return
+        }
+        if (!check.blocking && check.errors?.length) {
+          const ok = await new Promise<boolean>((resolve) => {
+            Modal.confirm({
+              title: '预览预检发现问题（正式运行将在构建 XML 后再次强校验）',
+              width: 620,
+              okText: '继续提交校验',
+              cancelText: '返回修改',
+              content: (
+                <Space direction="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
+                  {check.errors.map((issue, idx) => (
+                    <Alert
+                      key={`${issue.code}-${idx}`}
+                      type="warning"
+                      showIcon
+                      message={issue.message}
+                      description={issue.detail}
+                    />
+                  ))}
+                </Space>
+              ),
+              onOk: () => resolve(true),
+              onCancel: () => resolve(false),
+            })
+          })
+          if (!ok) {
+            return
+          }
+        }
+      }
       const job = await apiPost<Job>(`/api/profiles/${activeId}/run`, {
         scenario_name: v.scenario_name || undefined,
         config_revision: inputs.revision,
@@ -612,11 +705,12 @@ export default function Runs() {
               dataIndex: 'status',
               render: (v, r) => {
                 const st = RUN_STATUS[v || ''] || { label: v || '未知', color: 'default' }
+                const targetInfo = describeTargetStatus(r)
                 return (
                   <Space direction="vertical" size={0}>
                     <Space size={4} wrap>
                       <Tag color={st.color}>{st.label}</Tag>
-                      {r.validation_only && <Tag color="orange">至2025验证</Tag>}
+                      {targetInfo && <Tag color={targetInfo.color}>{targetInfo.label}</Tag>}
                     </Space>
                     {r.input_errors?.map((w) => (
                       <Text type="danger" key={w} style={{ fontSize: 11 }}>
@@ -628,6 +722,11 @@ export default function Runs() {
                         {w}
                       </Text>
                     ))}
+                    {r.result_note && r.status !== 'success' && (
+                      <Text type="warning" style={{ fontSize: 11 }}>
+                        {r.result_note}
+                      </Text>
+                    )}
                     {r.error && (
                       <Text type="danger" style={{ fontSize: 11 }}>
                         {r.error}
@@ -646,19 +745,29 @@ export default function Runs() {
             },
             {
               title: '操作',
-              width: 130,
-              render: (_, r) =>
-                r.status === 'success' ? (
-                  <Button
-                    type="primary"
-                    size="small"
-                    onClick={() => nav(`/results?runId=${encodeURIComponent(r.run_id)}`)}
-                  >
-                    分析结果 →
-                  </Button>
+              width: 190,
+              render: (_, r) => {
+                const canAnalyze = r.results_available ?? r.status === 'success'
+                const targetInfo = describeTargetStatus(r)
+                return canAnalyze ? (
+                  <Space size={6} wrap>
+                    <Button
+                      type="primary"
+                      size="small"
+                      onClick={() => nav(`/results?runId=${encodeURIComponent(r.run_id)}`)}
+                    >
+                      分析结果 →
+                    </Button>
+                    {r.status !== 'success' && (
+                      <Tooltip title={r.result_note || r.target_error || '模型已算完，但政策目标搜索未达标，结果仅供诊断'}>
+                        <Tag color="orange">{targetInfo?.label === '目标搜索失败' ? '仅供诊断 · 搜索失败' : '仅供诊断'}</Tag>
+                      </Tooltip>
+                    )}
+                  </Space>
                 ) : (
                   <Text type="secondary">—</Text>
-                ),
+                )
+              },
             },
           ]}
         />
