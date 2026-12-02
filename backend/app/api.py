@@ -104,8 +104,11 @@ def health(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/settings")
-def get_settings() -> dict[str, Any]:
-    return _ok(SETTINGS.model_dump())
+def get_settings(request: Request) -> dict[str, Any]:
+    from .services import env_settings
+
+    include_local_only = is_local_client(_client_host(request))
+    return _ok(env_settings.public_settings_dict(SETTINGS, include_local_only=include_local_only))
 
 
 def _running_job() -> str | None:
@@ -121,46 +124,28 @@ def _require_idle_profile(pid: str) -> None:
 
 
 @app.put("/api/settings")
-def put_settings(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    _require_local(request)
-    if any(key.startswith("llm_") for key in body):
-        _require_chat_console(request)
-    merged = SETTINGS.model_dump()
-    merged.update({k: v for k, v in body.items() if k in merged})
+async def put_settings(request: Request) -> dict[str, Any]:
+    from .services import env_settings
+
     try:
-        new = AppSettings(**merged).resolved()
-    except ValidationError as exc:
-        raise HTTPException(400, "设置字段格式无效。") from exc
-    new.llm_base_url = new.llm_base_url.strip()
-    new.llm_model = new.llm_model.strip()
-    if new.llm_base_url and not chat_svc.valid_base_url(new.llm_base_url):
-        raise HTTPException(400, "AI 智能体地址须为 HTTP 或 HTTPS，不能包含凭据、查询参数或片段。")
-    if _running_job() and any(getattr(new, k) != getattr(SETTINGS, k) for k in ("gcam_root", "java", "rscript", "data_dir")):
-        raise HTTPException(409, "有任务正在排队或运行，请结束后再修改模型、工具或数据目录。")
-    old_dir = Path(SETTINGS.data_dir)
-    new_dir = Path(new.data_dir)
-    if not str(new.gcam_root).strip() or not Path(new.gcam_root).is_absolute():
-        raise HTTPException(400, "GCAM 模型根目录需要填写绝对路径。")
-    if not str(new.data_dir).strip() or not new_dir.is_absolute():
-        raise HTTPException(400, "Studio 数据目录需要填写绝对路径。")
-    migration = None
-    if not same_data_dir(old_dir, new_dir):
-        busy = _running_job()
-        if busy:
-            raise HTTPException(400, f"有任务正在进行（{busy}），完成后再修改数据目录。")
-        try:
-            migration = migrate_data_dir(old_dir, new_dir)
-        except DataMigrateError as exc:
-            raise HTTPException(400, str(exc)) from exc
-    # mutate the shared object so every service sees the new values
-    for k, v in new.model_dump().items():
-        setattr(SETTINGS, k, v)
-    save_settings(SETTINGS)
-    PATHS.__init__(SETTINGS)
-    PATHS.ensure()
-    payload = SETTINGS.model_dump()
-    payload["migration"] = migration
-    return _ok(payload)
+        env_settings.require_local_write(request, _require_local)
+        body = await env_settings.read_json_dict(request)
+        if any(isinstance(key, str) and key.startswith("llm_") for key in body):
+            _require_chat_console(request)
+        payload = await asyncio.to_thread(env_settings.apply_settings_update, body, migrate_fn=migrate_data_dir)
+        return _ok(payload)
+    except env_settings.EnvSettingsError as exc:
+        raise CodedHTTPException(exc.status_code, exc.code, exc.detail) from exc
+    except (jobs.ManagerBusyError, HTTPException):
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).error("Failed to update local settings")
+        raise CodedHTTPException(500, "internal_error", "操作失败，请查看本机诊断信息。") from exc
+
+
+from .env_api import register_env_routes as _register_env_routes
+
+_register_env_routes(app, _require_local)
 
 
 @app.get("/api/fs/drives")
