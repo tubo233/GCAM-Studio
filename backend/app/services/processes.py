@@ -13,6 +13,12 @@ class JobCancelled(RuntimeError):
     pass
 
 
+# Progress callbacks only need coarse granularity.  Keeping this above the
+# queue poll interval avoids repeatedly doing filesystem work while GCAM emits
+# a burst of stdout lines.
+TICK_INTERVAL_SECONDS = 1.0
+
+
 def terminate_tree(proc) -> None:
     if proc.poll() is not None:
         return
@@ -26,7 +32,7 @@ def terminate_tree(proc) -> None:
     proc.kill()
 
 
-def run_streaming(cmd, *, cwd, env, log_path: Path, log_fn=None, process_cb=None, timeout=14400, on_started=None):
+def run_streaming(cmd, *, cwd, env, log_path: Path, log_fn=None, process_cb=None, timeout=14400, on_started=None, on_tick=None):
     proc = subprocess.Popen(
         cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", bufsize=1,
@@ -43,6 +49,25 @@ def run_streaming(cmd, *, cwd, env, log_path: Path, log_fn=None, process_cb=None
 
     reader = threading.Thread(target=read, daemon=True)
     started = time.monotonic()
+    # Tick once as the stream starts, then at a coarse interval so a burst of
+    # stdout cannot cause filesystem work on every line.
+    next_tick = started
+
+    def maybe_tick() -> None:
+        """Give a quiet stdout pipe a chance to run a low-frequency callback."""
+        nonlocal next_tick
+        if on_tick is None:
+            return
+        now = time.monotonic()
+        if now < next_tick:
+            return
+        next_tick = now + TICK_INTERVAL_SECONDS
+        try:
+            on_tick()
+        except Exception:
+            # A progress watcher must never turn a model run into a failure.
+            pass
+
     try:
         if on_started:
             on_started()
@@ -53,6 +78,7 @@ def run_streaming(cmd, *, cwd, env, log_path: Path, log_fn=None, process_cb=None
             while True:
                 if time.monotonic() - started > timeout:
                     raise TimeoutError(f"运行超过 {timeout / 3600:g} 小时，已停止进程。日志：{log_path}")
+                maybe_tick()
                 try:
                     line = lines.get(timeout=0.5)
                 except queue.Empty:

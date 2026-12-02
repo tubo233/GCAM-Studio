@@ -137,6 +137,18 @@ function ProfileConfig({ activeId }: { activeId: string }) {
     message.success('配置已保存到当前情景')
     if (goToRuns) {
       try {
+        const inputs = await apiGet<{
+          revision: string
+          preflight?: { blocking?: boolean; errors?: { message: string }[] }
+        }>(`/api/profiles/${activeId}/run-inputs`)
+        if (inputs.preflight?.blocking) {
+          message.error(
+            inputs.preflight.errors?.[0]?.message ||
+              '输入预检未通过，已阻止启动；请在运行中心查看完整问题。',
+          )
+          navigate('/runs')
+          return
+        }
         const job = await apiPost(`/api/profiles/${activeId}/run`, { config_revision: saved.revision })
         navigate('/runs', { state: { jobId: job.id } })
       } catch (e: any) {

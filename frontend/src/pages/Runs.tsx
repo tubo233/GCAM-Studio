@@ -29,11 +29,12 @@ import {
 } from '@ant-design/icons'
 import { useLocation, useNavigate } from 'react-router-dom'
 import InputChanges from '../components/InputChanges'
+import PreflightPanel from '../components/PreflightPanel'
 import { apiGet, apiPost } from '../api'
 import { useProfiles } from '../context/ProfileContext'
 import LogConsole from '../components/LogConsole'
 import { StepFooter, StepHeader } from '../components/WorkflowChrome'
-import type { Job, RunInfo } from '../types'
+import type { Job, PreflightReport, RunInfo } from '../types'
 
 const { Text } = Typography
 
@@ -80,6 +81,9 @@ type RunInputs = {
   find_path: boolean
   target_file: string
   stop_year: string
+  preflight?: PreflightReport
+  errors?: string[]
+  warnings?: string[]
 }
 
 function labelWarning(name: string, inputs: RunInputs) {
@@ -107,6 +111,7 @@ export default function Runs() {
   const [previewError, setPreviewError] = useState('')
   const inputs = preview?.id === activeId ? preview.inputs : null
   const label = Form.useWatch('scenario_name', form)
+  const rebuildRequested = Form.useWatch('rebuild', form)
   const warning = inputs ? labelWarning(label || inputs.scenario_name, inputs) : ''
 
   const profileNameMap = useMemo(() => {
@@ -143,6 +148,41 @@ export default function Runs() {
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchForm] = Form.useForm()
   const [batchBusy, setBatchBusy] = useState(false)
+  const [batchDryRun, setBatchDryRun] = useState(false)
+  const [batchChecks, setBatchChecks] = useState<
+    Record<string, { inputs?: RunInputs; error?: string }>
+  >({})
+  const batchProfileIds = Form.useWatch('profiles', batchForm) as string[] | undefined
+  const batchIdsKey = (batchProfileIds || []).join(',')
+
+  useEffect(() => {
+    if (!batchOpen) return
+    const ids = batchProfileIds || []
+    const missing = ids.filter((id) => !batchChecks[id])
+    if (!missing.length) return
+    let live = true
+    Promise.all(
+      missing.map(async (id) => {
+        try {
+          return [id, { inputs: await apiGet<RunInputs>(`/api/profiles/${id}/run-inputs`) }] as const
+        } catch (e: any) {
+          return [id, { error: e.response?.data?.detail || '预检加载失败' }] as const
+        }
+      }),
+    ).then((entries) => {
+      if (!live) return
+      setBatchChecks((prev) => {
+        const next = { ...prev }
+        entries.forEach(([id, value]) => {
+          next[id] = value
+        })
+        return next
+      })
+    })
+    return () => {
+      live = false
+    }
+  }, [batchOpen, batchIdsKey, batchChecks])
 
   const load = async () => {
     const [j, r] = await Promise.all([apiGet<Job[]>('/api/jobs'), apiGet<RunInfo[]>('/api/runs')])
@@ -161,6 +201,9 @@ export default function Runs() {
     const v = await form.validateFields()
     const isDry = runMode === 'dry'
     const isFast = runMode === 'fast'
+    if (!isDry && inputs.preflight?.blocking && !rebuildRequested) {
+      return message.error(inputs.preflight.errors?.[0]?.message || '输入预检未通过，已阻止正式运行')
+    }
     setStarting(true)
     try {
       const job = await apiPost<Job>(`/api/profiles/${activeId}/run`, {
@@ -172,13 +215,21 @@ export default function Runs() {
         fast_mode: isFast,
       })
       if (isDry) setDryJobIds((prev) => ({ ...prev, [job.id]: true }))
-      message.success('已加入运行队列')
+      message.success(isDry ? '已加入仅检查队列（不会求解，将返回完整预检结果）' : '已加入运行队列')
       setActiveJob(job.id)
       setDrawerJobStatus(job.status || '')
       setDrawer(true)
       load()
     } catch (e: any) {
-      message.error(e.response?.data?.detail || '提交失败')
+      const detail = e.response?.data?.detail || '提交失败'
+      message.error(detail)
+      if (e.response?.status === 409) {
+        // The preview is stale; reload so the user sees the current inputs and
+        // can review the new preflight report before submitting again.
+        setPreview(null)
+        const res = await apiGet<RunInputs>(`/api/profiles/${activeId}/run-inputs`)
+        setPreview({ id: activeId, inputs: res })
+      }
     } finally {
       setStarting(false)
     }
@@ -188,22 +239,47 @@ export default function Runs() {
     const v = await batchForm.validateFields()
     const ids: string[] = v.profiles || []
     if (!ids.length) return message.warning('请选择至少一个情景')
-    setBatchBusy(true)
-    try {
-      const configs = await Promise.all(ids.map((id) => apiGet<RunInputs>(`/api/profiles/${id}/run-inputs`)))
-      for (const [i, id] of ids.entries()) {
-        await apiPost(`/api/profiles/${id}/run`, {
-          scenario_name: v.scenario_name || undefined,
-          config_revision: configs[i].revision,
-          stop_year: v.stop_year || undefined,
-          fast_mode: !!v.fast_mode,
-        })
+    if (!batchDryRun) {
+      const pending = ids.filter((id) => !batchChecks[id])
+      if (pending.length) return message.warning('正在加载各情景的输入预检，请稍候再提交')
+      const checkErrors = ids.filter((id) => batchChecks[id]?.error)
+      if (checkErrors.length) {
+        return message.error(`以下情景的预检加载失败：${checkErrors.map((id) => profileNameMap.get(id) || id).join('、')}`)
       }
-      message.success(`已排队 ${ids.length} 个运行`)
-      setBatchOpen(false)
+      const blocked = ids.filter((id) => batchChecks[id]?.inputs?.preflight?.blocking)
+      if (blocked.length) {
+        const names = blocked.map((id) => profileNameMap.get(id) || id).join('、')
+        return message.error(`以下情景的输入预检未通过，不能提交正式运行：${names}`)
+      }
+    }
+    setBatchBusy(true)
+    let queued = 0
+    const failures: string[] = []
+    try {
+      for (const id of ids) {
+        try {
+          const inputs =
+            batchChecks[id]?.inputs ||
+            (await apiGet<RunInputs>(`/api/profiles/${id}/run-inputs`))
+          await apiPost(`/api/profiles/${id}/run`, {
+            scenario_name: v.scenario_name || undefined,
+            config_revision: inputs.revision,
+            stop_year: v.stop_year || undefined,
+            dry_run: batchDryRun,
+          })
+          queued += 1
+        } catch (e: any) {
+          failures.push(`${profileNameMap.get(id) || id}：${e.response?.data?.detail || '提交失败'}`)
+        }
+      }
+      if (queued) {
+        message.success(`已排队 ${queued} 个${batchDryRun ? '仅检查' : '运行'}${failures.length ? `，${failures.length} 个失败` : ''}`)
+      }
+      if (failures.length) {
+        message.error(failures.join('；'))
+      }
+      if (queued || !failures.length) setBatchOpen(false)
       load()
-    } catch (e: any) {
-      message.error(e.response?.data?.detail || '批量提交失败')
     } finally {
       setBatchBusy(false)
     }
@@ -316,6 +392,11 @@ export default function Runs() {
             </Descriptions.Item>
           </Descriptions>
         )}
+        {inputs?.preflight && (
+          <div style={{ marginBottom: 12 }}>
+            <PreflightPanel report={inputs.preflight} />
+          </div>
+        )}
         {activeId && (
           <InputChanges key={activeId} pid={activeId} defaultExpanded={true} title="运行前差异核对（相比上次运行）" />
         )}
@@ -423,13 +504,29 @@ export default function Runs() {
               <Button
                 type="primary"
                 icon={<PlayCircleOutlined />}
-                disabled={!inputs}
+                disabled={
+                  !inputs ||
+                  (runMode !== 'dry' && !!inputs.preflight?.blocking && !rebuildRequested)
+                }
                 loading={starting}
                 onClick={start}
+                title={
+                  inputs?.preflight?.blocking && runMode !== 'dry' && !rebuildRequested
+                    ? '输入预检未通过，请先修复问题或改用「仅检查配置」'
+                    : undefined
+                }
               >
                 {primaryBtnLabel}
               </Button>
-              <Button icon={<UnorderedListOutlined />} onClick={() => setBatchOpen(true)}>
+              <Button
+                icon={<UnorderedListOutlined />}
+                onClick={() => {
+                  setBatchChecks({})
+                  setBatchDryRun(false)
+                  batchForm.resetFields()
+                  setBatchOpen(true)
+                }}
+              >
                 多情景批量排队
               </Button>
             </Space>
@@ -521,6 +618,11 @@ export default function Runs() {
                       <Tag color={st.color}>{st.label}</Tag>
                       {r.validation_only && <Tag color="orange">至2025验证</Tag>}
                     </Space>
+                    {r.input_errors?.map((w) => (
+                      <Text type="danger" key={w} style={{ fontSize: 11 }}>
+                        {w}
+                      </Text>
+                    ))}
                     {r.input_warnings?.map((w) => (
                       <Text type="warning" key={w} style={{ fontSize: 11 }}>
                         {w}
@@ -592,7 +694,62 @@ export default function Runs() {
           <Form.Item name="stop_year" label="停止年（可选，快速试跑）">
             <InputNumber min={2021} max={2100} style={{ width: '100%' }} />
           </Form.Item>
+          <Form.Item label="运行方式">
+            <Space>
+              <Switch checked={batchDryRun} onChange={setBatchDryRun} />
+              <Text>{batchDryRun ? '仅检查配置（不启动 R/GCAM）' : '正式运行（预检不通过的情景会被拦截）'}</Text>
+            </Space>
+          </Form.Item>
         </Form>
+        {!!batchProfileIds?.length && (
+          <Table
+            size="small"
+            rowKey="id"
+            pagination={false}
+            dataSource={batchProfileIds.map((id) => ({ id }))}
+            columns={[
+              {
+                title: '情景',
+                dataIndex: 'id',
+                render: (id: string) => profileNameMap.get(id) || id,
+              },
+              {
+                title: '输入预检',
+                render: (_, row) => {
+                  const item = batchChecks[row.id]
+                  if (!item) return <Tag>预检中…</Tag>
+                  if (item.error) return <Text type="danger">{item.error}</Text>
+                  const report = item.inputs?.preflight
+                  if (!report) return <Tag>无预检结果</Tag>
+                  if (report.blocking) return <Tag color="red">有 {report.error_count || report.errors.length} 个错误</Tag>
+                  if (report.errors?.length) return <Tag color="orange">有 {report.errors.length} 个待确认问题</Tag>
+                  if (report.warnings?.length) return <Tag color="gold">{report.warnings.length} 条提示</Tag>
+                  return <Tag color="green">通过</Tag>
+                },
+              },
+              {
+                title: '问题',
+                render: (_, row) => {
+                  const item = batchChecks[row.id]
+                  const report = item?.inputs?.preflight
+                  if (!report) return <Text type="secondary">—</Text>
+                  const messages = [...(report.errors || []), ...(report.warnings || [])].map((i) => i.message)
+                  if (!messages.length) return <Text type="secondary">—</Text>
+                  return (
+                    <Space direction="vertical" size={2}>
+                      {messages.slice(0, 3).map((text, index) => (
+                        <Text key={index} type={index < (report.errors?.length || 0) ? 'danger' : 'warning'} style={{ fontSize: 12 }}>
+                          {text}
+                        </Text>
+                      ))}
+                      {messages.length > 3 && <Text type="secondary" style={{ fontSize: 12 }}>还有 {messages.length - 3} 条…</Text>}
+                    </Space>
+                  )
+                },
+              },
+            ]}
+          />
+        )}
       </Modal>
 
       <Drawer title="实时日志" open={drawer} onClose={() => setDrawer(false)} width={860}>

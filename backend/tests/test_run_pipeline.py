@@ -301,7 +301,7 @@ def test_partial_run_exports_only_calculated_years(tmp_path):
     assert rows[0]['2025'] == '2' and rows[1]['2025'] == '3'
     assert all(not any(key in row for key in ('2035', '2050', '2100')) for row in rows)
 
-def test_market_warnings_are_advisory_and_overlays_are_used(model, monkeypatch):
+def test_find_path_requires_real_regional_carbon_link_and_overlays_are_used(model, monkeypatch):
     cfg = profiles.profile_dir(model) / "config.xml"
     tree = etree.parse(str(cfg))
     etree.SubElement(tree.find("Bools"), "Value", name="find-path").text = "1"
@@ -321,24 +321,39 @@ def test_market_warnings_are_advisory_and_overlays_are_used(model, monkeypatch):
     result = gcam_run.run_gcam(model, dry_run=True)
     assert result["inputs"]["commented_policies"] == ["inactive.xml"]
     assert result["inputs"]["policies"] == ["custom.xml"]
-    assert len(result["input_warnings"]) == 2
-    assert "CO2_LTG" in result["input_warnings"][0]
-    assert "2100" in result["input_warnings"][1]
+    assert len(result["input_errors"]) == 1
+    assert "CO2_LTG" in result["input_errors"][0]
+    assert result["preflight"]["policy_consumption"]["status"] == "missing"
+    assert len(result["input_warnings"]) == 1
+    assert "2100" in result["input_warnings"][0]
+
+    monkeypatch.setattr(gcam_run, "run_streaming", lambda *args, **kwargs: pytest.fail("missing carbon link must block before GCAM"))
+    with pytest.raises(RuntimeError, match="CO2_LTG"):
+        gcam_run.run_gcam(model)
+
+    overlay = profiles.overlay_path(model, "policy", "custom.xml")
+    overlay.parent.mkdir(parents=True, exist_ok=True)
+    overlay.write_text(
+        "<scenario><world><region name='China'><linked-ghg-policy name='CO2_LongTerm_Link'>"
+        "<linked-policy>CO2_LTG</linked-policy></linked-ghg-policy></region></world></scenario>"
+    )
+    corrected = gcam_run.run_gcam(model, dry_run=True, stop_year=2100)
+    assert not corrected["input_errors"]
+    assert not corrected["input_warnings"]
+    assert corrected["preflight"]["policy_consumption"]["status"] == "consumed"
+    assert str(overlay) in Path(corrected["config"]).read_text()
 
     def process(cmd, **kwargs):
         db_dir = kwargs["log_path"].parent / "database_basexdb"
         db_dir.mkdir()
         (db_dir / "tbl.basex").touch()
+        (kwargs["log_path"].parent / "logs/target_finder_log.txt").write_text(
+            "Target finding for all years completed with status 1."
+        )
         kwargs["log_fn"]("All model periods solved correctly.")
         return 0
     monkeypatch.setattr(gcam_run, "run_streaming", process)
     assert gcam_run.run_gcam(model)["status"] == "success"
-    overlay = profiles.overlay_path(model, "policy", "custom.xml")
-    overlay.parent.mkdir(parents=True, exist_ok=True)
-    overlay.write_text("<scenario><linked-ghg-policy name='my-link'><linked-policy>CO2_LTG</linked-policy></linked-ghg-policy></scenario>")
-    corrected = gcam_run.run_gcam(model, dry_run=True, stop_year=2100)
-    assert not corrected["input_warnings"]
-    assert str(overlay) in Path(corrected["config"]).read_text()
 
 
 def test_manual_config_edits_survive_template_switch_and_save(model):

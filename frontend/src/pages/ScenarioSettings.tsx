@@ -24,9 +24,11 @@ import PolicyFileEditor, { type PolicyDraft } from '../components/PolicyFileEdit
 import PolicyBatchImportModal from '../components/PolicyBatchImportModal'
 import { changed, failure, useInputVersion } from '../components/InputChanges'
 import ConstraintForm from '../components/ConstraintForm'
+import PreflightPanel from '../components/PreflightPanel'
+import ProvincialCoveragePanel from '../components/ProvincialCoveragePanel'
 import { useProfiles } from '../context/ProfileContext'
 import { ParameterGrid } from './ParameterTable'
-import type { XmlItem } from '../types'
+import type { PreflightReport, XmlItem } from '../types'
 import { analyzePolicyXml, detectPolicyConflicts, type PolicyAnalysis } from '../utils/policyXml'
 
 const { Text } = Typography
@@ -80,6 +82,7 @@ export default function ScenarioSettings({
   const [library, setLibrary] = useState(() => searchParams.get('openPolicy') === '1')
   const [creating, setCreating] = useState(false)
   const [advice, setAdvice] = useState<string[]>([])
+  const [preflight, setPreflight] = useState<PreflightReport | null>(null)
   const [policyInfo, setPolicyInfo] = useState<{ source: string; file: string; description: string }[]>([])
   const version = useInputVersion()
 
@@ -94,12 +97,16 @@ export default function ScenarioSettings({
         apiPost(`/api/profiles/${id}/input-advice`, config)
           .then((v) => {
             if (live) {
-              setAdvice(v.warnings)
-              setPolicyInfo(v.policies)
+              setAdvice(v.warnings || [])
+              setPreflight(v.preflight || null)
+              setPolicyInfo(v.policies || [])
             }
           })
           .catch((e) => {
-            if (live) setAdvice([failure(e)])
+            if (live) {
+              setAdvice([failure(e)])
+              setPreflight(null)
+            }
           }),
       200,
     )
@@ -773,11 +780,23 @@ export default function ScenarioSettings({
                 </Button>
               )}
             </Space>
-            {advice.map((w) => (
-              <Alert type="warning" showIcon key={w} message={w} />
-            ))}
+            {preflight ? (
+              <PreflightPanel report={preflight} />
+            ) : (
+              advice.map((w) => <Alert type="warning" showIcon key={w} message={w} />)
+            )}
           </Space>
         </Card>
+
+        {preflight?.provincial_coverage?.applicable && (
+          <ProvincialCoveragePanel
+            profileId={id}
+            config={config}
+            setConfig={setConfig}
+            coverage={preflight.provincial_coverage}
+            refreshPolicies={refreshPolicies}
+          />
+        )}
 
         {/* 底部引导条：需要微调人口、GDP 或技术数据时前往第 ③ 步 */}
         <Card size="small" style={{ background: '#f8fafc' }}>

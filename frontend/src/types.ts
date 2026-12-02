@@ -63,8 +63,109 @@ export interface Job {
   error?: string
 }
 
+export interface ProvincialCoverageCounts {
+  expected: number
+  direct: number
+  indirect: number
+  covered: number
+  missing: number
+  uncertain: number
+}
+
+export interface ProvincialCoverage {
+  applicable: boolean
+  assessed?: boolean
+  review_required?: boolean
+  reason?: string | null
+  mode?: 'custom' | 'national_uniform'
+  mode_label?: string
+  strict?: boolean
+  blocking?: boolean
+  target_year?: number
+  start_year_options?: number[]
+  start_year_locked?: boolean
+  first_tax_year?: number | null
+  target_file?: string
+  province_count?: number
+  counts?: ProvincialCoverageCounts
+  confirmed?: string[]
+  expected?: string[]
+  missing?: string[]
+  unknown?: string[]
+  years?: number[]
+  source?: {
+    path?: string
+    label?: string
+    region_count?: number
+    label_hint?: boolean
+  } | null
+  scope?: {
+    market?: string
+    provinces?: string[]
+    target_year?: number
+  }
+  warnings?: string[]
+  notes?: string[]
+  experimental?: boolean
+  economic_validation?: boolean
+  static_analysis?: boolean
+  preview_xml?: string
+  preview_filename?: string
+  generation_notes?: string[]
+  generation_validation?: Record<string, any>
+}
+
+export interface PreflightIssue {
+  severity: 'error' | 'warning'
+  code: string
+  message: string
+  detail?: string
+  file?: string
+  certainty?: 'definite' | 'uncertain'
+  counts?: ProvincialCoverageCounts
+  missing?: string[]
+}
+
+export interface PreflightReport {
+  ok: boolean
+  blocking: boolean
+  status: 'ok' | 'warning' | 'error'
+  provisional?: boolean
+  errors: PreflightIssue[]
+  warnings: PreflightIssue[]
+  issues?: PreflightIssue[]
+  error_count?: number
+  warning_count?: number
+  error_messages?: string[]
+  warning_messages?: string[]
+  find_path?: boolean
+  target_file?: string
+  target_market?: string
+  policy_consumption?: {
+    status: 'not_required' | 'missing' | 'uncertain' | 'consumed'
+    target?: string
+    evidence?: any[]
+    uncertain?: any[]
+    invalid?: any[]
+  }
+  provincial_coverage?: ProvincialCoverage
+  source?: {
+    kind?: string
+    build_id?: string
+    stale?: boolean
+    provisional?: boolean
+    reused_baseline?: boolean
+    message?: string
+  }
+  revision?: string
+  cached?: boolean
+  checked_at?: string
+}
+
 export interface RunInfo {
   input_warnings?: string[]
+  input_errors?: string[]
+  preflight?: PreflightReport
   stage?: string
   run_id: string
   profile_id: string
@@ -79,6 +180,7 @@ export interface RunInfo {
   validation_only?: boolean
   stop_year?: number
   calculated_through?: number
+  target_status?: string
   error?: string
 }
 

@@ -24,7 +24,7 @@ from .db import connect, get_row, list_rows, utcnow
 from .services import catalog as catalog_svc
 from .services import chat as chat_svc
 from .services import files as files_svc
-from .services import input_history, parameter_editor, gcam_run, jobs, profiles, queries, r_build, scenario_config
+from .services import input_history, parameter_editor, gcam_run, jobs, preflight, profiles, provincial_integration, queries, r_build, scenario_config
 from .services.data_migrate import DataMigrateError, migrate_data_dir, same_data_dir
 from .services.processes import JobCancelled
 from .services.diagnostics import tool_checks
@@ -267,6 +267,10 @@ async def api_import_profile(file: UploadFile = File(...)) -> dict[str, Any]:
         ov = Path(td) / "overlay"
         if ov.is_dir():
             shutil.copytree(ov, root / "overlay", dirs_exist_ok=True)
+        saved_intent = meta.get(provincial_integration.INTENT_KEY)
+        if isinstance(saved_intent, dict):
+            new[provincial_integration.INTENT_KEY] = saved_intent
+            profiles.save_profile(new)
         return _ok(new)
 
 
@@ -515,7 +519,186 @@ def api_template_components(pid: str, body: dict[str, Any] = Body(...)) -> dict[
 def api_run_inputs(pid: str) -> dict[str, Any]:
     _require_profile(pid)
     raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
-    return _ok({**scenario_config.summary(scenario_config.parse_config(raw)), "revision": scenario_config.revision(raw)})
+    info = scenario_config.summary(scenario_config.parse_config(raw))
+    report = preflight.check_profile(pid)
+    return _ok({
+        **info,
+        "revision": scenario_config.revision(raw),
+        "preflight": report,
+        "errors": report.get("error_messages", []),
+        "warnings": report.get("warning_messages", []),
+    })
+
+
+@app.get("/api/profiles/{pid}/run-preflight")
+def api_run_preflight(pid: str, fast_mode: bool = False) -> dict[str, Any]:
+    """Check inputs without creating a run or starting R/GCAM."""
+    _require_profile(pid)
+    return _ok(preflight.check_profile(pid, fast_mode=fast_mode))
+
+
+@app.get("/api/profiles/{pid}/provincial-coverage")
+def api_get_provincial_coverage(pid: str) -> dict[str, Any]:
+    """Return the saved intent plus the current effective coverage report."""
+    _require_profile(pid)
+    report = preflight.check_profile(pid, include_provincial=True)
+    return _ok({
+        "intent": provincial_integration.intent_from_meta(profiles.load_profile(pid)),
+        "coverage": report.get("provincial_coverage") or {},
+        "preflight": report,
+    })
+
+
+@app.put("/api/profiles/{pid}/provincial-coverage")
+def api_put_provincial_coverage(pid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Persist the user's provincial-coverage research assumption per Profile."""
+    _require_profile(pid)
+    mode = body.get("mode")
+    if mode is None or not provincial_integration.valid_mode(mode):
+        raise HTTPException(400, "省级覆盖模式无效。请选择自定义/试点或全国统一省级能源CO2碳价。")
+    if body.get("start_year") is not None:
+        try:
+            year = int(body["start_year"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "起始年必须是整数。") from exc
+        if not 1975 <= year <= 2100:
+            raise HTTPException(400, "起始年必须在 1975–2100 之间。")
+    intent = provincial_integration.save_intent(pid, mode=mode, start_year=body.get("start_year"))
+    return _ok({"intent": intent, "label": provincial_integration.MODE_LABELS[intent["mode"]]})
+
+
+@app.post("/api/profiles/{pid}/provincial-coverage/preview")
+def api_preview_provincial_coverage(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Assess the draft/current config and preview the additive provincial XML.
+
+    This is an explicit user action: the expensive province-by-province scan is
+    not part of every ordinary config refresh.
+    """
+    _require_profile(pid)
+    meta = profiles.load_profile(pid)
+    intent = provincial_integration.intent_from_meta(meta)
+    mode = body.get("mode") or intent["mode"]
+    if not provincial_integration.valid_mode(mode):
+        raise HTTPException(400, "省级覆盖模式无效。")
+    draft_root, _ = provincial_integration.draft_config_root(pid, body.get("config"))
+    resolved, _source, _warnings = preflight.resolve_active_tree(pid, draft=draft_root)
+    result = provincial_integration.assess_config(
+        resolved,
+        mode=mode,
+        start_year=body.get("start_year") if body.get("start_year") is not None else intent["start_year"],
+    )
+    if result.get("applicable") and result.get("missing"):
+        name = body.get("scenario_name") or scenario_config.summary(resolved).get("scenario_name") or None
+        plan = provincial_integration.generate_plan(result, scenario_name=name)
+        result = provincial_integration.compact(result)
+        result["preview_xml"] = plan["xml"].decode("utf-8", errors="replace")
+        result["preview_filename"] = plan["filename"]
+        result["generation_notes"] = plan["notes"]
+        result["generation_validation"] = plan.get("validation") or {}
+    else:
+        result = provincial_integration.compact(result)
+    return _ok(result)
+
+
+@app.post("/api/profiles/{pid}/provincial-coverage/apply")
+def api_apply_provincial_coverage(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Atomically add the previewed provincial policy to the current Profile."""
+    _require_profile(pid)
+    _require_idle_profile(pid)
+    meta = profiles.load_profile(pid)
+    intent = provincial_integration.intent_from_meta(meta)
+    mode = body.get("mode") or intent["mode"]
+    if not provincial_integration.valid_mode(mode):
+        raise HTTPException(400, "省级覆盖模式无效。")
+    start_year = body.get("start_year") if body.get("start_year") is not None else intent["start_year"]
+    if body.get("mode") is not None or body.get("start_year") is not None:
+        intent = provincial_integration.save_intent(pid, mode=mode, start_year=start_year)
+        mode = intent["mode"]
+        start_year = intent["start_year"]
+    current_raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
+    current_revision = scenario_config.revision(current_raw)
+    expected = body.get("revision")
+    if expected and expected != current_revision:
+        current_root = scenario_config.parse_config(current_raw)
+        existing = [
+            (node.text or "") for node in current_root.findall("./ScenarioComponents/Value")
+            if (node.text or "").strip()
+        ]
+        if any(_provincial_component_year(value) is not None for value in existing):
+            return _ok({
+                "applied": False,
+                "reason": "already_present",
+                "revision": current_revision,
+                "experimental": True,
+                "economic_validation": False,
+                "message": "当前情景已包含省级连接组件，未重复添加。",
+            })
+        raise HTTPException(409, "主配置在预览后已更新，请重新检查后再应用省级连接。")
+
+    draft_root, _ = provincial_integration.draft_config_root(pid, body.get("config"))
+    resolved, _source, _warnings = preflight.resolve_active_tree(pid, draft=draft_root)
+    result = provincial_integration.assess_config(resolved, mode=mode, start_year=start_year)
+    if not result.get("applicable"):
+        return _ok({
+            "applied": False,
+            "reason": result.get("reason") or "not_applicable",
+            "coverage": provincial_integration.compact(result),
+            "experimental": True,
+            "economic_validation": False,
+        })
+    plan = provincial_integration.generate_plan(result, scenario_name=scenario_config.summary(resolved).get("scenario_name") or None)
+    if not plan["xml"]:
+        skipped = list(plan.get("skipped") or [])
+        return _ok({
+            "applied": False,
+            "reason": "generation_conflict" if skipped else "already_covered",
+            "message": (
+                "没有可安全生成的省级连接：这些地区已有用户自建的 CO2 政策声明、"
+                "不同市场连接或现有结构限制，请人工核对后另行处理。"
+                if skipped
+                else "当前省级覆盖已完整，无需再加入连接。"
+            ),
+            "skipped": skipped,
+            "coverage": provincial_integration.compact(result),
+            "notes": plan["notes"],
+            "experimental": True,
+            "economic_validation": False,
+        })
+    try:
+        applied = provincial_integration.apply_plan(
+            pid,
+            body.get("config"),
+            xml=plan["xml"],
+            filename=plan["filename"],
+            year=int(result["target_year"]),
+            expected_revision=expected or current_revision,
+        )
+    except scenario_config.ConfigChanged as exc:
+        raise HTTPException(409, str(exc)) from exc
+    preflight.clear_cache()
+    skipped = list(plan.get("skipped") or [])
+    response = {
+        **applied,
+        "coverage": provincial_integration.compact(result),
+        "notes": plan["notes"],
+        "skipped": skipped,
+        "experimental": True,
+        "economic_validation": False,
+    }
+    if applied.get("applied") and skipped:
+        response["message"] = (
+            f"已加入 {len(plan.get('provinces') or [])} 个省级地区；"
+            f"{len(skipped)} 个地区因已有用户自建声明/连接或结构限制被跳过，请人工核对。"
+        )
+    return _ok(response)
+
+
+def _provincial_component_year(value: str) -> int | None:
+    import re
+
+    name = (value or "").replace("\\", "/").rsplit("/", 1)[-1]
+    match = re.fullmatch(r"provincial_co2_links_(\d{4})(?:_\d+)?\.xml", name, re.I)
+    return int(match.group(1)) if match else None
 
 
 @app.get("/api/profiles/{pid}/config")
@@ -533,7 +716,8 @@ def api_get_config(pid: str) -> dict[str, Any]:
         for v in root.findall(f"./{tag}/Value"):
             out[key].append({"name": v.get("name", ""), "value": v.text or ""})
     out.update(inputs=scenario_config.summary(root), revision=scenario_config.revision(raw), model_root=str(PATHS.root),
-               templates=sorted(p.name for p in PATHS.exe_dir.glob("configuration*.xml")))
+               templates=sorted(p.name for p in PATHS.exe_dir.glob("configuration*.xml")),
+               provincial_coverage_intent=provincial_integration.intent_from_meta(profiles.load_profile(pid)))
     return _ok(out)
 
 
@@ -592,6 +776,16 @@ def api_put_config(pid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]
             else:
                 etree.SubElement(parent, "Value", name=item["name"]).text = str(item.get("value", ""))
     saved = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=True, pretty_print=True)
+    intent = provincial_integration.intent_from_meta(profiles.load_profile(pid))
+    if intent["mode"] == provincial_integration.MODE_NATIONAL:
+        guard = preflight.check_profile(
+            pid, draft=scenario_config.parse_config(saved), include_provincial=True,
+        )
+        coverage = guard.get("provincial_coverage") or {}
+        if coverage.get("blocking"):
+            raise HTTPException(
+                409, detail=provincial_integration.blocking_detail(coverage, "保存配置"),
+            )
     try:
         scenario_config.write_config(p, saved, expected_revision=scenario_config.revision(raw))
     except scenario_config.ConfigChanged as exc:
@@ -644,15 +838,32 @@ def api_start_run(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str
     if body.get("stop_year") is not None and not 1975 <= body["stop_year"] <= 2100:
         raise HTTPException(400, "停止年必须在 1975–2100 之间。")
 
+    raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
+    if body.get("config_revision") and body["config_revision"] != scenario_config.revision(raw):
+        if not body.get("dry_run"):
+            raise HTTPException(409, "主配置在预检后已更新，请重新检查后再提交正式运行。")
+    build = None
+    build_id = body.get("build_id")
+    if build_id:
+        for candidate in _list_builds(pid):
+            if candidate.get("build_id") == build_id:
+                build = candidate
+                break
+        if build is None:
+            raise HTTPException(400, f"找不到指定的 XML 构建：{build_id}。")
+
+    report = preflight.check_profile(
+        pid, build=build, fast_mode=bool(body.get("fast_mode")), rebuild=bool(body.get("rebuild")),
+    )
+    if not body.get("dry_run") and report.get("blocking"):
+        coverage = report.get("provincial_coverage") or {}
+        if coverage.get("blocking"):
+            raise HTTPException(
+                400, detail=provincial_integration.blocking_detail(coverage, "运行"),
+            )
+        raise HTTPException(400, preflight.block_message(report))
+
     def fn(job: jobs.Job) -> Any:
-        job.check_cancelled()
-        build = None
-        build_id = body.get("build_id")
-        if build_id:
-            for b in _list_builds(pid):
-                if b.get("build_id") == build_id:
-                    build = b
-                    break
         job.check_cancelled()
         return gcam_run.run_gcam(
             pid,
@@ -670,7 +881,7 @@ def api_start_run(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str
         )
 
     job = jobs.MANAGER.submit("run", f"运行 GCAM · {pid}", fn, profile_id=pid)
-    return _ok(job.to_dict())
+    return _ok(job.to_dict(), preflight=report)
 
 
 @app.get("/api/runs")
@@ -895,6 +1106,7 @@ def api_input_advice(pid: str, draft: dict = Body(...)):
             parent.remove(node)
         for item in draft[key]:
             etree.SubElement(parent, "Value", name=item["name"]).text = item["value"]
+    report = preflight.check_profile(pid, draft=root)
     info = scenario_config.summary(root)
     build = r_build.latest_build(pid)
     xml_dir = Path(build["xml_dir"]) if build else PATHS.baseline_xml
@@ -905,25 +1117,29 @@ def api_input_advice(pid: str, draft: dict = Body(...)):
         selected += root.findall("Files/Value[@name='policy-target-file']")
     overrides = parameter_editor.edits(pid)
     paths, originals = {}, {}
-    advice = []
     try:
         for node in selected:
             if node.text:
                 key = parameter_editor.file_key(node.text)
                 source = Path(gcam_run._resolve_component(node.text, xml_dir, pid))
                 originals[key] = node.text
-                paths[key] = parameter_editor.effective_file(
-                    pid, key, source, overrides, warnings=advice
-                )
-                node.text = str(paths[key])
-        advice.extend(scenario_config.validate_inputs(root, info, fast_mode=False))
-    except (RuntimeError, ValueError, OSError) as exc:
-        advice.append(str(exc))
+                paths[key] = parameter_editor.effective_file(pid, key, source, overrides)
+    except (RuntimeError, ValueError, OSError):
+        # The structured report already carries the actionable input error.
+        paths, originals = {}, {}
     descriptions = [
         {"source": k, "file": originals[k], "description": v}
         for k, v in parameter_editor.summaries(paths).items()
     ]
-    return _ok({"warnings": advice, "policies": descriptions})
+    return _ok({
+        # Keep the old string list usable by older pages; new callers can use
+        # the structured error/warning/report fields below.
+        "warnings": report.get("error_messages", []) + report.get("warning_messages", []),
+        "errors": report.get("error_messages", []),
+        "issues": report.get("issues", []),
+        "preflight": report,
+        "policies": descriptions,
+    })
 
 
 @app.get("/api/profiles/{pid}/parameter-sources")

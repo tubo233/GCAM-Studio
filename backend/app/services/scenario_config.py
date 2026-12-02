@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import hashlib
-import mmap
 import re
 import threading
 import uuid
-from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 
 from lxml import etree
@@ -155,60 +153,15 @@ def revision(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-@lru_cache(maxsize=1024)
-def _uses_ltg_price(path: Path, size: int, modified_ns: int) -> bool:
-    # Most GCAM inputs are large sector files with no mention of the target market.
-    with path.open("rb") as stream:
-        if not size:
-            return False
-        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            encoded = data[:4].startswith((b"\xff\xfe", b"\xfe\xff", b"\0<", b"<\0"))
-            if not encoded and data.find(b"CO2_LTG") == -1 and data.find(b"&#") == -1:
-                return False
-        for _, node in etree.iterparse(stream, events=("end",), resolve_entities=False, no_network=True, huge_tree=True):
-            # A ghgpolicy declares a trial price. A link, emission or other input must consume it.
-            if (node.tag != "ghgpolicy" and
-                    (node.get("name") == "CO2_LTG" or (node.text or "").strip() == "CO2_LTG")):
-                return True
-            node.clear()
-            while node.getprevious() is not None:
-                del node.getparent()[0]
-    return False
-
-
 def validate_inputs(tree, info, *, fast_mode: bool):
-    components = [Path((node.text or "").strip()) for node in tree.findall("./ScenarioComponents/Value")]
-    modeltime = tree.findtext("./Files/Value[@name='xmlInputFileName']", "").strip()
-    warnings = []
-    for path in components + ([Path(modeltime)] if modeltime else []):
-        if not path.is_file():
-            raise RuntimeError(f"找不到启用的模型输入：{path}。请核对当前 Profile 的配置。")
-        if path in components and "policy" in [part.lower() for part in path.parts]:
-            try:
-                if read_xml(path).getroot().tag != "scenario":
-                    warnings.append(f"{path.name} 的根节点不是 scenario。请核对文件用途。")
-            except ValueError as exc:
-                warnings.append(str(exc))
-    if not info["find_path"]:
-        return warnings
-    target = Path(tree.findtext("./Files/Value[@name='policy-target-file']", "").strip())
-    if not target.is_file():
-        raise RuntimeError(f"找不到政策目标文件：{target}。请检查当前 Profile 的模型配置。")
-    runner = read_xml(target).getroot()
-    if runner.tag != "policy-target-runner":
-        warnings.append(f"{target.name} 的根节点不是标准的 policy-target-runner，请核对目标文件。")
-    if (runner.findtext("tax-name") or "CO2").strip() == "CO2_LTG":
-        candidates = sorted(((p, p.stat()) for p in components), key=lambda item: item[1].st_size)
-        try:
-            uses_price = any(_uses_ltg_price(p, st.st_size, st.st_mtime_ns) for p, st in candidates)
-        except etree.XMLSyntaxError as exc:
-            warnings.append(f"无法确认长期碳市场连接：{exc}")
-            uses_price = True
-        if not uses_price:
-            warnings.append("已启用 CO2_LTG 目标搜索，但启用的组件中未发现使用该碳价的排放或市场连接。请在模型配置中添加与研究方案匹配的长期碳市场和排放连接组件（如 2025_target_finder.xml），并保存。")
-    stop = info["stop_year"]
-    period = tree.findtext("./Ints/Value[@name='stop-period']", "").strip()
-    end_year = read_xml(Path(modeltime)).findtext(".//modeltime/end-year") if modeltime else None
-    if fast_mode or period.isdecimal() or (stop.isdecimal() and stop != end_year):
-        warnings.append(f"目标搜索按模型完整时段运行至 {end_year or '模型末年'}。短期试跑可关闭政策目标搜索。")
-    return warnings
+    """Legacy wrapper around the unified preflight report.
+
+    New callers should use ``services.preflight`` so they can present errors,
+    warnings and uncertainty separately.
+    """
+    from . import preflight
+
+    report = preflight.evaluate_tree(tree, info, fast_mode=fast_mode)
+    if report["errors"]:
+        raise RuntimeError("\n".join(report["error_messages"]))
+    return report["warning_messages"]

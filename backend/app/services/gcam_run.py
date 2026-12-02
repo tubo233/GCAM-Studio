@@ -14,7 +14,7 @@ from typing import Any, Callable
 from lxml import etree
 
 from ..config import PATHS, SETTINGS, alias_path, env_for_tools, require_file
-from . import input_history, parameter_editor, profiles, r_build, scenario_config
+from . import input_history, parameter_editor, preflight, profiles, r_build, scenario_config, target_progress
 from .processes import JobCancelled, run_streaming
 
 FILE_KEYS = {
@@ -180,7 +180,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             "run_dir": str(run_dir), "log": str(log_path), "stop_year": stop_year,
             "stop_period": stop_period, "fast_mode": fast_mode, "validation_only": fast_mode,
             "solver_precision": "standard", "model_root": str(PATHS.root), "failed_periods": [],
-            "completed_periods": [], "calibration_warnings": []}
+            "completed_periods": [], "calibration_warnings": [], "target_progress_warnings": []}
     started = time.monotonic()
 
     def log(msg):
@@ -189,6 +189,21 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
 
     _save_manifest(run_dir, meta)
     try:
+        initial_preflight = preflight.check_profile(
+            profile_id, build=build, fast_mode=fast_mode, rebuild=rebuild,
+        )
+        meta["preflight"] = initial_preflight
+        meta["input_errors"] = list(initial_preflight.get("error_messages") or [])
+        meta["input_warnings"] = list(initial_preflight.get("warning_messages") or [])
+        meta["errors"] = list(meta["input_errors"])
+        meta["warnings"] = list(meta["input_warnings"])
+        _save_manifest(run_dir, meta)
+        for error in meta["input_errors"]:
+            log(f"输入错误：{error}")
+        for warning in meta["input_warnings"]:
+            log(f"输入提示：{warning}")
+        if not dry_run and initial_preflight.get("blocking"):
+            raise RuntimeError(preflight.block_message(initial_preflight))
         if build is None:
             build = r_build.latest_build(profile_id)
         needs_build = rebuild or build is None or r_build.build_is_stale(profile_id, build)
@@ -211,9 +226,33 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
         info = scenario_config.summary(tree)
         meta.update(scenario_name=info["scenario_name"], inputs=info)
         log(f"生效的社会经济输入：{', '.join(info['socioeconomics']) or '自定义'}；政策组件：{', '.join(info['policies']) or '无'}。")
-        meta["input_warnings"] = captured_inputs["warnings"] + scenario_config.validate_inputs(tree, info, fast_mode=fast_mode)
+        final_preflight = preflight.evaluate_tree(
+            tree, info,
+            source={
+                "kind": "run-config",
+                "build_id": build.get("build_id", ""),
+                "stale": False,
+                "provisional": False,
+                "reused_baseline": bool(build.get("reused_baseline")),
+                "xml_dir": build["xml_dir"],
+                "message": "使用本次真实运行的最终配置检查。",
+            },
+            fast_mode=fast_mode,
+            extra_warnings=captured_inputs["warnings"],
+            profile_id=profile_id,
+            include_provincial=True,
+        )
+        meta["preflight"] = final_preflight
+        meta["input_errors"] = list(final_preflight.get("error_messages") or [])
+        meta["input_warnings"] = list(final_preflight.get("warning_messages") or [])
+        meta["errors"] = list(meta["input_errors"])
+        meta["warnings"] = list(meta["input_warnings"])
+        for error in meta["input_errors"]:
+            log(f"输入错误：{error}")
         for warning in meta["input_warnings"]:
             log(f"输入提示：{warning}")
+        if not dry_run and final_preflight.get("blocking"):
+            raise RuntimeError(preflight.block_message(final_preflight))
         if info["find_path"]:
             meta["validation_only"] = False
         if info["find_path"]:
@@ -274,14 +313,82 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
                 meta['model_started_at'] = datetime.now(timezone.utc).isoformat()
                 _save_manifest(run_dir, meta)
 
-            code = run_streaming(cmd, cwd=alias_path(PATHS.exe_dir), env=env_for_tools(SETTINGS),
-                                 log_path=log_path, log_fn=on_line, process_cb=process_cb, on_started=on_process_started, timeout=timeout)
+            target_monitor = None
+            target_tick = None
+            if info["find_path"]:
+                def on_target_progress(message: str) -> None:
+                    # One clear line per reminder; also keep it in run history.
+                    log(message)
+                    meta.setdefault("target_progress_warnings", []).append(message)
+                    try:
+                        _save_manifest(run_dir, meta)
+                    except OSError:
+                        pass
+
+                try:
+                    target_monitor = target_progress.target_progress_monitor(
+                        run_dir, on_target_progress, enabled=True,
+                    )
+                except Exception:
+                    # Monitoring setup itself must never prevent the model start.
+                    target_monitor = None
+
+                if target_monitor is not None:
+                    def target_tick() -> None:
+                        # TargetProgressMonitor.on_tick() is the compatibility
+                        # callback; it delegates to poll() for this run's log.
+                        try:
+                            target_monitor.on_tick()
+                        except Exception:
+                            # A progress reminder must never fail the model run.
+                            pass
+
+            stream_kwargs = dict(
+                cwd=alias_path(PATHS.exe_dir), env=env_for_tools(SETTINGS),
+                log_path=log_path, log_fn=on_line, process_cb=process_cb,
+                on_started=on_process_started, timeout=timeout,
+            )
+            if target_tick is not None:
+                stream_kwargs["on_tick"] = target_tick
+            code = run_streaming(cmd, **stream_kwargs)
+        if target_monitor is not None:
+            try:
+                target_monitor.poll(final=True)
+            except Exception:
+                # A monitoring problem must not change the model outcome.
+                pass
         meta["exit_code"] = code
         report = run_dir / "logs/target_finder_log.txt"
-        if info["find_path"] and not meta.get("target_error") and report.is_file():
-            status = re.findall(r"Target finding for all years completed with status (\d+)", report.read_text(encoding="utf-8", errors="replace"))
-            if status and status[-1] == "0":
-                meta["target_error"] = "目标搜索日志确认本次未达标。"
+        if info["find_path"] and not meta.get("target_error"):
+            # A find-path run is successful only with positive final evidence
+            # from the target finder itself: the last status must be 1.  A
+            # missing, truncated or zero-status log is never reported as success.
+            if not report.is_file():
+                meta["target_error"] = ("目标搜索日志缺失，无法确认政策目标已达成"
+                                        "（需要目标日志最终 status 1）。")
+            else:
+                try:
+                    report_text = report.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    meta["target_error"] = f"目标搜索日志无法读取：{exc}（需要最终 status 1）。"
+                else:
+                    statuses = re.findall(
+                        r"Target finding for all years completed with status (\d+)",
+                        report_text,
+                    )
+                    if not statuses:
+                        meta["target_error"] = ("目标搜索日志缺少最终状态，可能尚未完成或被截断"
+                                                "（需要最终 status 1），不能确认达标。")
+                    else:
+                        meta["target_status"] = statuses[-1]
+                        if statuses[-1] != "1":
+                            if statuses[-1] == "0":
+                                meta["target_error"] = "目标搜索日志确认本次未达标（最终 status 0）。"
+                            else:
+                                meta["target_error"] = (f"目标搜索日志最终状态为 {statuses[-1]}，"
+                                                        "不是成功状态 1。")
+                        else:
+                            log("目标搜索日志确认达标（最终 status 1）。")
         if meta.get("target_error"):
             raise RuntimeError(f"政策目标搜索失败（退出码 {code}）：{meta['target_error']}"
                                f"诊断日志：{report if report.is_file() else log_path}。")

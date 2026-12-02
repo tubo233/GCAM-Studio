@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Clean-input reference for one province, matching the verified C2 run
+     structure apart from the experiment-only CO2_LTG fixedTax=100. -->
+<scenario name="ProvinceCO2PolicyLinks">
+  <world>
+    <region name="AH">
+      <ghgpolicy name="CO2_NearTerm">
+        <market>China</market>
+      </ghgpolicy>
+      <ghgpolicy name="CO2_LTG">
+        <market>global</market>
+      </ghgpolicy>
+      <linked-ghg-policy name="CO2_NearTerm_Link">
+        <price-adjust fillout="1" year="1975">1</price-adjust>
+        <demand-adjust fillout="1" year="1975">1</demand-adjust>
+        <policy-name>CO2</policy-name>
+        <market>AH</market>
+        <linked-policy>CO2_NearTerm</linked-policy>
+        <price-unit>1990$/tC</price-unit>
+        <output-unit>MtC</output-unit>
+        <start-year>1975</start-year>
+      </linked-ghg-policy>
+      <linked-ghg-policy name="CO2_LongTerm_Link">
+        <price-adjust fillout="1" year="1975">1</price-adjust>
+        <demand-adjust fillout="1" year="1975">1</demand-adjust>
+        <policy-name>CO2</policy-name>
+        <market>AH</market>
+        <linked-policy>CO2_LTG</linked-policy>
+        <price-unit>1990$/tC</price-unit>
+        <output-unit>MtC</output-unit>
+        <start-year>2025</start-year>
+      </linked-ghg-policy>
+    </region>
+  </world>
+</scenario>
