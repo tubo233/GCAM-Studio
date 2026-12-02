@@ -1,0 +1,566 @@
+"""Effective modeltime period derivation and throttled atomic run progress."""
+from __future__ import annotations
+
+import copy
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Callable
+import uuid
+import weakref
+
+from lxml import etree
+
+from . import scenario_config
+
+THROTTLE_SECONDS = 5.0
+MAX_PERIODS = 500
+MIN_YEAR = 1700
+MAX_YEAR = 2500
+
+MODEL_START = "Model run beginning."
+TARGET_DISPATCH_RE = re.compile(r"Policy Target Runner:\s+scenario dispatch #\d+")
+ALL_SOLVED = "All model periods solved correctly."
+PERIOD_RE = re.compile(r"\bPeriod\s+(?P<period>\d+):\s*(?P<year>\d{4})\b")
+FAILED_PERIOD_RE = re.compile(r"Model did not solve period (\d+)")
+SOLVED_NORMAL_PERIOD_RE = re.compile(r"Model solved normally\. Iterations period (\d+)")
+CALIBRATION_WARN_RE = re.compile(r"Model did not calibrate successfully in period (\d+)")
+OUTPUT_STAGE_MARKER = "Starting output to XML Database."
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def starts_dispatch(line: str) -> bool:
+    return MODEL_START in line or bool(TARGET_DISPATCH_RE.search(line))
+
+
+class _ManifestLockEntry:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+
+
+_LOCKS_GUARD = threading.Lock()
+_MANIFEST_LOCKS: weakref.WeakValueDictionary[str, _ManifestLockEntry] = weakref.WeakValueDictionary()
+
+
+@contextmanager
+def _manifest_lock(run_dir: Path):
+    try:
+        key = str(run_dir.resolve()).casefold()
+    except OSError:
+        key = str(run_dir).casefold()
+    with _LOCKS_GUARD:
+        entry = _MANIFEST_LOCKS.get(key)
+        if entry is None:
+            entry = _ManifestLockEntry()
+            _MANIFEST_LOCKS[key] = entry
+    with entry.lock:
+        yield
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write a JSON object with per-directory lock coordination."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    with _manifest_lock(target.parent):
+        tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+                handle.flush()
+            for attempt in range(6):
+                try:
+                    tmp.replace(target)
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def read_manifest_json(path: Path) -> dict[str, Any]:
+    """Read a run manifest dict safely alongside concurrent atomic writers."""
+    target = Path(path)
+    with _manifest_lock(target.parent):
+        raw = ""
+        for attempt in range(6):
+            try:
+                raw = target.read_text(encoding="utf-8")
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("manifest must be a JSON object")
+        return data
+
+
+def _parse_strict_int(text: Any) -> int | None:
+    if isinstance(text, bool) or text is None:
+        return None
+    raw = str(text).strip()
+    if not raw:
+        return None
+    if not re.fullmatch(r"[+-]?\d+", raw):
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def derive_modeltime_years(modeltime_path: Path | str | None) -> list[int]:
+    """Expand a GCAM modeltime.xml (including variable inter-year step points) into 0-based period years."""
+    if not modeltime_path:
+        return []
+    path = Path(modeltime_path)
+    if not path.is_file():
+        return []
+    try:
+        root = etree.parse(
+            str(path),
+            etree.XMLParser(resolve_entities=False, no_network=True),
+        ).getroot()
+    except (OSError, etree.XMLSyntaxError):
+        return []
+
+    mt = root if root.tag == "modeltime" else root.find(".//modeltime")
+    if mt is None:
+        return []
+
+    start_node = mt.find("start-year")
+    end_node = mt.find("end-year")
+    if start_node is None or end_node is None:
+        return []
+
+    start_year = _parse_strict_int(start_node.text)
+    start_step = _parse_strict_int(start_node.get("time-step"))
+    end_year = _parse_strict_int(end_node.text)
+    if (
+        start_year is None
+        or start_step is None
+        or end_year is None
+        or start_step <= 0
+        or not (MIN_YEAR <= start_year <= MAX_YEAR)
+        or not (MIN_YEAR <= end_year <= MAX_YEAR)
+        or end_year < start_year
+    ):
+        return []
+
+    step_points: dict[int, int] = {start_year: start_step}
+    for inter in mt.findall("inter-year"):
+        iy_year = _parse_strict_int(inter.text)
+        iy_step = _parse_strict_int(inter.get("time-step"))
+        if (
+            iy_year is None
+            or iy_step is None
+            or iy_step <= 0
+            or iy_year < start_year
+            or not (MIN_YEAR <= iy_year <= MAX_YEAR)
+        ):
+            return []
+        step_points[iy_year] = iy_step
+
+    sorted_points = sorted(step_points.items())
+    years: list[int] = []
+    current = start_year
+    while current <= end_year:
+        years.append(current)
+        if len(years) > MAX_PERIODS:
+            return []
+        step = start_step
+        for pt_year, pt_step in sorted_points:
+            if pt_year <= current:
+                step = pt_step
+            else:
+                break
+        if step <= 0:
+            return []
+        current += step
+    return years
+
+
+def _resolve_modeltime_from_config(tree: Any, exe_dir: Path | None) -> Path | None:
+    text = (tree.findtext("./Files/Value[@name='xmlInputFileName']") or "").strip()
+    if not text:
+        return None
+    path = Path(text)
+    if path.is_absolute():
+        return path
+    if exe_dir is not None:
+        return (exe_dir / path).resolve()
+    return path
+
+
+def derive_period_years(
+    tree: Any,
+    *,
+    modeltime_path: Path | str | None = None,
+    exe_dir: Path | None = None,
+) -> list[int]:
+    """Compute effective 0-based period years for this run from config tree and modeltime."""
+    mt_path = Path(modeltime_path) if modeltime_path else _resolve_modeltime_from_config(tree, exe_dir)
+    full_years = derive_modeltime_years(mt_path)
+    if not full_years:
+        return []
+
+    root = tree.getroot() if hasattr(tree, "getroot") else tree
+    if scenario_config.summary(root).get("find_path"):
+        return full_years
+
+    raw_stop_year = (root.findtext("./Ints/Value[@name='stop-year']") or "").strip()
+    eff_stop_year: int | None = None
+    if raw_stop_year:
+        parsed_year = _parse_strict_int(raw_stop_year)
+        if parsed_year is None:
+            return []
+        if parsed_year > 0:
+            eff_stop_year = parsed_year
+
+    raw_stop_period = (root.findtext("./Ints/Value[@name='stop-period']") or "").strip()
+    eff_stop_period: int | None = None
+    if raw_stop_period:
+        parsed_period = _parse_strict_int(raw_stop_period)
+        if parsed_period is None:
+            return []
+        if parsed_period >= 0:
+            eff_stop_period = parsed_period
+
+    years = list(full_years)
+    if eff_stop_period is not None:
+        years = years[: eff_stop_period + 1]
+    if eff_stop_year is not None:
+        years = [year for year in years if year <= eff_stop_year]
+    return years
+
+
+def normalize_run_progress(run: dict[str, Any]) -> None:
+    """Normalise period/year progress fields on read without mutating manifests on disk."""
+    raw_period_years = run.get("period_years")
+    period_years: list[int] = []
+    if isinstance(raw_period_years, list) and raw_period_years:
+        valid = True
+        prev: int | None = None
+        cleaned: list[int] = []
+        for item in raw_period_years:
+            if not _is_strict_int(item) or not (MIN_YEAR <= item <= MAX_YEAR):
+                valid = False
+                break
+            if prev is not None and item <= prev:
+                valid = False
+                break
+            prev = item
+            cleaned.append(item)
+        if valid:
+            period_years = cleaned
+
+    raw_completed = run.get("completed_periods")
+    completed_periods: list[int] = []
+    if isinstance(raw_completed, list):
+        seen: set[int] = set()
+        for item in raw_completed:
+            if _is_strict_int(item) and item >= 0 and item not in seen:
+                seen.add(item)
+                completed_periods.append(item)
+
+    if period_years and any(period >= len(period_years) for period in completed_periods):
+        period_years = []
+
+    status = run.get("status")
+    stage = run.get("stage")
+    current_year: int | None = None
+    if status == "running" and stage == "solve":
+        raw_year = run.get("current_year")
+        if _is_strict_int(raw_year) and MIN_YEAR <= raw_year <= MAX_YEAR:
+            current_year = raw_year
+
+    raw_updated = run.get("progress_updated_at")
+    progress_updated_at = raw_updated if isinstance(raw_updated, str) and raw_updated.strip() else None
+
+    run["period_years"] = period_years
+    run["completed_periods"] = completed_periods
+    run["current_year"] = current_year
+    run["progress_updated_at"] = progress_updated_at
+
+
+class RunProgressTracker:
+    """Thread-safe throttled + trailing-flush manifest writer for one GCAM run."""
+
+    def __init__(
+        self,
+        run_dir: Path,
+        meta: dict[str, Any],
+        *,
+        save_fn: Callable[[Path, dict[str, Any]], None] | None = None,
+        throttle_seconds: float | None = None,
+    ) -> None:
+        self._run_dir = Path(run_dir)
+        self._meta = meta
+        self._save_fn = save_fn or (lambda directory, payload: atomic_write_json(directory / "manifest.json", payload))
+        self._throttle_override = throttle_seconds
+        self._lock = threading.RLock()
+        self._closed = False
+        self._dirty = False
+        self._solve_started = False
+        self._last_flush_at: float | None = None
+        self._timer: threading.Timer | None = None
+        self._started_timers: set[threading.Timer] = set()
+        self._current_period: int | None = None
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def _effective_throttle(self) -> float:
+        value = THROTTLE_SECONDS if self._throttle_override is None else self._throttle_override
+        return max(0.0, float(value))
+
+    def _cancel_timer_locked(self) -> None:
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            timer.cancel()
+        self._started_timers = {t for t in self._started_timers if t.is_alive()}
+
+    def _write_locked(self, *, mark_progress_time: bool, count_for_throttle: bool) -> None:
+        if self._closed:
+            return
+        if mark_progress_time or self._dirty:
+            self._meta["progress_updated_at"] = utcnow()
+        snapshot = copy.deepcopy(self._meta)
+        self._cancel_timer_locked()
+        self._save_fn(self._run_dir, snapshot)
+        self._dirty = False
+        if count_for_throttle:
+            self._last_flush_at = time.monotonic()
+
+    def _schedule_timer_locked(self, delay: float) -> None:
+        if self._closed or self._timer is not None:
+            return
+        timer = threading.Timer(max(0.0, delay), self._on_timer)
+        timer.daemon = True
+        self._timer = timer
+        self._started_timers.add(timer)
+        timer.start()
+
+    def _on_timer(self) -> None:
+        current = threading.current_thread()
+        with self._lock:
+            if self._timer is current:
+                self._timer = None
+            try:
+                if self._closed or not self._dirty:
+                    return
+                self._write_locked(mark_progress_time=True, count_for_throttle=True)
+            except OSError:
+                pass
+            finally:
+                self._started_timers.discard(current)  # type: ignore[arg-type]
+
+    def _join_timers(self) -> None:
+        with self._lock:
+            timers = list(self._started_timers)
+            self._started_timers.clear()
+        for timer in timers:
+            timer.cancel()
+            if timer is not threading.current_thread():
+                timer.join(timeout=2.0)
+
+    def flush_now(self, *, mark_progress_time: bool = False) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._write_locked(mark_progress_time=mark_progress_time, count_for_throttle=False)
+
+    def begin_solve(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._solve_started = True
+            self._meta["stage"] = "solve"
+            self._meta["current_year"] = None
+            self._current_period = None
+            self._last_flush_at = None
+            self._write_locked(mark_progress_time=True, count_for_throttle=False)
+
+    def mark_started(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._meta["model_started_at"] = utcnow()
+            self._write_locked(mark_progress_time=False, count_for_throttle=False)
+
+    def record_target_warning(
+        self,
+        message: str,
+        *,
+        log_fn: Callable[[str], None] | None = None,
+    ) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if log_fn is not None:
+                log_fn(message)
+            self._meta.setdefault("target_progress_warnings", []).append(message)
+            try:
+                self._write_locked(mark_progress_time=False, count_for_throttle=False)
+            except OSError:
+                pass
+
+    def _has_dispatch_state_locked(self) -> bool:
+        return bool(
+            self._meta.get("failed_periods")
+            or self._meta.get("completed_periods")
+            or self._meta.get("calibration_warnings")
+            or self._meta.get("current_year") is not None
+            or self._meta.get("calculated_through") is not None
+            or self._meta.get("all_periods_solved") is not None
+            or self._current_period is not None
+            or self._dirty
+        )
+
+    def observe_line(
+        self,
+        line: str,
+        dispatch: Any,
+        *,
+        log_fn: Callable[[str], None] | None = None,
+    ) -> bool:
+        """Observe one stdout line from GCAM; returns True if stage newly entered output."""
+        entered_output = False
+        with self._lock:
+            if self._closed:
+                return False
+            self._solve_started = True
+            if log_fn is not None:
+                log_fn("[GCAM] " + line)
+            dispatch.observe(line)
+
+            changed = False
+            if starts_dispatch(line):
+                had_state = self._has_dispatch_state_locked()
+                stage_changed = self._meta.get("stage") != "solve"
+                for key in ("failed_periods", "completed_periods", "calibration_warnings"):
+                    self._meta[key] = []
+                self._meta["current_year"] = None
+                self._meta.pop("calculated_through", None)
+                self._meta.pop("all_periods_solved", None)
+                self._current_period = None
+                self._meta["stage"] = "solve"
+                self._cancel_timer_locked()
+                self._dirty = False
+                if had_state or stage_changed:
+                    self._write_locked(mark_progress_time=True, count_for_throttle=True)
+
+            period_match = PERIOD_RE.search(line)
+            if period_match:
+                period_idx = int(period_match.group("period"))
+                year_val = int(period_match.group("year"))
+                self._current_period = period_idx
+                if self._meta.get("stage") == "solve" and self._meta.get("current_year") != year_val:
+                    self._meta["current_year"] = year_val
+                    changed = True
+
+            if dispatch.last_year is not None and self._meta.get("calculated_through") != dispatch.last_year:
+                self._meta["calculated_through"] = dispatch.last_year
+                changed = True
+
+            solved_match = SOLVED_NORMAL_PERIOD_RE.search(line)
+            solved_period: int | None = None
+            if solved_match:
+                solved_period = int(solved_match.group(1))
+            elif (
+                "Model solved with last period's prices." in line
+                or "Model solved normally." in line
+            ) and self._current_period is not None:
+                solved_period = self._current_period
+
+            if solved_period is not None and solved_period not in self._meta["completed_periods"]:
+                self._meta["completed_periods"].append(solved_period)
+                changed = True
+
+            for pattern, key in (
+                (FAILED_PERIOD_RE, "failed_periods"),
+                (CALIBRATION_WARN_RE, "calibration_warnings"),
+            ):
+                match = pattern.search(line)
+                if match:
+                    period_num = int(match.group(1))
+                    if period_num not in self._meta[key]:
+                        self._meta[key].append(period_num)
+                        changed = True
+
+            if dispatch.solved and not self._meta.get("all_periods_solved"):
+                self._meta["all_periods_solved"] = True
+                changed = True
+
+            if OUTPUT_STAGE_MARKER in line:
+                was_output = self._meta.get("stage") == "output"
+                needs_write = (
+                    not was_output
+                    or self._meta.get("current_year") is not None
+                    or changed
+                    or self._dirty
+                )
+                self._meta["stage"] = "output"
+                self._meta["current_year"] = None
+                self._current_period = None
+                if needs_write:
+                    self._write_locked(mark_progress_time=True, count_for_throttle=True)
+                entered_output = not was_output
+                return entered_output
+
+            if changed:
+                self._dirty = True
+                interval = self._effective_throttle()
+                now = time.monotonic()
+                if self._last_flush_at is None or interval <= 0 or (now - self._last_flush_at) >= interval:
+                    self._write_locked(mark_progress_time=True, count_for_throttle=True)
+                else:
+                    self._schedule_timer_locked(interval - (now - self._last_flush_at))
+
+        return entered_output
+
+    def finish_solving(self) -> None:
+        """Stop trailing timers and clear active year once the model process exits."""
+        with self._lock:
+            if self._closed:
+                return
+            self._cancel_timer_locked()
+            need_write = self._dirty or self._meta.get("current_year") is not None
+            self._meta["current_year"] = None
+            self._current_period = None
+            if need_write:
+                self._write_locked(mark_progress_time=True, count_for_throttle=False)
+        self._join_timers()
+
+    def finalize(self, **updates: Any) -> None:
+        """Permanently close the tracker, clear active year, and write terminal state atomically."""
+        with self._lock:
+            self._cancel_timer_locked()
+            self._meta.update(updates)
+            self._meta["current_year"] = None
+            self._current_period = None
+            if self._solve_started or self._meta.get("progress_updated_at") is not None:
+                self._meta["progress_updated_at"] = utcnow()
+            snapshot = copy.deepcopy(self._meta)
+            self._closed = True
+            self._dirty = False
+            self._save_fn(self._run_dir, snapshot)
+        self._join_timers()

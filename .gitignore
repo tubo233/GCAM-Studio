@@ -2,6 +2,7 @@ node_modules/
 frontend/dist/
 runtime/
 release/
+/models/
 build/backend-dist/
 build/pyinstaller-work/
 data/

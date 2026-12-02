@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import HOME, PATHS, SETTINGS, env_for_tools, require_file
-from . import csv_engine, profiles
+from ..config import PATHS, SETTINGS, require_file
+from . import csv_engine, profiles, r_restore
 from .processes import run_streaming
 
 MIRROR_DIRS = ["R", "inst", "data", "exec"]
@@ -178,7 +178,8 @@ def _run_build(
     log("运行 R：" + " ".join(cmd))
     t0 = time.time()
     last_progress = -1
-    returncode = run_streaming(cmd, cwd=build_dir, env=env_for_tools(SETTINGS),
+    env, _library, _restored = r_restore.r_library_env(SETTINGS)
+    returncode = run_streaming(cmd, cwd=build_dir, env=env,
                                log_path=log_file, log_fn=log, process_cb=process_cb, timeout=timeout)
     elapsed = time.time() - t0
     if returncode != 0:

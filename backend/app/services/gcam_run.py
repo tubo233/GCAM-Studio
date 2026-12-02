@@ -15,7 +15,7 @@ from typing import Any, Callable
 from lxml import etree
 
 from ..config import PATHS, SETTINGS, alias_path, env_for_tools, require_file
-from . import input_history, parameter_editor, preflight, profiles, r_build, scenario_config, target_progress
+from . import input_history, parameter_editor, preflight, profiles, r_build, run_progress, scenario_config, target_progress
 from .processes import JobCancelled, run_streaming
 
 FILE_KEYS = {
@@ -97,7 +97,12 @@ def generate_config(profile_id: str, build: dict[str, Any], run_dir: Path,
         name = value.get("name", "")
         if name in FILE_KEYS:
             if name == "xmlInputFileName":
-                value.text = component(value.text or "../input/gcamdata/xml/modeltime.xml")
+                raw_modeltime = value.text or "../input/gcamdata/xml/modeltime.xml"
+                value.text = component(raw_modeltime)
+                if captured_inputs is not None:
+                    captured_inputs["modeltime_path"] = captured_inputs["files"].get(
+                        parameter_editor.file_key(raw_modeltime)
+                    )
             else:
                 value.text = str(alias_path(run_dir / FILE_KEYS[name]))
         elif name in ("policy-target-file", "GHGInputFileName") and value.text:
@@ -158,16 +163,14 @@ def _model_lock():
 
 
 def _save_manifest(run_dir: Path, meta: dict) -> None:
-    tmp = run_dir / "manifest.tmp"
-    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(run_dir / "manifest.json")
+    run_progress.atomic_write_json(run_dir / "manifest.json", meta)
 
 
-_MODEL_START = "Model run beginning."
-_TARGET_DISPATCH = re.compile(r"Policy Target Runner:\s+scenario dispatch #\d+")
-_ALL_SOLVED = "All model periods solved correctly."
-_PERIOD = re.compile(r"\bPeriod\s+\d+:\s*(\d{4})\b")
-_FAILED_PERIOD = re.compile(r"Model did not solve period (\d+)")
+_MODEL_START = run_progress.MODEL_START
+_TARGET_DISPATCH = run_progress.TARGET_DISPATCH_RE
+_ALL_SOLVED = run_progress.ALL_SOLVED
+_PERIOD = run_progress.PERIOD_RE
+_FAILED_PERIOD = run_progress.FAILED_PERIOD_RE
 _FINAL_TARGET = "Target finding for all years completed with status"
 _FINAL_STATUS = re.compile(r"\s+(\d+)(?=\.|\s|$)")
 _TRIAL_RESULT_NOTE = "未达标试算 · 仅供诊断用途。最后一次试算的各计算期已求解，BaseX 结果数据库可查询。"
@@ -198,7 +201,7 @@ def _is_solver_target_error(message: Any) -> bool:
 
 
 def _starts_dispatch(line: str) -> bool:
-    return _MODEL_START in line or bool(_TARGET_DISPATCH.search(line))
+    return run_progress.starts_dispatch(line)
 
 
 def _has_database(value: str | Path | None) -> bool:
@@ -228,7 +231,7 @@ class _DispatchEvidence:
             self.target_error = None
         year = _PERIOD.search(line)
         if year:
-            self.current_year = int(year[1])
+            self.current_year = int(year.group("year"))
         if "Model solved normally." in line or "Model solved with last period's prices." in line:
             self.last_year = self.current_year
         if _ALL_SOLVED in line:
@@ -378,6 +381,11 @@ def results_usable(run: dict[str, Any]) -> bool:
 
 def _annotate_run(run: dict[str, Any]) -> None:
     """Expose safe evidence in run history without rewriting old manifests."""
+    _annotate_target_and_results(run)
+    run_progress.normalize_run_progress(run)
+
+
+def _annotate_target_and_results(run: dict[str, Any]) -> None:
     enabled = _target_enabled(run)
     report = _target_report(run)
     dispatch = _read_dispatch(run)
@@ -525,14 +533,16 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             "run_dir": str(run_dir), "log": str(log_path), "stop_year": stop_year,
             "stop_period": stop_period, "fast_mode": fast_mode, "validation_only": fast_mode,
             "solver_precision": "standard", "model_root": str(PATHS.root), "failed_periods": [],
-            "completed_periods": [], "calibration_warnings": [], "target_progress_warnings": []}
+            "completed_periods": [], "period_years": [], "current_year": None, "progress_updated_at": None,
+            "calibration_warnings": [], "target_progress_warnings": []}
     started = time.monotonic()
+    tracker = run_progress.RunProgressTracker(run_dir, meta, save_fn=_save_manifest)
 
     def log(msg):
         if log_fn:
             log_fn(msg)
 
-    _save_manifest(run_dir, meta)
+    tracker.flush_now()
     try:
         initial_preflight = preflight.check_profile(
             profile_id, build=build, fast_mode=fast_mode, rebuild=rebuild,
@@ -542,7 +552,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
         meta["input_warnings"] = list(initial_preflight.get("warning_messages") or [])
         meta["errors"] = list(meta["input_errors"])
         meta["warnings"] = list(meta["input_warnings"])
-        _save_manifest(run_dir, meta)
+        tracker.flush_now()
         for error in meta["input_errors"]:
             log(f"输入错误：{error}")
         for warning in meta["input_warnings"]:
@@ -560,7 +570,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             build = r_build.run_build(profile_id, log_fn=log_fn, process_cb=process_cb, force_from_data=rebuild)
         meta.update(build_id=build.get("build_id", ""), xml_dir=build["xml_dir"],
                     input_signature=build.get("input_signature"), stage="configure")
-        _save_manifest(run_dir, meta)
+        tracker.flush_now()
         captured_inputs = {}
         config_path = generate_config(profile_id, build, run_dir, scenario_name, stop_year,
                                       stop_period, max_parallelism, fast_mode, config_revision=config_revision, log_fn=log, captured_inputs=captured_inputs)
@@ -569,7 +579,16 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
         log(f"XML 来源：{build['xml_dir']}（{'基线' if build.get('reused_baseline') else 'CSV 构建'}）")
         tree = etree.parse(str(config_path))
         info = scenario_config.summary(tree)
-        meta.update(scenario_name=info["scenario_name"], inputs=info, find_path=bool(info["find_path"]))
+        meta.update(
+            scenario_name=info["scenario_name"],
+            inputs=info,
+            find_path=bool(info["find_path"]),
+            period_years=run_progress.derive_period_years(
+                tree,
+                modeltime_path=captured_inputs.get("modeltime_path"),
+                exe_dir=PATHS.exe_dir,
+            ),
+        )
         log(f"生效的社会经济输入：{', '.join(info['socioeconomics']) or '自定义'}；政策组件：{', '.join(info['policies']) or '无'}。")
         final_preflight = preflight.evaluate_tree(
             tree, info,
@@ -610,6 +629,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             log("快速验证：保留标准求解精度，计算至 2025 年或更早。正式情景请关闭快速验证。")
         if dry_run:
             meta["status"] = "dry-run"
+            meta["current_year"] = None
             meta["results_available"] = False
             meta["target_outcome"] = "unconfirmed" if info["find_path"] else "not_applicable"
             meta["target_status"] = "unconfirmed" if info["find_path"] else "not_applicable"
@@ -618,58 +638,27 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
         (run_dir / "restart").mkdir(exist_ok=True)
         log_config = _prepare_logs(run_dir)
         cmd = [str(alias_path(PATHS.gcam_exe)), "-C", str(alias_path(config_path)), "-L", str(alias_path(log_config))]
-        meta.update(stage="solve", command=cmd, db=str(run_dir / "database_basexdb"))
-        _save_manifest(run_dir, meta)
+        meta.update(command=cmd, db=str(run_dir / "database_basexdb"))
+        tracker.begin_solve()
         log("启动 GCAM：" + " ".join(cmd))
         dispatch = _DispatchEvidence()
 
         def on_line(line):
-            log("[GCAM] " + line)
-            dispatch.observe(line)
-            if _starts_dispatch(line):
-                for key in ("failed_periods", "completed_periods", "calibration_warnings"):
-                    meta[key] = []
-                meta.pop("current_year", None)
-                meta.pop("calculated_through", None)
-                meta.pop("all_periods_solved", None)
-                if meta["stage"] != "solve":
-                    meta["stage"] = "solve"
-                    _save_manifest(run_dir, meta)
-            if dispatch.current_year is not None:
-                meta["current_year"] = dispatch.current_year
-            if dispatch.last_year is not None:
-                meta["calculated_through"] = dispatch.last_year
-            for pattern, key in ((_FAILED_PERIOD, "failed_periods"),
-                                 (r"Model solved normally\. Iterations period (\d+)", "completed_periods"),
-                                 (r"Model did not calibrate successfully in period (\d+)", "calibration_warnings")):
-                match = re.search(pattern, line)
-                if match and int(match[1]) not in meta[key]:
-                    meta[key].append(int(match[1]))
-            if dispatch.solved:
-                meta["all_periods_solved"] = True
-            if "Starting output to XML Database." in line and meta["stage"] != "output":
-                meta["stage"] = "output"
-                _save_manifest(run_dir, meta)
+            if tracker.observe_line(line, dispatch, log_fn=log):
                 log("正在写入结果数据库；这一步可能暂时没有新日志，请等进程退出后再判断是否成功。")
 
         with _model_lock():
             input_history.capture(profile_id, run_dir, captured_inputs)
 
             def on_process_started():
-                meta['model_started_at'] = datetime.now(timezone.utc).isoformat()
-                _save_manifest(run_dir, meta)
+                tracker.mark_started()
 
             target_monitor = None
             target_tick = None
             if info["find_path"]:
                 def on_target_progress(message: str) -> None:
                     # One clear line per reminder; also keep it in run history.
-                    log(message)
-                    meta.setdefault("target_progress_warnings", []).append(message)
-                    try:
-                        _save_manifest(run_dir, meta)
-                    except OSError:
-                        pass
+                    tracker.record_target_warning(message, log_fn=log)
 
                 try:
                     target_monitor = target_progress.target_progress_monitor(
@@ -696,7 +685,12 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             )
             if target_tick is not None:
                 stream_kwargs["on_tick"] = target_tick
-            code = run_streaming(cmd, **stream_kwargs)
+            try:
+                code = run_streaming(cmd, **stream_kwargs)
+            finally:
+                tracker.finish_solving()
+            if getattr(getattr(process_cb, "__self__", None), "cancel_requested", False):
+                raise JobCancelled("任务已取消")
         if target_monitor is not None:
             try:
                 target_monitor.poll(final=True)
@@ -773,8 +767,10 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             raise RuntimeError(meta["error"]) from exc
         raise
     finally:
-        meta.update(elapsed_sec=round(time.monotonic() - started, 1), finished_at=datetime.now(timezone.utc).isoformat())
-        _save_manifest(run_dir, meta)
+        tracker.finalize(
+            elapsed_sec=round(time.monotonic() - started, 1),
+            finished_at=datetime.now(timezone.utc).isoformat(),
+        )
 
 
 def find_run(run_id: str) -> dict[str, Any]:
@@ -795,7 +791,7 @@ def list_runs(profile_id: str | None = None) -> list[dict[str, Any]]:
             continue
         for manifest in (pd / "runs").glob("*/manifest.json"):
             try:
-                data = json.loads(manifest.read_text(encoding="utf-8"))
+                data = run_progress.read_manifest_json(manifest)
                 data.update(run_id=manifest.parent.name, run_dir=str(manifest.parent), profile_id=pd.name)
                 _annotate_run(data)
                 out.append(data)
@@ -807,7 +803,14 @@ def list_runs(profile_id: str | None = None) -> list[dict[str, Any]]:
 def recover_interrupted_runs() -> None:
     for item in list_runs():
         if item.get("status") == "running":
-            item.update(status="interrupted", error="上次后端在任务完成前退出。请查看日志并重新运行。")
+            item.update(
+                status="interrupted",
+                error="上次后端在任务完成前退出。请查看日志并重新运行。",
+                current_year=None,
+                results_available=False,
+                progress_updated_at=run_progress.utcnow(),
+            )
+            item.pop("result_note", None)
             _save_manifest(Path(item["run_dir"]), item)
 
 

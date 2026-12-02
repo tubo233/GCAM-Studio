@@ -20,7 +20,7 @@ from lxml import etree
 from pydantic import ValidationError
 
 from .config import HOME, PATHS, SETTINGS, AppSettings, chat_template_file, env_for_tools, llm_api_key, load_settings, save_settings
-from .hostnet import HostPathError, is_local_client, list_directory, list_drives
+from .hostnet import HostPathError, is_local_client, list_directory, list_drives, network_status
 from .db import connect, get_row, list_rows, utcnow
 from .services import catalog as catalog_svc
 from .services import chat as chat_svc
@@ -34,6 +34,19 @@ from .services.processes import JobCancelled
 from .services.diagnostics import tool_checks
 
 app = FastAPI(title="GCAM-China Studio API", version="0.1.5")
+
+
+class CodedHTTPException(Exception):
+    def __init__(self, status_code: int, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.code = code
+        self.detail = detail
+
+
+@app.exception_handler(CodedHTTPException)
+async def coded_http_error(request: Request, exc: CodedHTTPException):
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "code": exc.code})
 
 
 @app.exception_handler(ValueError)
@@ -86,12 +99,16 @@ def health(request: Request) -> dict[str, Any]:
         "model_interface_exists": PATHS.model_interface_jar.is_file(),
         "profiles": len(profiles.list_profiles()),
         "can_edit_settings": is_local_client(_client_host(request)),
+        "network": network_status(),
     })
 
 
 @app.get("/api/settings")
-def get_settings() -> dict[str, Any]:
-    return _ok(SETTINGS.model_dump())
+def get_settings(request: Request) -> dict[str, Any]:
+    from .services import env_settings
+
+    include_local_only = is_local_client(_client_host(request))
+    return _ok(env_settings.public_settings_dict(SETTINGS, include_local_only=include_local_only))
 
 
 def _running_job() -> str | None:
@@ -107,46 +124,28 @@ def _require_idle_profile(pid: str) -> None:
 
 
 @app.put("/api/settings")
-def put_settings(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    _require_local(request)
-    if any(key.startswith("llm_") for key in body):
-        _require_chat_console(request)
-    merged = SETTINGS.model_dump()
-    merged.update({k: v for k, v in body.items() if k in merged})
+async def put_settings(request: Request) -> dict[str, Any]:
+    from .services import env_settings
+
     try:
-        new = AppSettings(**merged).resolved()
-    except ValidationError as exc:
-        raise HTTPException(400, "设置字段格式无效。") from exc
-    new.llm_base_url = new.llm_base_url.strip()
-    new.llm_model = new.llm_model.strip()
-    if new.llm_base_url and not chat_svc.valid_base_url(new.llm_base_url):
-        raise HTTPException(400, "AI 智能体地址须为 HTTP 或 HTTPS，不能包含凭据、查询参数或片段。")
-    if _running_job() and any(getattr(new, k) != getattr(SETTINGS, k) for k in ("gcam_root", "java", "rscript", "data_dir")):
-        raise HTTPException(409, "有任务正在排队或运行，请结束后再修改模型、工具或数据目录。")
-    old_dir = Path(SETTINGS.data_dir)
-    new_dir = Path(new.data_dir)
-    if not str(new.gcam_root).strip() or not Path(new.gcam_root).is_absolute():
-        raise HTTPException(400, "GCAM 模型根目录需要填写绝对路径。")
-    if not str(new.data_dir).strip() or not new_dir.is_absolute():
-        raise HTTPException(400, "Studio 数据目录需要填写绝对路径。")
-    migration = None
-    if not same_data_dir(old_dir, new_dir):
-        busy = _running_job()
-        if busy:
-            raise HTTPException(400, f"有任务正在进行（{busy}），完成后再修改数据目录。")
-        try:
-            migration = migrate_data_dir(old_dir, new_dir)
-        except DataMigrateError as exc:
-            raise HTTPException(400, str(exc)) from exc
-    # mutate the shared object so every service sees the new values
-    for k, v in new.model_dump().items():
-        setattr(SETTINGS, k, v)
-    save_settings(SETTINGS)
-    PATHS.__init__(SETTINGS)
-    PATHS.ensure()
-    payload = SETTINGS.model_dump()
-    payload["migration"] = migration
-    return _ok(payload)
+        env_settings.require_local_write(request, _require_local)
+        body = await env_settings.read_json_dict(request)
+        if any(isinstance(key, str) and key.startswith("llm_") for key in body):
+            _require_chat_console(request)
+        payload = await asyncio.to_thread(env_settings.apply_settings_update, body, migrate_fn=migrate_data_dir)
+        return _ok(payload)
+    except env_settings.EnvSettingsError as exc:
+        raise CodedHTTPException(exc.status_code, exc.code, exc.detail) from exc
+    except (jobs.ManagerBusyError, HTTPException):
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).error("Failed to update local settings")
+        raise CodedHTTPException(500, "internal_error", "操作失败，请查看本机诊断信息。") from exc
+
+
+from .env_api import register_env_routes as _register_env_routes
+
+_register_env_routes(app, _require_local)
 
 
 @app.get("/api/fs/drives")
@@ -842,7 +841,14 @@ def api_builds(pid: str) -> dict[str, Any]:
 
 @app.post("/api/profiles/{pid}/build")
 def api_start_build(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    _require_profile(pid)
+    from .storage_api import require_no_maintenance
+
+    require_no_maintenance()
+    try:
+        _require_profile(pid)
+    except Exception:
+        require_no_maintenance()
+        raise
 
     def fn(job: jobs.Job) -> Any:
         job.log(f"开始生成 XML：{pid}")
@@ -855,37 +861,44 @@ def api_start_build(pid: str, body: dict[str, Any] = Body(default={})) -> dict[s
 
 @app.post("/api/profiles/{pid}/run")
 def api_start_run(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    _require_profile(pid)
-    for key in ("stop_year", "stop_period", "max_parallelism"):
-        if body.get(key) is not None and (isinstance(body[key], bool) or not isinstance(body[key], int)):
-            raise HTTPException(400, f"{key} 必须是整数。")
-    if body.get("stop_year") is not None and not 1975 <= body["stop_year"] <= 2100:
-        raise HTTPException(400, "停止年必须在 1975–2100 之间。")
+    from .storage_api import require_no_maintenance
 
-    raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
-    if body.get("config_revision") and body["config_revision"] != scenario_config.revision(raw):
-        if not body.get("dry_run"):
-            raise HTTPException(409, "主配置在预检后已更新，请重新检查后再提交正式运行。")
-    build = None
-    build_id = body.get("build_id")
-    if build_id:
-        for candidate in _list_builds(pid):
-            if candidate.get("build_id") == build_id:
-                build = candidate
-                break
-        if build is None:
-            raise HTTPException(400, f"找不到指定的 XML 构建：{build_id}。")
+    require_no_maintenance()
+    try:
+        _require_profile(pid)
+        for key in ("stop_year", "stop_period", "max_parallelism"):
+            if body.get(key) is not None and (isinstance(body[key], bool) or not isinstance(body[key], int)):
+                raise HTTPException(400, f"{key} 必须是整数。")
+        if body.get("stop_year") is not None and not 1975 <= body["stop_year"] <= 2100:
+            raise HTTPException(400, "停止年必须在 1975–2100 之间。")
 
-    report = preflight.check_profile(
-        pid, build=build, fast_mode=bool(body.get("fast_mode")), rebuild=bool(body.get("rebuild")),
-    )
-    if not body.get("dry_run") and report.get("blocking"):
-        coverage = report.get("provincial_coverage") or {}
-        if coverage.get("blocking"):
-            raise HTTPException(
-                400, detail=provincial_integration.blocking_detail(coverage, "运行"),
-            )
-        raise HTTPException(400, preflight.block_message(report))
+        raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
+        if body.get("config_revision") and body["config_revision"] != scenario_config.revision(raw):
+            if not body.get("dry_run"):
+                raise HTTPException(409, "主配置在预检后已更新，请重新检查后再提交正式运行。")
+        build = None
+        build_id = body.get("build_id")
+        if build_id:
+            for candidate in _list_builds(pid):
+                if candidate.get("build_id") == build_id:
+                    build = candidate
+                    break
+            if build is None:
+                raise HTTPException(400, f"找不到指定的 XML 构建：{build_id}。")
+
+        report = preflight.check_profile(
+            pid, build=build, fast_mode=bool(body.get("fast_mode")), rebuild=bool(body.get("rebuild")),
+        )
+        if not body.get("dry_run") and report.get("blocking"):
+            coverage = report.get("provincial_coverage") or {}
+            if coverage.get("blocking"):
+                raise HTTPException(
+                    400, detail=provincial_integration.blocking_detail(coverage, "运行"),
+                )
+            raise HTTPException(400, preflight.block_message(report))
+    except Exception:
+        require_no_maintenance()
+        raise
 
     def fn(job: jobs.Job) -> Any:
         job.check_cancelled()
@@ -1041,23 +1054,30 @@ def api_run_results(run_id: str) -> dict[str, Any]:
 
 @app.post("/api/runs/{run_id}/query")
 def api_run_query(run_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    try:
-        run = gcam_run.find_run(run_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, str(exc))
-    query_ids = body.get("query_ids") or []
-    name = body.get("name") or "查询结果"
-    db_path = Path(run["db"]) if run.get("db") else None
-    has_db = db_path is not None and db_path.is_dir() and any(db_path.glob("*.basex"))
-    if not has_db:
-        raise HTTPException(400, "该运行没有有效数据库。")
-    # A run may have failed in the policy target search after the model body
-    # already solved every period. Those results are sound and queryable; the
-    # run is flagged as diagnostic and not meeting the climate target.
-    if run.get("status") != "success" and not gcam_run.results_usable(run):
-        raise HTTPException(400, "该运行尚未成功完成，或没有有效数据库。")
+    from .storage_api import require_no_maintenance
 
-    scope_info = _run_scope_payload(run)
+    require_no_maintenance()
+    try:
+        try:
+            run = gcam_run.find_run(run_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+        query_ids = body.get("query_ids") or []
+        name = body.get("name") or "查询结果"
+        db_path = Path(run["db"]) if run.get("db") else None
+        has_db = db_path is not None and db_path.is_dir() and any(db_path.glob("*.basex"))
+        if not has_db:
+            raise HTTPException(400, "该运行没有有效数据库。")
+        # A run may have failed in the policy target search after the model body
+        # already solved every period. Those results are sound and queryable; the
+        # run is flagged as diagnostic and not meeting the climate target.
+        if run.get("status") != "success" and not gcam_run.results_usable(run):
+            raise HTTPException(400, "该运行尚未成功完成，或没有有效数据库。")
+
+        scope_info = _run_scope_payload(run)
+    except Exception:
+        require_no_maintenance()
+        raise
 
     def fn(job: jobs.Job) -> Any:
         job.check_cancelled()
@@ -1081,28 +1101,41 @@ def api_run_query(run_id: str, body: dict[str, Any] = Body(...)) -> dict[str, An
 
 
 # --------------------------------------------------------------------------- jobs
+from . import env_download_api
+
+env_download_api.register_env_download_routes(app, _require_local)
+
+
 @app.get("/api/jobs")
-def api_jobs() -> dict[str, Any]:
-    return _ok(jobs.MANAGER.list())
+def api_jobs(request: Request = None) -> dict[str, Any]:
+    return _ok(env_download_api.serialize_job_list(is_local=env_download_api.is_local_request(request)))
 
 
 @app.get("/api/jobs/{job_id}")
-def api_job(job_id: str, include_logs: bool = True) -> dict[str, Any]:
+def api_job(job_id: str, include_logs: bool = True, request: Request = None) -> dict[str, Any]:
     job = jobs.MANAGER.get(job_id)
     if not job:
         raise HTTPException(404, "任务不存在")
-    return _ok(job.to_dict(include_logs=include_logs))
+    return _ok(env_download_api.serialize_job(
+        job, is_local=env_download_api.is_local_request(request), include_logs=include_logs,
+    ))
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-def api_job_cancel(job_id: str) -> dict[str, Any]:
-    return _ok({"cancelled": jobs.MANAGER.cancel(job_id)})
+def api_job_cancel(job_id: str, request: Request = None) -> dict[str, Any]:
+    return _ok(env_download_api.cancel_job_with_guard(job_id, request, _require_local))
 
 
 @app.get("/api/jobs/{job_id}/events")
 async def api_job_events(job_id: str, request: Request, after: int = -1):
+    try:
+        last_event_id = int(request.headers.get("last-event-id", "-1"))
+    except ValueError:
+        last_event_id = -1
+    is_local = env_download_api.is_local_request(request)
+
     async def gen():
-        idx = max(after + 1, int(request.headers.get("last-event-id", "-1")) + 1)
+        idx = max(after + 1, last_event_id + 1, 0)
         while True:
             if await request.is_disconnected():
                 break
@@ -1111,14 +1144,15 @@ async def api_job_events(job_id: str, request: Request, after: int = -1):
                 yield "event: error\ndata: not found\n\n"
                 break
             idx, chunk = job.logs_since(idx)
+            snapshot = env_download_api.serialize_job(job, is_local=is_local)
             for line in chunk:
-                event_id = idx
+                data = {"line": env_download_api.sanitize_sse_line(line, job=job, is_local=is_local),
+                        "status": snapshot["status"], "progress": snapshot["progress"]}
+                yield f"id: {idx}\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n"
                 idx += 1
-                yield f"id: {event_id}\ndata: " + json.dumps({"line": line, "status": job.status, "progress": job.progress}, ensure_ascii=False) + "\n\n"
-            if job.status in ("success", "failed", "cancelled"):
-                if idx >= job.log_offset + len(job.logs):
-                    yield "event: done\ndata: " + json.dumps(job.to_dict(), ensure_ascii=False) + "\n\n"
-                    break
+            if snapshot["status"] in ("success", "failed", "cancelled") and idx >= snapshot["log_count"]:
+                yield "event: done\ndata: " + json.dumps(snapshot, ensure_ascii=False) + "\n\n"
+                break
             await asyncio.sleep(0.4)
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -1399,18 +1433,54 @@ def _require_chat_console(request: Request) -> None:
     origin = request.headers.get("origin")
     if origin:
         try:
-            local_origin = urlsplit(origin).hostname in _CHAT_HOSTS
+            parsed_origin = urlsplit(origin)
+            local_origin = parsed_origin.scheme in {"http", "https"} and parsed_origin.hostname in _CHAT_HOSTS
         except ValueError:
             local_origin = False
         if not local_origin or request.headers.get("sec-fetch-site") == "cross-site":
             raise HTTPException(403, "请从本机 Studio 页面使用 AI 智能体。")
 
 
+from .services import local_secrets as _local_secrets
+from .services.diagnostic_export import register_routes as _register_secret_diagnostic_routes
+
+
 @app.get("/api/chat/status")
 def chat_status(request: Request) -> dict[str, Any]:
     _require_chat_console(request)
-    return _ok({"configured": chat_svc.configured(), "model": SETTINGS.llm_model,
-                "api_key_configured": bool(llm_api_key())})
+    key_info = _local_secrets.llm_key_status()
+    return _ok({
+        "configured": chat_svc.configured(),
+        "model": SETTINGS.llm_model,
+        "api_key_configured": key_info["state"] == "set",
+        "key": key_info,
+    })
+
+
+_register_secret_diagnostic_routes(
+    app,
+    require_local=_require_local,
+    require_chat_console=_require_chat_console,
+)
+
+
+@app.post("/api/chat/models")
+async def chat_models(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    raw = await request.body()
+    if raw.strip():
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            raise CodedHTTPException(400, "invalid_input", "请求参数无效，请检查后重试。") from None
+        if not isinstance(body, dict) or body:
+            raise CodedHTTPException(400, "invalid_input", "请求参数无效，请检查后重试。")
+    try:
+        return _ok(await chat_svc.list_models())
+    except chat_svc.ModelListError as exc:
+        raise CodedHTTPException(exc.status_code, exc.code, exc.detail) from None
+    except Exception:
+        raise CodedHTTPException(500, "internal_error", "操作失败，请查看本机诊断信息。") from None
 
 
 @app.post("/api/chat/test")
@@ -1764,3 +1834,8 @@ def agent_export(request: Request, body: Any = Body(...)) -> FileResponse:
         media_type=media_type,
         filename=filename,
     )
+
+
+from .storage_api import register_storage_routes
+
+register_storage_routes(app, _require_local)

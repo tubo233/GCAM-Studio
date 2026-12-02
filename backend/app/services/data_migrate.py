@@ -11,11 +11,14 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
 
 PAYLOAD_NAMES = (
     "profiles",
+    "agent",
     "input-history",
     "chat",
     "cache",
@@ -34,6 +37,10 @@ _DB_COLUMNS = {
 
 class DataMigrateError(ValueError):
     """Raised when a data-directory change must be refused or rolled back."""
+
+    def __init__(self, detail: str, *, public_detail: str | None = None) -> None:
+        super().__init__(detail)
+        self.public_detail = detail if public_detail is None else public_detail
 
 
 def canonical(path: Path | str) -> str:
@@ -186,20 +193,37 @@ def _rewrite_sqlite(path: Path, old: Path, new: Path) -> None:
         conn.close()
 
 
-def _rewrite_tree(root: Path, old: Path, new: Path) -> None:
-    profiles = root / "profiles"
-    if profiles.is_dir():
+def _rewrite_tree(
+    old: Path,
+    new: Path,
+    payload: list[str],
+    backup_dir: Path,
+    backups: list[tuple[Path, Path]],
+) -> None:
+    def rewrite(path: Path, updater: Callable[[Path, Path, Path], None]) -> None:
+        backup = backup_dir / str(len(backups))
+        shutil.copy2(path, backup)
+        backups.append((path, backup))
+        updater(path, old, new)
+
+    profiles = new / "profiles"
+    if "profiles" in payload:
         for dirpath, dirnames, filenames in os.walk(profiles):
             dirnames[:] = [name for name in dirnames if name != "database_basexdb"]
             for name in filenames:
                 file_path = Path(dirpath) / name
                 if name == "manifest.json":
-                    _rewrite_json_file(file_path, old, new)
+                    rewrite(file_path, _rewrite_json_file)
                 elif name == "configuration.xml":
-                    _rewrite_text_file(file_path, old, new)
-    database = root / "studio.db"
-    if database.is_file():
-        _rewrite_sqlite(database, old, new)
+                    rewrite(file_path, _rewrite_text_file)
+    if "studio.db" in payload:
+        for name in ("studio.db-wal", "studio.db-shm"):
+            if name in payload:
+                path = new / name
+                backup = backup_dir / str(len(backups))
+                shutil.copy2(path, backup)
+                backups.append((path, backup))
+        rewrite(new / "studio.db", _rewrite_sqlite)
 
 
 def _same_volume(left: Path, right: Path) -> bool:
@@ -254,7 +278,6 @@ def _commit_copies(moved: list[tuple[Path, Path, str]]) -> None:
         for src, dst, method in moved:
             if method != "copy":
                 continue
-            _verified(src, dst)
             _remove(src)
             removed.append((src, dst))
     except Exception:
@@ -328,7 +351,7 @@ def _db_has_rows(path: Path) -> bool:
 
 def _real_payload(root: Path) -> list[str]:
     names: list[str] = []
-    for name in ("profiles", "cache", "logs", "chat"):
+    for name in ("profiles", "agent", "input-history", "cache", "logs", "chat"):
         if _contains_file(root / name):
             names.append(name)
     if _db_has_rows(root / "studio.db"):
@@ -379,18 +402,32 @@ def migrate_data_dir(old: Path | str, new: Path | str) -> dict[str, str] | None:
         if dst.exists():
             _remove(dst)
     moved: list[tuple[Path, Path, str]] = []
-    try:
-        for name in payload:
-            src = old_path / name
-            dst = new_path / name
-            method = _relocate(src, dst)
-            moved.append((src, dst, method))
-        _rewrite_tree(new_path, old_path, new_path)
-        _commit_copies(moved)
-    except DataMigrateError:
-        _rollback(moved)
-        raise
-    except Exception as exc:
-        _rollback(moved)
-        raise DataMigrateError(f"迁移数据目录失败：{exc}") from exc
+    with tempfile.TemporaryDirectory(prefix=".migration-", dir=new_path) as scratch:
+        backups: list[tuple[Path, Path]] = []
+        try:
+            for name in payload:
+                src = old_path / name
+                dst = new_path / name
+                method = _relocate(src, dst)
+                moved.append((src, dst, method))
+                if method == "copy":
+                    _verified(src, dst)
+            _rewrite_tree(old_path, new_path, payload, Path(scratch), backups)
+            _commit_copies(moved)
+        except Exception as exc:
+            restore_failed = False
+            for path, backup in reversed(backups):
+                try:
+                    shutil.copy2(backup, path)
+                except OSError:
+                    restore_failed = True
+            _rollback(moved)
+            if restore_failed:
+                raise DataMigrateError("迁移失败，未能恢复部分数据文件。") from exc
+            if isinstance(exc, DataMigrateError):
+                raise
+            raise DataMigrateError(
+                f"迁移数据目录失败：{exc}",
+                public_detail="迁移数据目录失败，请检查目录及文件是否可写。",
+            ) from exc
     return {"from": str(old_path), "to": str(new_path)}
