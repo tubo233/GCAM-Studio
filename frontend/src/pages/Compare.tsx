@@ -1,12 +1,76 @@
-import React, { useEffect, useMemo, useState } from 'react'
-import { Alert, Button, Card, Empty, Select, Space, Table, Typography, message } from 'antd'
-import { BarChartOutlined, ReloadOutlined } from '@ant-design/icons'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { Empty, Table, message } from 'antd'
 import ReactECharts from 'echarts-for-react'
 import { apiGet } from '../api'
 import { useProfiles } from '../context/ProfileContext'
+import { describeRunStatus, toneClass } from '../utils/runStatus'
 import type { RunInfo } from '../types'
 
-const { Title, Text } = Typography
+const CHART_COLORS = ['#0E7C6B', '#D9622B', '#4F5BD5', '#B54A9C', '#2F8FBF', '#8A6D1E']
+const CHART_FONT = '"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif'
+
+function RunCheckbox({
+  checked,
+  indeterminate,
+  disabled,
+  label,
+  onChange,
+}: {
+  checked: boolean
+  indeterminate: boolean
+  disabled?: boolean
+  label: string
+  onChange: () => void
+}) {
+  const ref = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate
+  }, [indeterminate])
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      className="gs-results__check"
+      checked={checked}
+      disabled={disabled}
+      onChange={onChange}
+      aria-label={label}
+    />
+  )
+}
+
+function CompareNote({ children }: { children: React.ReactNode }) {
+  return (
+    <div role="note" className="gs-results__note gs-results__note--warn">
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
+        <path d="M12 9v4" />
+        <path d="M12 17h.01" />
+      </svg>
+      <span>{children}</span>
+    </div>
+  )
+}
+
+function runLine(run: RunInfo) {
+  const status = describeRunStatus(run)
+  const target = status.target
+  return {
+    ...status,
+    line: `${target ? target.label : status.run.label}${status.diagnostic ? ' · 仅供诊断' : ''}`,
+    lineTone: target ? target.tone : status.run.tone,
+  }
+}
 
 export default function Compare({
   embedded = false,
@@ -52,6 +116,57 @@ export default function Compare({
     return m
   }, [profiles])
 
+  const resultsByRun = useMemo(() => {
+    const m = new Map<string, string[]>()
+    results.forEach((r) => {
+      const list = m.get(r.run_id) || []
+      list.push(r.id)
+      m.set(r.run_id, list)
+    })
+    return m
+  }, [results])
+
+  const resultRunId = useMemo(() => {
+    const m = new Map<string, string>()
+    results.forEach((r) => m.set(r.id, r.run_id))
+    return m
+  }, [results])
+
+  const resultDiagnostic = useMemo(() => {
+    const m = new Map<string, boolean>()
+    results.forEach((r) => {
+      const run = runMap.get(r.run_id)
+      m.set(r.id, run ? describeRunStatus(run).diagnostic : false)
+    })
+    return m
+  }, [results, runMap])
+
+  const selectedRunIds = useMemo(() => {
+    const ids = new Set<string>()
+    selected.forEach((id) => {
+      const runId = resultRunId.get(id)
+      if (runId) ids.add(runId)
+    })
+    return Array.from(ids)
+  }, [selected, resultRunId])
+
+  const diagnosticRunCount = useMemo(
+    () =>
+      selectedRunIds.filter((id) => {
+        const run = runMap.get(id)
+        return !!run && describeRunStatus(run).diagnostic
+      }).length,
+    [selectedRunIds, runMap],
+  )
+
+  const toggleRun = (ids: string[]) => {
+    if (!ids.length) return
+    const allSelected = ids.every((id) => selected.includes(id))
+    setSelected((prev) =>
+      allSelected ? prev.filter((id) => !ids.includes(id)) : Array.from(new Set([...prev, ...ids])),
+    )
+  }
+
   const runCompare = async (sec = section, gb = groupBy) => {
     if (selected.length < 2) return message.warning('请至少选择两个结果')
     setLoading(true)
@@ -61,7 +176,11 @@ export default function Compare({
       const nextSection = sec || (r.sections || [])[0] || ''
       if (nextSection !== sec) {
         setSection(nextSection)
-        const r2 = await apiGet<any>('/api/compare/results', { ids: selected.join(','), section: nextSection, group_by: gb })
+        const r2 = await apiGet<any>('/api/compare/results', {
+          ids: selected.join(','),
+          section: nextSection,
+          group_by: gb,
+        })
         setRows(r2.rows || [])
       } else {
         setRows(r.rows || [])
@@ -75,7 +194,8 @@ export default function Compare({
     if (!rows.length) return null
     const byName = new Map<string, Map<number, number>>()
     rows.forEach((r) => {
-      const label = groupBy === 'total' ? r.name : `${r.name} · ${r.group}`
+      const base = groupBy === 'total' ? r.name : `${r.name} · ${r.group}`
+      const label = `${base}${resultDiagnostic.get(r.result_id) ? '（仅供诊断）' : ''}`
       const cur = byName.get(label) || new Map<number, number>()
       cur.set(r.year, (cur.get(r.year) || 0) + r.value)
       byName.set(label, cur)
@@ -84,112 +204,256 @@ export default function Compare({
     let entries = Array.from(byName.entries())
     if (entries.length > 16) entries = entries.slice(0, 16)
     return {
-      tooltip: { trigger: 'axis' },
-      legend: { type: 'scroll', top: 0 },
+      color: CHART_COLORS,
+      textStyle: { fontFamily: CHART_FONT, color: '#3F4654' },
+      tooltip: { trigger: 'axis', textStyle: { fontFamily: CHART_FONT } },
+      legend: {
+          icon: 'roundRect',
+          itemWidth: 14,
+          itemHeight: 3,
+        type: 'scroll',
+        top: 0,
+        textStyle: { color: '#3F4654', fontFamily: CHART_FONT, fontSize: 12 },
+      },
       grid: { left: 60, right: 24, top: 48, bottom: 32 },
-      xAxis: { type: 'category', data: years.map(String) },
-      yAxis: { type: 'value' },
+      xAxis: {
+        type: 'category',
+        data: years.map(String),
+        axisLine: { lineStyle: { color: '#D0D5DD' } },
+        axisTick: { show: false },
+        axisLabel: { color: '#5F6673', fontFamily: CHART_FONT, fontSize: 11 },
+      },
+      yAxis: {
+        type: 'value',
+        axisLine: { show: false },
+        axisTick: { show: false },
+        axisLabel: { color: '#5F6673', fontFamily: CHART_FONT, fontSize: 11 },
+        splitLine: { lineStyle: { color: '#EEF0F3' } },
+      },
       series: entries.map(([name, vals]) => ({
         name,
         type: 'line',
-        smooth: true,
+        smooth: false,
+        showSymbol: false,
+        lineStyle: { width: 2 },
         data: years.map((y) => vals.get(y) ?? null),
       })),
     }
-  }, [rows, groupBy])
+  }, [rows, groupBy, resultDiagnostic])
+
+  const content = (
+    <div className="gs-results__cols">
+      <aside className="gs-card gs-results__side" aria-label="选择运行与结果">
+        <div className="gs-results__section">
+          <div className="gs-results__section-head">
+            <h2 className="gs-results__h2">运行</h2>
+            <span className="gs-num gs-results__count">已选 {selectedRunIds.length} 个</span>
+          </div>
+          <div className="gs-results__runs">
+            {runs.length ? (
+              runs.map((run) => {
+                const info = runLine(run)
+                const ids = resultsByRun.get(run.run_id) || []
+                const checked = ids.length > 0 && ids.every((id) => selected.includes(id))
+                const indeterminate = ids.some((id) => selected.includes(id)) && !checked
+                const scenario = run.scenario_name || profileNameMap.get(run.profile_id) || run.run_id
+                return (
+                  <label
+                    key={run.run_id}
+                    className={`gs-results__run${checked ? ' is-active' : ''}${
+                      info.diagnostic ? ' is-diag' : ''
+                    }${ids.length ? '' : ' is-disabled'}`}
+                  >
+                    <RunCheckbox
+                      checked={checked}
+                      indeterminate={indeterminate}
+                      disabled={!ids.length}
+                      label={scenario}
+                      onChange={() => toggleRun(ids)}
+                    />
+                    <span className="gs-results__run-body">
+                      <span className="gs-results__run-name">{scenario}</span>
+                      <span className="gs-mono gs-results__run-id">{run.run_id}</span>
+                      <span className={`gs-status ${toneClass(info.lineTone)}`}>
+                        <span className="gs-status__dot" />
+                        {info.line}
+                      </span>
+                      {!ids.length && <span className="gs-help">尚无查询结果</span>}
+                    </span>
+                  </label>
+                )
+              })
+            ) : (
+              <span className="gs-help">暂无运行记录</span>
+            )}
+          </div>
+        </div>
+
+        <div className="gs-results__divider" />
+
+        <div className="gs-results__section">
+          <div className="gs-results__section-head">
+            <h2 className="gs-results__h2">结果</h2>
+            <span className="gs-results__count gs-num">已选 {selected.length} 份</span>
+          </div>
+
+          <div className="gs-results__runs">
+            {results.length ? (
+              results.map((r) => {
+                const run = runMap.get(r.run_id)
+                const when = String(r.created_at || '').replace('T', ' ').slice(0, 16)
+                return (
+                  <label
+                    key={r.id}
+                    className={`gs-results__run${selected.includes(r.id) ? ' is-active' : ''}`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="gs-results__check"
+                      checked={selected.includes(r.id)}
+                      onChange={() => {
+                        setSelected((prev) =>
+                          prev.includes(r.id) ? prev.filter((id) => id !== r.id) : [...prev, r.id],
+                        )
+                      }}
+                      aria-label={r.name}
+                    />
+                    <span className="gs-results__run-body">
+                      <span className="gs-results__run-name">{r.name}</span>
+                      <span className="gs-mono gs-results__run-id">
+                        {run?.scenario_name || r.run_id || '—'}
+                      </span>
+                      <span className="gs-help">
+                        {r.rows ?? 0} 行{when ? ` · ${when}` : ''}
+                      </span>
+                    </span>
+                  </label>
+                )
+              })
+            ) : (
+              <span className="gs-help">尚无已查询结果，请先在“单次运行”中运行查询</span>
+            )}
+          </div>
+
+          <div className="gs-results__controls">
+            <label className="gs-results__field">
+              <span className="gs-results__field-label">聚合方式</span>
+              <select
+                className="gs-results__select"
+                value={groupBy}
+                onChange={(e) => {
+                  const value = e.target.value
+                  setGroupBy(value)
+                  if (selected.length >= 2) runCompare(section, value)
+                }}
+              >
+                <option value="total">全部合计</option>
+                <option value="region">按区域</option>
+                <option value="sector">按部门/燃料</option>
+              </select>
+            </label>
+            <label className="gs-results__field gs-results__field--wide">
+              <span className="gs-results__field-label">查询 Section</span>
+              <select
+                className="gs-results__select"
+                value={section || undefined}
+                onChange={(e) => {
+                  const value = e.target.value
+                  setSection(value)
+                  if (selected.length >= 2) runCompare(value, groupBy)
+                }}
+              >
+                {!section && <option value="">生成对比后可选或切换查询</option>}
+                {sections.map((s) => (
+                  <option value={s} key={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="gs-results__controls-action">
+              <button
+                type="button"
+                className="gs-results__cta gs-results__cta--inline"
+                onClick={() => runCompare()}
+                disabled={loading}
+              >
+                {loading ? '正在对比…' : '生成对比'}
+              </button>
+              <button type="button" className="gs-results__preset" onClick={load}>
+                刷新
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <div className="gs-results__main">
+        {diagnosticRunCount > 0 && (
+          <CompareNote>
+            <strong>对比里有 {diagnosticRunCount} 个仅供诊断的运行，图例中已标注。</strong>
+          </CompareNote>
+        )}
+
+        <section className="gs-card gs-card--lg gs-results__chart" aria-labelledby="compare-chart-title">
+          <div className="gs-results__card-head">
+            <div className="gs-results__titlebox">
+              <h2 id="compare-chart-title" className="gs-results__title">
+                对比图表
+              </h2>
+              <span className="gs-results__sub">
+                {rows.length ? `${rows.length.toLocaleString()} 行数据 · 按年份对齐` : '选择两个以上结果并点击“生成对比”'}
+              </span>
+            </div>
+          </div>
+          {chartOption ? (
+            <ReactECharts option={chartOption} style={{ height: 360 }} />
+          ) : (
+            <Empty description="选择两个以上结果并点击“生成对比”" />
+          )}
+        </section>
+
+        <section className="gs-card gs-results__card" aria-labelledby="compare-data-title">
+          <div className="gs-results__card-headline">
+            <h2 id="compare-data-title" className="gs-results__card-title">
+              对比数据（{rows.length.toLocaleString()} 行）
+            </h2>
+          </div>
+          <div className="gs-results__tbl">
+            <Table
+              size="small"
+              rowKey={(r, i) => `${r.result_id}-${r.section}-${r.group}-${r.year}-${i}`}
+              dataSource={rows}
+              pagination={{ pageSize: 30 }}
+              columns={[
+                { title: '结果', dataIndex: 'name', width: 220, ellipsis: true },
+                { title: 'Section', dataIndex: 'section', width: 260, ellipsis: true },
+                { title: '分组', dataIndex: 'group', width: 160, ellipsis: true },
+                { title: '年份', dataIndex: 'year', width: 90, align: 'right', className: 'gs-num' },
+                {
+                  title: '值',
+                  dataIndex: 'value',
+                  align: 'right',
+                  className: 'gs-num',
+                  render: (v) => Number(v).toPrecision(6),
+                },
+              ]}
+            />
+          </div>
+        </section>
+      </div>
+    </div>
+  )
+
+  if (embedded) return content
 
   return (
-    <div>
-      {!embedded && (
-        <>
-          <Title level={3} className="page-title">跨运行对比</Title>
-          <p className="page-sub">选择两次或多次运行的查询结果，按年份对齐比较。建议选择同名查询（同一 section），否则单位可能不同。</p>
-        </>
-      )}
-
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginBottom: 16 }}
-        message="三步完成对比：1. 在下表勾选至少 2 份同类型查询结果 → 2. 选择聚合方式与查询 Section → 3. 点击“生成对比”查看年度折线图与明细数据。"
-      />
-
-      <Card
-        title={`选择结果（已选 ${selected.length} 份）`}
-        extra={<Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>}
-        style={{ marginBottom: 16 }}
-      >
-        <Table
-          size="small"
-          rowKey="id"
-          dataSource={results}
-          pagination={{ pageSize: 8, showSizeChanger: false }}
-          locale={{ emptyText: '尚无已查询结果，请先在“单次运行查询与分析”标签页运行查询' }}
-          rowSelection={{ selectedRowKeys: selected, onChange: (keys) => setSelected(keys as string[]) }}
-          columns={[
-            { title: '结果名称', dataIndex: 'name' },
-            {
-              title: '所属情景（Profile）',
-              render: (_, r) => {
-                const run = runMap.get(r.run_id)
-                return run ? profileNameMap.get(run.profile_id) || run.profile_id : '—'
-              },
-            },
-            {
-              title: '场景名',
-              render: (_, r) => runMap.get(r.run_id)?.scenario_name || r.run_id || '—',
-            },
-            { title: '行数', dataIndex: 'rows', width: 90 },
-            { title: '创建时间', dataIndex: 'created_at', width: 170, render: (v) => String(v || '').replace('T', ' ').slice(0, 19) },
-          ]}
-        />
-        <Space style={{ marginTop: 12 }} wrap>
-          <Text strong>聚合方式：</Text>
-          <Select
-            style={{ width: 180 }}
-            value={groupBy}
-            onChange={(v) => {
-              setGroupBy(v)
-              if (selected.length >= 2) runCompare(section, v)
-            }}
-            options={[{ value: 'total', label: '全部合计' }, { value: 'region', label: '按区域' }, { value: 'sector', label: '按部门/燃料' }]}
-          />
-          <Text strong>查询 Section：</Text>
-          <Select
-            style={{ width: 360 }}
-            value={section || undefined}
-            placeholder="生成对比后可选或切换查询"
-            onChange={(v) => {
-              setSection(v)
-              if (selected.length >= 2) runCompare(v, groupBy)
-            }}
-            options={sections.map((s) => ({ value: s, label: s }))}
-          />
-          <Button type="primary" icon={<BarChartOutlined />} loading={loading} onClick={() => runCompare()}>
-            生成对比
-          </Button>
-        </Space>
-      </Card>
-
-      <Card title="对比图表" style={{ marginBottom: 16 }}>
-        {chartOption ? <ReactECharts option={chartOption} style={{ height: 460 }} /> : <Empty description="选择两个以上结果并点击“生成对比”" />}
-      </Card>
-
-      <Card title={`对比数据（${rows.length.toLocaleString()} 行）`}>
-        <Table
-          size="small"
-          rowKey={(r, i) => `${r.result_id}-${r.section}-${r.group}-${r.year}-${i}`}
-          dataSource={rows}
-          pagination={{ pageSize: 30 }}
-          columns={[
-            { title: '结果', dataIndex: 'name', width: 220, ellipsis: true },
-            { title: 'Section', dataIndex: 'section', width: 260, ellipsis: true },
-            { title: '分组', dataIndex: 'group', width: 160, ellipsis: true },
-            { title: '年份', dataIndex: 'year', width: 90 },
-            { title: '值', dataIndex: 'value', render: (v) => Number(v).toPrecision(6) },
-          ]}
-        />
-      </Card>
+    <div className="gs-results">
+      <h1 className="page-title">跨运行对比</h1>
+      <p className="page-sub">
+        选择两次或多次运行的查询结果，按年份对齐比较。建议选择同名查询（同一 section），否则单位可能不同。
+      </p>
+      {content}
     </div>
   )
 }

@@ -101,14 +101,17 @@ export function describeRunStatus(run: RunLike): RunStatusView {
 
   const runLayer = describeRunLayer(rawStatus, status, resultsAvailable)
 
-  // 与 pages/Results.tsx 的 describeRun 一致：这些情况都只能“仅供诊断”
+  // 与 pages/Results.tsx 的 describeRun 一致：这些情况都只能“仅供诊断”。
+  // 只对有模型结果的运行成立；仅检查、排队、运行中、失败且无结果的运行没有可用结果，不标“仅供诊断”。
+  const hasModelResults = status === 'success' || resultsAvailable
   const diagnostic =
-    resultScope === 'diagnostic' ||
+    hasModelResults &&
+    (resultScope === 'diagnostic' ||
     resultStatus === 'diagnostic' ||
     status !== 'success' ||
     ['0', 'failed', 'unmet', 'not_achieved'].includes(target) ||
     outcome === 'not_achieved' ||
-    targetError
+    targetError)
 
   const targetInfo = describeTargetLayer(
     status,
@@ -120,7 +123,7 @@ export function describeRunStatus(run: RunLike): RunStatusView {
   )
 
   let use: RunStatusView['use'] = null
-  if (targetInfo) {
+  if (targetInfo && hasModelResults) {
     if (diagnostic) {
       use = { label: '仅供诊断', tone: 'warn', key: 'diagnostic' }
     } else if ((targetInfo.kind === 'confirmed-ok' || targetInfo.kind === 'none') && status === 'success') {
