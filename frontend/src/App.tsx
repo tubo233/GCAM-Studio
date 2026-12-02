@@ -2,6 +2,7 @@ import React from 'react'
 import { Navigate, Route, Routes, useSearchParams } from 'react-router-dom'
 import AppLayout from './layout/AppLayout'
 import { ProfileProvider } from './context/ProfileContext'
+import { WorkflowStatusProvider } from './context/WorkflowStatusContext'
 import Dashboard from './pages/Dashboard'
 import Profiles from './pages/Profiles'
 import ParameterHub from './pages/ParameterHub'
@@ -32,7 +33,8 @@ function LegacyRedirect({
 export default function App() {
   return (
     <ProfileProvider>
-      <Routes>
+      <WorkflowStatusProvider>
+        <Routes>
         <Route element={<AppLayout />}>
           <Route index element={<Dashboard />} />
           <Route path="/profiles" element={<Profiles />} />
@@ -58,6 +60,7 @@ export default function App() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
+      </WorkflowStatusProvider>
     </ProfileProvider>
   )
 }

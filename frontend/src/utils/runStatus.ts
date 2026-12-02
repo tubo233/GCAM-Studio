@@ -1,0 +1,144 @@
+/**
+ * 运行状态的三层描述：运行层（run）/ 目标层（target）/ 用途层（use）。
+ *
+ * 语义完全照抄现有页面，避免各处口径漂移：
+ *  - 目标层 <-> `pages/Runs.tsx` 的 describeTargetStatus()
+ *  - diagnostic（仅供诊断）<-> `pages/Results.tsx` 的 describeRun()
+ */
+
+export type Tone = 'ok' | 'run' | 'warn' | 'err' | 'muted'
+
+/** `RunInfo`（types.ts）与 Results 页的 ResultRun 都能直接传进来的宽松类型。 */
+export interface RunLike {
+  status?: string
+  results_available?: boolean
+  result_status?: string
+  result_scope?: string
+  validation_only?: boolean
+  target_status?: string
+  target_outcome?: string
+  target_error?: string
+  find_path?: boolean | null
+  inputs?: { find_path?: boolean; [key: string]: any } | null
+}
+
+export interface RunStatusView {
+  /** 运行层 */
+  run: { label: string; tone: Tone | 'plain' }
+  /** 目标层；运行中/排队/已取消/已中断/仅检查 时为 null */
+  target: { label: string; tone: Tone } | null
+  /** 用途层 */
+  use: { label: string; tone: 'ok' | 'warn' | 'muted'; key: 'conclusive' | 'diagnostic' | 'unconfirmed' } | null
+  /** 是否“仅供诊断” */
+  diagnostic: boolean
+}
+
+const CONFIRMED = ['1', 'confirmed', 'achieved', 'target_met', 'target_achieved']
+/** 目标层在这些运行状态下没有意义（还在跑 / 没跑 / 只检查了） */
+const NO_TARGET_STATUS = ['running', 'queued', 'dry-run', 'cancelled', 'interrupted']
+const UNMET = ['0', 'unmet', 'not_achieved']
+const NO_TARGET_VALUES = ['no_target', 'not_required', 'not_requested', 'not_applicable']
+
+type TargetKind =
+  | 'quick-check'
+  | 'unmet'
+  | 'search-failed'
+  | 'none'
+  | 'confirmed-ok'
+  | 'unknown'
+  | 'unconfirmed'
+
+function describeRunLayer(rawStatus: string, status: string, resultsAvailable: boolean): { label: string; tone: Tone | 'plain' } {
+  if (status === 'success') return { label: '完成', tone: 'plain' }
+  if (status !== 'success' && resultsAvailable) return { label: '模型已算完', tone: 'plain' }
+  if (status === 'failed' || status === 'error') return { label: '失败', tone: 'err' }
+  if (status === 'running') return { label: '运行中', tone: 'run' }
+  if (status === 'queued') return { label: '排队中', tone: 'run' }
+  if (status === 'cancelled') return { label: '已取消', tone: 'muted' }
+  if (status === 'interrupted') return { label: '已中断', tone: 'muted' }
+  if (status === 'dry-run') return { label: '检查通过', tone: 'plain' }
+  return { label: rawStatus || '未知', tone: 'plain' }
+}
+
+function describeTargetLayer(
+  status: string,
+  target: string,
+  outcome: string,
+  findPath: boolean | null | undefined,
+  targetError: boolean,
+  validationOnly: boolean,
+): { kind: TargetKind; label: string; tone: Tone } | null {
+  if (NO_TARGET_STATUS.includes(status)) return null
+  if (validationOnly) return { kind: 'quick-check', label: '快速验证 · 未确认', tone: 'muted' }
+  if (UNMET.includes(target) || outcome === 'not_achieved') {
+    return { kind: 'unmet', label: '未达标试算', tone: 'warn' }
+  }
+  if (target === 'failed' || (targetError && !CONFIRMED.includes(target))) {
+    return { kind: 'search-failed', label: '目标搜索失败', tone: 'err' }
+  }
+  if (findPath === false || NO_TARGET_VALUES.includes(target) || outcome === 'not_applicable') {
+    return { kind: 'none', label: '无目标', tone: 'muted' }
+  }
+  if ((CONFIRMED.includes(target) || outcome === 'achieved') && !targetError && status === 'success') {
+    return { kind: 'confirmed-ok', label: '确认达标', tone: 'ok' }
+  }
+  if (target === 'unknown' || outcome === 'unknown' || (findPath == null && !target)) {
+    return { kind: 'unknown', label: '状态未确认', tone: 'muted' }
+  }
+  return { kind: 'unconfirmed', label: '状态未确认', tone: 'muted' }
+}
+
+export function describeRunStatus(run: RunLike): RunStatusView {
+  const rawStatus = String(run?.status ?? '')
+  const status = rawStatus.toLowerCase()
+  const target = String(run?.target_status ?? '').toLowerCase()
+  const outcome = String(run?.target_outcome ?? '').toLowerCase()
+  const resultStatus = String(run?.result_status ?? '').toLowerCase()
+  const resultScope = String(run?.result_scope ?? '').toLowerCase()
+  const findPath = run?.find_path ?? run?.inputs?.find_path
+  const targetError = Boolean(run?.target_error)
+  const resultsAvailable = run?.results_available === true
+
+  const runLayer = describeRunLayer(rawStatus, status, resultsAvailable)
+
+  // 与 pages/Results.tsx 的 describeRun 一致：这些情况都只能“仅供诊断”
+  const diagnostic =
+    resultScope === 'diagnostic' ||
+    resultStatus === 'diagnostic' ||
+    status !== 'success' ||
+    ['0', 'failed', 'unmet', 'not_achieved'].includes(target) ||
+    outcome === 'not_achieved' ||
+    targetError
+
+  const targetInfo = describeTargetLayer(
+    status,
+    target,
+    outcome,
+    findPath,
+    targetError,
+    Boolean(run?.validation_only),
+  )
+
+  let use: RunStatusView['use'] = null
+  if (targetInfo) {
+    if (diagnostic) {
+      use = { label: '仅供诊断', tone: 'warn', key: 'diagnostic' }
+    } else if ((targetInfo.kind === 'confirmed-ok' || targetInfo.kind === 'none') && status === 'success') {
+      use = { label: '可用于结论', tone: 'ok', key: 'conclusive' }
+    } else {
+      use = { label: '可查询 · 未确认', tone: 'muted', key: 'unconfirmed' }
+    }
+  }
+
+  return {
+    run: runLayer,
+    target: targetInfo ? { label: targetInfo.label, tone: targetInfo.tone } : null,
+    use,
+    diagnostic,
+  }
+}
+
+/** `'ok'` -> `'gs-status--ok'`；`'plain'` / 空值 -> `''` */
+export function toneClass(tone: string): string {
+  return tone && tone !== 'plain' ? `gs-status--${tone}` : ''
+}

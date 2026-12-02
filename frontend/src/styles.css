@@ -464,3 +464,431 @@ body {
 }
 
 .chat-cursor { opacity: 0.6; }
+
+/* ===== 侧栏（新布局，gs-side 前缀） ===== */
+.gs-side {
+  width: 256px;
+  flex: none;
+  box-sizing: border-box;
+  padding: 20px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  background: var(--gs-card);
+  border-right: 1px solid var(--gs-border);
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow: auto;
+  color: var(--gs-text);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+/* 品牌 */
+.gs-side__brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 6px;
+}
+
+.gs-side__logo {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 9px;
+  background: var(--gs-accent);
+  color: var(--gs-card);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gs-side__brand-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.gs-side__brand-name {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.gs-side__brand-sub {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+}
+
+/* 当前情景切换卡片 */
+.gs-side__profile {
+  appearance: none;
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px 12px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--gs-border);
+  background: var(--gs-subtle);
+}
+
+.gs-side__profile:hover {
+  border-color: var(--gs-input-border);
+  background: var(--gs-card);
+}
+
+.gs-side__profile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+
+.gs-side__label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--gs-text-3);
+}
+
+.gs-side__profile-name {
+  font-size: 15px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-side__hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-side__hint--ok { color: var(--gs-accent-ink); }
+.gs-side__hint--run { color: var(--gs-run-ink); }
+.gs-side__hint--warn { color: var(--gs-warn-ink); }
+.gs-side__hint--err { color: var(--gs-err-ink); }
+.gs-side__hint--muted { color: var(--gs-muted-ink); }
+
+.gs-side__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--gs-muted);
+  flex: none;
+}
+
+.gs-side__dot--ok { background: var(--gs-accent); }
+.gs-side__dot--run { background: var(--gs-run); }
+.gs-side__dot--warn { background: var(--gs-warn); }
+.gs-side__dot--err { background: var(--gs-err); }
+.gs-side__dot--muted { background: var(--gs-muted); }
+
+/* 分组 / 小标题 */
+.gs-side__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gs-side__heading {
+  padding: 0 10px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--gs-text-3);
+  letter-spacing: 0.04em;
+}
+
+/* 普通导航项 */
+.gs-side__item {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--gs-text-2);
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.gs-side__item:hover {
+  background: var(--gs-muted-soft);
+  color: var(--gs-text);
+}
+
+.gs-side__item--active {
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-ink);
+  font-weight: 600;
+}
+
+.gs-side__item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  flex: none;
+  color: var(--gs-text-3);
+}
+
+.gs-side__item--active .gs-side__item-icon {
+  color: var(--gs-accent);
+}
+
+.gs-side__item-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--gs-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.gs-side__item-meta--ok { color: var(--gs-accent-ink); }
+.gs-side__item-meta--err { color: var(--gs-err-ink); }
+
+/* 工作流程步骤项 */
+.gs-side__step {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.gs-side__step:hover {
+  background: var(--gs-muted-soft);
+}
+
+.gs-side__step--active {
+  background: var(--gs-accent-soft);
+}
+
+.gs-side__step-num {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  box-sizing: border-box;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--gs-card);
+  color: var(--gs-text-3);
+  border: 1px solid var(--gs-input-border);
+}
+
+.gs-side__step-num--active {
+  background: var(--gs-accent);
+  color: var(--gs-card);
+  border-color: var(--gs-accent);
+}
+
+.gs-side__step-num--done {
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-ink);
+  border-color: var(--gs-accent-soft);
+}
+
+.gs-side__step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.gs-side__step-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--gs-text);
+}
+
+.gs-side__step--active .gs-side__step-title {
+  color: var(--gs-accent-ink);
+  font-weight: 600;
+}
+
+.gs-side__step-sub {
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-side__step-sub--ok { color: var(--gs-accent-ink); }
+.gs-side__step-sub--run { color: var(--gs-run-ink); }
+.gs-side__step-sub--warn { color: var(--gs-warn-ink); }
+.gs-side__step-sub--err { color: var(--gs-err-ink); }
+.gs-side__step-sub--muted { color: var(--gs-muted-ink); }
+
+/* 情景选择弹层 */
+.gs-side__picker {
+  width: 272px;
+}
+
+.gs-side__picker-list {
+  max-height: 260px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+}
+
+.gs-side__picker-item {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--gs-text-2);
+  text-align: left;
+  cursor: pointer;
+}
+
+.gs-side__picker-item:hover {
+  background: var(--gs-muted-soft);
+}
+
+.gs-side__picker-item.is-active {
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-ink);
+  font-weight: 600;
+}
+
+.gs-side__picker-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-side__picker-meta {
+  font-size: 12px;
+  color: var(--gs-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.gs-side__picker-footer {
+  border-top: 1px solid var(--gs-divider);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+
+/* 侧栏底部“运行中”卡片 */
+.gs-side__run {
+  appearance: none;
+  border: 1px solid var(--gs-run-border);
+  background: var(--gs-run-soft);
+  color: var(--gs-text);
+  margin-top: auto;
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.gs-side__run:hover {
+  border-color: var(--gs-run);
+}
+
+.gs-side__run-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gs-run-ink);
+}
+
+.gs-side__run-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--gs-run);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+  flex: none;
+}
+
+.gs-side__run-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-side__run-bar {
+  display: block;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--gs-run-border);
+  overflow: hidden;
+}
+
+.gs-side__run-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--gs-run);
+}
+
+.gs-side__run-sub {
+  font-size: 12px;
+  color: var(--gs-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.gs-side__profile:focus-visible,
+.gs-side__item:focus-visible,
+.gs-side__step:focus-visible,
+.gs-side__picker-item:focus-visible,
+.gs-side__run:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
