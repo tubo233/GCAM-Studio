@@ -6,10 +6,38 @@ import mmap
 import re
 import threading
 import uuid
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 
 from lxml import etree
+
+from ..config import PATHS
+
+# Severity levels used by preflight findings.
+BLOCKER = "blocker"
+WARNING = "warning"
+INFO = "info"
+
+
+@dataclass
+class Finding:
+    """A single preflight observation about the current configuration."""
+
+    level: str
+    code: str
+    message: str
+    hint: str = ""
+    components: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return {
+            "level": self.level,
+            "code": self.code,
+            "message": self.message,
+            "hint": self.hint,
+            "components": self.components,
+        }
 
 
 def read_xml(path: Path):
@@ -17,6 +45,21 @@ def read_xml(path: Path):
         return etree.parse(str(path), etree.XMLParser(resolve_entities=False, no_network=True))
     except etree.XMLSyntaxError as exc:
         raise ValueError(f"{path.name} 第 {exc.lineno} 行 XML 无法解析：{exc.msg}") from exc
+
+
+def resolve_component(path_text: str) -> Path:
+    """Expand a component path from a configuration file into a real file.
+
+    Configurations store paths relative to the model's exe directory, e.g.
+    ``../input/gcamdata/xml/hector.xml``. Absolute paths are kept as they are.
+    """
+    raw = (path_text or "").strip()
+    if not raw:
+        return Path(raw)
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    return (PATHS.exe_dir / path).resolve()
 
 
 def parse_config(raw: bytes):
@@ -176,39 +219,123 @@ def _uses_ltg_price(path: Path, size: int, modified_ns: int) -> bool:
     return False
 
 
-def validate_inputs(tree, info, *, fast_mode: bool):
-    components = [Path((node.text or "").strip()) for node in tree.findall("./ScenarioComponents/Value")]
-    modeltime = tree.findtext("./Files/Value[@name='xmlInputFileName']", "").strip()
-    warnings = []
-    for path in components + ([Path(modeltime)] if modeltime else []):
+def target_price_link(tree) -> dict:
+    """Describe how the policy target search reaches the carbon market.
+
+    A target runner searches for a trial price on a market (CO2_LTG for the
+    long-term targets). That price only moves the model when some enabled
+    component actually consumes it, for example through a
+    ``<linked-policy>`` entry. Without such a consumer the objective function
+    is constant, the secant solver has no slope to work with and it aborts
+    with an invalid trial price.
+    """
+    components = [resolve_component((node.text or "").strip())
+                  for node in tree.findall("./ScenarioComponents/Value")]
+    target_text = tree.findtext("./Files/Value[@name='policy-target-file']", "").strip()
+    target = resolve_component(target_text) if target_text else None
+    result: dict = {
+        "enabled": False,
+        "target_file": target.name if target else "",
+        "target_path": str(target) if target else "",
+        "tax_name": "",
+        "consumer_found": False,
+        "consumer_files": [],
+        "target_exists": bool(target and target.is_file()),
+        "reason": "",
+    }
+    if not target or not target.is_file():
+        result["reason"] = "目标文件不存在"
+        return result
+    try:
+        runner = read_xml(target).getroot()
+    except ValueError as exc:
+        result["reason"] = str(exc)
+        return result
+    if runner.tag != "policy-target-runner":
+        result["reason"] = f"根节点是 {runner.tag}，不是 policy-target-runner"
+        return result
+    tax_name = (runner.findtext("tax-name") or "CO2").strip()
+    result["tax_name"] = tax_name
+    if tax_name != "CO2_LTG":
+        result["consumer_found"] = True
+        result["reason"] = "目标文件不使用长期碳价市场"
+        return result
+    # Look through the enabled components for anything that consumes the trial price.
+    candidates = sorted(((p, p.stat()) for p in components if p.is_file()), key=lambda item: item[1].st_size)
+    consumers: list[str] = []
+    for path, stat in candidates:
+        try:
+            if _uses_ltg_price(path, stat.st_size, stat.st_mtime_ns):
+                consumers.append(path.name)
+        except (OSError, etree.XMLSyntaxError):
+            continue
+    result["consumer_files"] = consumers
+    result["consumer_found"] = bool(consumers)
+    if not consumers:
+        result["reason"] = "已启用的组件中没有任何文件消费该碳价"
+    return result
+
+
+def preflight(tree, info, *, fast_mode: bool) -> list[Finding]:
+    """Run every pre-run check and return structured findings.
+
+    Findings do not stop the model on their own; the caller decides how to
+    present them. Hard problems (a missing input file) still raise.
+    """
+    findings: list[Finding] = []
+    components = [resolve_component((node.text or "").strip())
+                  for node in tree.findall("./ScenarioComponents/Value")]
+    modeltime_text = tree.findtext("./Files/Value[@name='xmlInputFileName']", "").strip()
+    modeltime = resolve_component(modeltime_text) if modeltime_text else None
+    for path in components + ([modeltime] if modeltime else []):
         if not path.is_file():
             raise RuntimeError(f"找不到启用的模型输入：{path}。请核对当前 Profile 的配置。")
         if path in components and "policy" in [part.lower() for part in path.parts]:
             try:
                 if read_xml(path).getroot().tag != "scenario":
-                    warnings.append(f"{path.name} 的根节点不是 scenario。请核对文件用途。")
+                    findings.append(Finding(
+                        WARNING, "policy_root",
+                        f"{path.name} 的根节点不是 scenario。请核对文件用途。",
+                    ))
             except ValueError as exc:
-                warnings.append(str(exc))
+                findings.append(Finding(WARNING, "policy_parse", str(exc)))
+
     if not info["find_path"]:
-        return warnings
-    target = Path(tree.findtext("./Files/Value[@name='policy-target-file']", "").strip())
-    if not target.is_file():
-        raise RuntimeError(f"找不到政策目标文件：{target}。请检查当前 Profile 的模型配置。")
-    runner = read_xml(target).getroot()
-    if runner.tag != "policy-target-runner":
-        warnings.append(f"{target.name} 的根节点不是标准的 policy-target-runner，请核对目标文件。")
-    if (runner.findtext("tax-name") or "CO2").strip() == "CO2_LTG":
-        candidates = sorted(((p, p.stat()) for p in components), key=lambda item: item[1].st_size)
-        try:
-            uses_price = any(_uses_ltg_price(p, st.st_size, st.st_mtime_ns) for p, st in candidates)
-        except etree.XMLSyntaxError as exc:
-            warnings.append(f"无法确认长期碳市场连接：{exc}")
-            uses_price = True
-        if not uses_price:
-            warnings.append("已启用 CO2_LTG 目标搜索，但启用的组件中未发现使用该碳价的排放或市场连接。请在模型配置中添加与研究方案匹配的长期碳市场和排放连接组件（如 2025_target_finder.xml），并保存。")
+        return findings
+
+    link = target_price_link(tree)
+    if not link["target_exists"]:
+        raise RuntimeError(f"找不到政策目标文件：{link['target_path']}。请检查当前 Profile 的模型配置。")
+    if link["reason"] and not link["consumer_found"] and link["tax_name"] == "CO2_LTG":
+        # The target runner is fine, but nothing in the scenario reacts to its price.
+        findings.append(Finding(
+            BLOCKER, "target_price_unused",
+            f"目标搜索要求为 {link['tax_name']} 市场求解碳价，但当前启用的组件中没有任何文件消费这个碳价。",
+            "模型无法对该碳价作出响应，目标函数是一个常数，求解器拿不到斜率，"
+            "通常在第 6 次迭代算出 nan 而中止。可行做法：关闭「全球气候目标搜索」，"
+            "或启用与目标文件配套的碳市场组件（2025_target_finder.xml / 2040_target_finder.xml），"
+            "让该碳价真正连接到区域的 CO2 市场。",
+        ))
+    elif link["reason"] and link["tax_name"] != "CO2_LTG":
+        findings.append(Finding(WARNING, "target_file", f"{link['target_file']}：{link['reason']}。"))
+    elif link["tax_name"] == "CO2_LTG" and link["consumer_found"]:
+        findings.append(Finding(
+            INFO, "target_price_ok",
+            f"碳价由以下组件消费：{'、'.join(link['consumer_files'])}。",
+        ))
+
     stop = info["stop_year"]
     period = tree.findtext("./Ints/Value[@name='stop-period']", "").strip()
-    end_year = read_xml(Path(modeltime)).findtext(".//modeltime/end-year") if modeltime else None
+    end_year = read_xml(modeltime).findtext(".//modeltime/end-year") if modeltime else None
     if fast_mode or period.isdecimal() or (stop.isdecimal() and stop != end_year):
-        warnings.append(f"目标搜索按模型完整时段运行至 {end_year or '模型末年'}。短期试跑可关闭政策目标搜索。")
-    return warnings
+        findings.append(Finding(
+            WARNING, "target_horizon",
+            f"目标搜索按模型完整时段运行至 {end_year or '模型末年'}。短期试跑可关闭政策目标搜索。",
+        ))
+    return findings
+
+
+def validate_inputs(tree, info, *, fast_mode: bool):
+    """Backwards-compatible wrapper around preflight() returning plain strings."""
+    return [f.message for f in preflight(tree, info, fast_mode=fast_mode)
+            if f.level != INFO]

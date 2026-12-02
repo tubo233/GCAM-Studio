@@ -23,6 +23,8 @@ from .hostnet import HostPathError, is_local_client, list_directory, list_drives
 from .db import connect, get_row, list_rows, utcnow
 from .services import catalog as catalog_svc
 from .services import chat as chat_svc
+from .services import agent_assets as agent_svc
+from .services import agent_export as export_svc
 from .services import files as files_svc
 from .services import input_history, parameter_editor, gcam_run, jobs, profiles, queries, r_build, scenario_config
 from .services.data_migrate import DataMigrateError, migrate_data_dir, same_data_dir
@@ -116,7 +118,7 @@ def put_settings(request: Request, body: dict[str, Any] = Body(...)) -> dict[str
     new.llm_base_url = new.llm_base_url.strip()
     new.llm_model = new.llm_model.strip()
     if new.llm_base_url and not chat_svc.valid_base_url(new.llm_base_url):
-        raise HTTPException(400, "数据对话地址须为 HTTP 或 HTTPS，不能包含凭据、查询参数或片段。")
+        raise HTTPException(400, "AI 智能体地址须为 HTTP 或 HTTPS，不能包含凭据、查询参数或片段。")
     if _running_job() and any(getattr(new, k) != getattr(SETTINGS, k) for k in ("gcam_root", "java", "rscript", "data_dir")):
         raise HTTPException(409, "有任务正在排队或运行，请结束后再修改模型、工具或数据目录。")
     old_dir = Path(SETTINGS.data_dir)
@@ -518,6 +520,26 @@ def api_run_inputs(pid: str) -> dict[str, Any]:
     return _ok({**scenario_config.summary(scenario_config.parse_config(raw)), "revision": scenario_config.revision(raw)})
 
 
+@app.get("/api/profiles/{pid}/preflight")
+def api_preflight(pid: str) -> dict[str, Any]:
+    """Check the profile configuration before a run and report what to fix.
+
+    Findings never block the run on their own; the UI presents them so the
+    user can decide whether to proceed.
+    """
+    _require_profile(pid)
+    raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
+    tree = scenario_config.parse_config(raw)
+    info = scenario_config.summary(tree)
+    try:
+        findings = scenario_config.preflight(tree, info, fast_mode=False)
+    except RuntimeError as exc:
+        return _ok({"findings": [{"level": "blocker", "code": "missing_input",
+                                   "message": str(exc), "hint": "", "components": []}],
+                    "inputs": info})
+    return _ok({"findings": [f.as_dict() for f in findings], "inputs": info})
+
+
 @app.get("/api/profiles/{pid}/config")
 def api_get_config(pid: str) -> dict[str, Any]:
     _require_profile(pid)
@@ -675,7 +697,13 @@ def api_start_run(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str
 
 @app.get("/api/runs")
 def api_runs(profile_id: str = "") -> dict[str, Any]:
-    return _ok(gcam_run.list_runs(profile_id or None))
+    runs = gcam_run.list_runs(profile_id or None)
+    for item in runs:
+        item["results_available"] = gcam_run.results_usable(item)
+        if item["results_available"] and item.get("status") != "success":
+            item.setdefault("result_note", "模型各计算期已全部求解完毕，结果数据库可用；"
+                                           "但政策目标搜索未达标，碳价未收敛。")
+    return _ok(runs)
 
 
 @app.get("/api/runs/{run_id}")
@@ -684,6 +712,7 @@ def api_run_detail(run_id: str) -> dict[str, Any]:
         data = gcam_run.find_run(run_id)
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc))
+    data["results_available"] = gcam_run.results_usable(data)
     data["results"] = list_rows("SELECT * FROM results WHERE run_id = ? ORDER BY created_at DESC", (run_id,))
     return _ok(data)
 
@@ -702,7 +731,13 @@ def api_run_query(run_id: str, body: dict[str, Any] = Body(...)) -> dict[str, An
     query_ids = body.get("query_ids") or []
     name = body.get("name") or "查询结果"
     db_path = Path(run["db"]) if run.get("db") else None
-    if run.get("status") != "success" or db_path is None or not db_path.is_dir() or not any(db_path.glob("*.basex")):
+    has_db = db_path is not None and db_path.is_dir() and any(db_path.glob("*.basex"))
+    if not has_db:
+        raise HTTPException(400, "该运行没有有效数据库。")
+    # A run may have failed in the policy target search after the model body
+    # already solved every period. Those results are sound and queryable; the
+    # run is flagged as not meeting the climate target.
+    if run.get("status") != "success" and not gcam_run.results_usable(run):
         raise HTTPException(400, "该运行尚未成功完成，或没有有效数据库。")
 
     def fn(job: jobs.Job) -> Any:
@@ -976,7 +1011,7 @@ _MAX_CHAT_UPLOAD = 8 * 1024 * 1024
 
 def _require_chat_console(request: Request) -> None:
     if not is_local_client(_client_host(request)) or request.url.hostname not in _CHAT_HOSTS:
-        raise HTTPException(403, "数据对话仅在模型主机的本地网页开放。")
+        raise HTTPException(403, "AI 智能体仅在模型主机的本地网页开放。")
     origin = request.headers.get("origin")
     if origin:
         try:
@@ -984,7 +1019,7 @@ def _require_chat_console(request: Request) -> None:
         except ValueError:
             local_origin = False
         if not local_origin or request.headers.get("sec-fetch-site") == "cross-site":
-            raise HTTPException(403, "请从本机 Studio 页面使用数据对话。")
+            raise HTTPException(403, "请从本机 Studio 页面使用 AI 智能体。")
 
 
 @app.get("/api/chat/status")
@@ -994,6 +1029,12 @@ def chat_status(request: Request) -> dict[str, Any]:
                 "api_key_configured": bool(llm_api_key())})
 
 
+@app.post("/api/chat/test")
+async def chat_test(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    return _ok(await chat_svc.test_connection())
+
+
 @app.post("/api/chat")
 async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> StreamingResponse:
     _require_chat_console(request)
@@ -1001,7 +1042,7 @@ async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> Str
     if not isinstance(question, str) or not question.strip() or len(question) > 12000:
         raise HTTPException(400, "请输入 1 至 12000 个字符的问题。")
     if not chat_svc.configured():
-        raise HTTPException(400, "请先配置数据对话的服务地址、模型和 API Key。")
+        raise HTTPException(400, "请先配置 AI 智能体的服务地址、模型和 API Key。")
     history = body.get("history")
     history = [item for item in history[-12:] if isinstance(item, dict)] if isinstance(history, list) else []
     pid = body.get("profile_id") or ""
@@ -1019,7 +1060,7 @@ async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> Str
                 yield frame(event, payload)
         except Exception:
             logging.getLogger(__name__).exception("GCAM chat stream failed")
-            yield frame("error", {"message": "数据对话异常中断，请重试。"})
+            yield frame("error", {"message": "AI 智能体异常中断，请重试。"})
 
     return StreamingResponse(generate(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -1085,3 +1126,133 @@ def chat_template_delete(request: Request) -> dict[str, Any]:
     _require_chat_console(request)
     chat_template_file().unlink(missing_ok=True)
     return _ok({"deleted": True})
+
+
+# --------------------------------------------------------------------------- agent assets
+# The correction library and the template library only ever feed the AI agent.
+# They are read-only with respect to the model: no endpoint here writes to the
+# model directory, to a profile overlay or to an exported result CSV.
+_MAX_AGENT_UPLOAD = 20 * 1024 * 1024
+
+
+def _agent_upload_name(file: UploadFile) -> str:
+    name = Path(file.filename or "").name
+    suffix = Path(name).suffix.lower()
+    if suffix not in agent_svc.SUPPORTED_SUFFIXES:
+        raise HTTPException(400, f"暂不支持的文件格式：{suffix or name}。请上传 Excel、Word、CSV、PDF 或文本文件。")
+    return name
+
+
+@app.get("/api/agent/corrections")
+def agent_corrections_list(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    return _ok({"items": agent_svc.list_corrections()})
+
+
+@app.post("/api/agent/corrections")
+async def agent_corrections_upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    _require_chat_console(request)
+    name = _agent_upload_name(file)
+    raw = await file.read(_MAX_AGENT_UPLOAD + 1)
+    if len(raw) > _MAX_AGENT_UPLOAD:
+        raise HTTPException(400, "文件不能超过 20 MB。")
+    if not raw:
+        raise HTTPException(400, "文件内容为空。")
+    try:
+        payload = await asyncio.to_thread(agent_svc.add_correction, Path(name).stem, name, raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Could not parse the correction file")
+        raise HTTPException(400, "解析校正文件失败，请确认表格含指标、年份、数值三列。") from exc
+    return _ok({"id": payload["id"], "name": payload["name"], "rows": len(payload["rows"]),
+                "notes": payload.get("notes", [])})
+
+
+@app.post("/api/agent/corrections/{corr_id}/toggle")
+def agent_corrections_toggle(request: Request, corr_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _require_chat_console(request)
+    enabled = bool(body.get("enabled", True))
+    try:
+        item = agent_svc.toggle_correction(corr_id, enabled)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return _ok(item)
+
+
+@app.delete("/api/agent/corrections/{corr_id}")
+def agent_corrections_delete(request: Request, corr_id: str) -> dict[str, Any]:
+    _require_chat_console(request)
+    agent_svc.delete_correction(corr_id)
+    return _ok({"deleted": True, "id": corr_id})
+
+
+@app.get("/api/agent/templates")
+def agent_templates_list(request: Request) -> dict[str, Any]:
+    _require_chat_console(request)
+    return _ok({"items": agent_svc.list_templates()})
+
+
+@app.post("/api/agent/templates")
+async def agent_templates_upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    _require_chat_console(request)
+    name = _agent_upload_name(file)
+    raw = await file.read(_MAX_AGENT_UPLOAD + 1)
+    if len(raw) > _MAX_AGENT_UPLOAD:
+        raise HTTPException(400, "文件不能超过 20 MB。")
+    if not raw:
+        raise HTTPException(400, "文件内容为空。")
+    try:
+        payload = await asyncio.to_thread(agent_svc.add_template, Path(name).stem, name, raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Could not parse the template file")
+        raise HTTPException(400, "解析模版文件失败。") from exc
+    return _ok({"id": payload["id"], "name": payload["name"], "modes": payload.get("modes", []),
+                "sections": payload.get("sections", [])[:12]})
+
+
+@app.delete("/api/agent/templates/{tpl_id}")
+def agent_templates_delete(request: Request, tpl_id: str) -> dict[str, Any]:
+    _require_chat_console(request)
+    agent_svc.delete_template(tpl_id)
+    return _ok({"deleted": True, "id": tpl_id})
+
+
+@app.get("/api/agent/corrections/log")
+def agent_corrections_log(request: Request, limit: int = Query(200, ge=1, le=2000)) -> dict[str, Any]:
+    """Return the audit trail of the corrections that were applied."""
+    _require_chat_console(request)
+    path = agent_svc.agent_root() / "logs" / "corrections.log"
+    if not path.is_file():
+        return _ok({"exists": False, "text": ""})
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return _ok({"exists": False, "text": ""})
+    lines = text.splitlines()
+    return _ok({"exists": True, "text": "\n".join(lines[-limit:])})
+
+
+@app.post("/api/agent/export")
+def agent_export(request: Request, body: dict[str, Any] = Body(...)) -> FileResponse:
+    _require_chat_console(request)
+    answer = str(body.get("answer") or "")
+    artifacts = body.get("artifacts")
+    artifacts = artifacts if isinstance(artifacts, list) else []
+    fmt = str(body.get("format") or "").lower()
+    template_id = str(body.get("template_id") or "")
+    if not answer.strip() and not artifacts:
+        raise HTTPException(400, "没有可导出的内容。")
+    try:
+        content, filename, media_type = export_svc.export_answer(answer, artifacts, fmt, template_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    export_svc.save_export(content, filename)
+    return FileResponse(
+        content=content,
+        media_type=media_type,
+        filename=filename,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

@@ -3,13 +3,15 @@ import {
   Alert, Button, Card, Collapse, Empty, Input, Modal, Space, Spin, Table, Tabs, Tag, Typography, Upload, message,
 } from 'antd'
 import {
-  ArrowDownOutlined, ClearOutlined, MessageOutlined, SendOutlined, StopOutlined,
-  UploadOutlined, FileTextOutlined, DeleteOutlined,
+  ArrowDownOutlined, ClearOutlined, DownloadOutlined, MessageOutlined, SendOutlined, StopOutlined,
+  UploadOutlined, FileTextOutlined, DeleteOutlined, DatabaseOutlined, ReadOutlined,
 } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import ReactECharts from 'echarts-for-react'
 import { apiGet, apiStream, fmtSize } from '../api'
 import { useProfiles } from '../context/ProfileContext'
+import AssetDropzone from '../components/AssetDropzone'
+import { CorrectionList, TemplateList, CorrectionItem, TemplateItem } from '../components/AgentAssetLists'
 
 const { Title, Text, Paragraph } = Typography
 
@@ -53,8 +55,27 @@ function ChatSession({ activeId }: { activeId: string }) {
   const [loadError, setLoadError] = useState(false)
   const [template, setTemplate] = useState<{ exists: boolean; name: string; content: string; size: number } | null>(null)
   const [templateModal, setTemplateModal] = useState(false)
+  const [assetsOpen, setAssetsOpen] = useState(false)
+  const [corrections, setCorrections] = useState<CorrectionItem[]>([])
+  const [templates, setTemplates] = useState<TemplateItem[]>([])
+  const [assetBusy, setAssetBusy] = useState(false)
+  const [logModal, setLogModal] = useState(false)
+  const [corrLog, setCorrLog] = useState('')
   const abortRef = useRef<AbortController | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+
+  const loadAssets = async () => {
+    try {
+      const [c, t] = await Promise.all([
+        apiGet<{ items: CorrectionItem[] }>('/api/agent/corrections'),
+        apiGet<{ items: TemplateItem[] }>('/api/agent/templates'),
+      ])
+      setCorrections(c.items || [])
+      setTemplates(t.items || [])
+    } catch {
+      /* the libraries are optional; a failure must not break the chat */
+    }
+  }
 
   const loadStatus = async () => {
     const [s, t] = await Promise.all([
@@ -68,6 +89,7 @@ function ChatSession({ activeId }: { activeId: string }) {
 
   useEffect(() => {
     loadStatus().catch(() => setLoadError(true))
+    loadAssets()
     return () => abortRef.current?.abort()
   }, [])
 
@@ -189,6 +211,94 @@ function ChatSession({ activeId }: { activeId: string }) {
     }
   }
 
+  const toggleCorrection = async (id: string, enabled: boolean) => {
+    setAssetBusy(true)
+    try {
+      await fetch(`/api/agent/corrections/${id}/toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      })
+      await loadAssets()
+      message.success(enabled ? '已启用该校正集' : '已停用该校正集')
+    } catch {
+      message.error('操作失败')
+    } finally {
+      setAssetBusy(false)
+    }
+  }
+
+  const deleteCorrection = async (id: string) => {
+    setAssetBusy(true)
+    try {
+      const res = await fetch(`/api/agent/corrections/${id}`, { method: 'DELETE' })
+      if (!res.ok) throw new Error('删除失败')
+      await loadAssets()
+      message.success('校正集已删除')
+    } catch (err: any) {
+      message.error(err?.message || '删除失败')
+    } finally {
+      setAssetBusy(false)
+    }
+  }
+
+  const deleteTemplateAsset = async (id: string) => {
+    setAssetBusy(true)
+    try {
+      const res = await fetch(`/api/agent/templates/${id}`, { method: 'DELETE' })
+      if (!res.ok) throw new Error('删除失败')
+      await loadAssets()
+      message.success('模版已删除')
+    } catch (err: any) {
+      message.error(err?.message || '删除失败')
+    } finally {
+      setAssetBusy(false)
+    }
+  }
+
+  const openCorrLog = async () => {
+    try {
+      const data = await apiGet<{ exists: boolean; text: string }>('/api/agent/corrections/log')
+      setCorrLog(data.text || '暂无校正记录。')
+      setLogModal(true)
+    } catch {
+      message.error('读取校正日志失败')
+    }
+  }
+
+  const exportMessage = async (m: ChatMessage, format: string) => {
+    try {
+      const res = await fetch('/api/agent/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ answer: m.content, artifacts: m.artifacts || [], format }),
+      })
+      if (!res.ok) {
+        let detail = '导出失败'
+        try {
+          const j = await res.json()
+          if (j?.detail) detail = j.detail
+        } catch { /* ignore */ }
+        throw new Error(detail)
+      }
+      const blob = await res.blob()
+      const disposition = res.headers.get('Content-Disposition') || ''
+      const match = /filename="?([^";]+)"?/.exec(disposition)
+      const filename = match ? match[1] : `AI智能体输出.${format === 'csv' ? 'zip' : format}`
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = filename
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      URL.revokeObjectURL(url)
+      message.success(`已导出：${filename}`)
+    } catch (err: any) {
+      message.error(err?.message || '导出失败')
+    }
+  }
+
   const renderArtifact = (a: Artifact, idx: number) => {
     if (a.type === 'table') {
       const columns = (a.columns || []).map((c) => ({ title: c, dataIndex: c, key: c, ellipsis: true, width: 140 }))
@@ -273,22 +383,30 @@ function ChatSession({ activeId }: { activeId: string }) {
           {m.content && <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}{m.streaming && <span className="chat-cursor">▋</span>}</div>}
           {m.error && <Alert type="error" showIcon message={m.error} style={{ marginTop: 8 }} />}
           {!m.streaming && m.artifacts && m.artifacts.length > 0 && (
-            <Tabs
-              size="small"
-              style={{ marginTop: 10 }}
-              items={[
-                {
-                  key: 'answer',
-                  label: '文字回答',
-                  children: <div style={{ whiteSpace: 'pre-wrap', minHeight: 40 }}>{m.content}</div>,
-                },
-                {
-                  key: 'data',
-                  label: `数据与图表 (${m.artifacts.length})`,
-                  children: <>{m.artifacts!.map((a, i) => renderArtifact(a, i))}</>,
-                },
-              ]}
-            />
+            <>
+              <div style={{ marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <Text type="secondary" style={{ fontSize: 12, lineHeight: '26px' }}>导出：</Text>
+                <Button size="small" icon={<DownloadOutlined />} onClick={() => exportMessage(m, 'xlsx')}>Excel</Button>
+                <Button size="small" icon={<DownloadOutlined />} onClick={() => exportMessage(m, 'docx')}>Word</Button>
+                <Button size="small" icon={<DownloadOutlined />} onClick={() => exportMessage(m, 'csv')}>CSV</Button>
+              </div>
+              <Tabs
+                size="small"
+                style={{ marginTop: 10 }}
+                items={[
+                  {
+                    key: 'answer',
+                    label: '文字回答',
+                    children: <div style={{ whiteSpace: 'pre-wrap', minHeight: 40 }}>{m.content}</div>,
+                  },
+                  {
+                    key: 'data',
+                    label: `数据与图表 (${m.artifacts.length})`,
+                    children: <>{m.artifacts!.map((a, i) => renderArtifact(a, i))}</>,
+                  },
+                ]}
+              />
+            </>
           )}
           {!m.streaming && items.length > 0 && (
             <Collapse ghost size="small" style={{ marginTop: 8 }} items={items} />
@@ -300,9 +418,10 @@ function ChatSession({ activeId }: { activeId: string }) {
 
   return (
     <div>
-      <Title level={3} className="page-title">数据对话</Title>
+      <Title level={3} className="page-title">AI 智能体</Title>
       <p className="page-sub">
-        用自然语言询问 GCAM-CHINA 的模型输入数据与运行结果。助手会先查证真实数据再作答，全程只读，不会修改数据或触发模型计算。
+        用自然语言询问 GCAM-CHINA 的模型输入数据与运行结果。可上传真实数据校正值与参考输出模版，
+        AI 会先套用校正值、再按模版组织输出；全程只读，不会修改模型数据或触发模型计算。
       </p>
 
       {loadError && <Alert type="error" showIcon message="无法读取对话状态，请刷新页面重试。" />}
@@ -321,6 +440,74 @@ function ChatSession({ activeId }: { activeId: string }) {
           message={`发送时，问题和查证所需的数据片段会传给已配置的服务（${chatStatus.model}）。`}
           description="输入按当前情景读取，导出的结果可跨情景对比。" />
       )}
+
+      <Card
+        size="small"
+        style={{ marginBottom: 12 }}
+        styles={{ body: { padding: assetsOpen ? 16 : 12 } }}
+        title={
+          <Space size={8}>
+            <DatabaseOutlined />
+            <span>分析资料库</span>
+            <Tag color="blue">校正 {corrections.filter((c) => c.enabled).length}</Tag>
+            <Tag color="cyan">模版 {templates.length}</Tag>
+          </Space>
+        }
+        extra={
+          <Space size={4}>
+            <Button size="small" type="link" onClick={openCorrLog}>校正记录</Button>
+            <Button size="small" onClick={() => setAssetsOpen((v) => !v)}>
+              {assetsOpen ? '收起' : '展开'}
+            </Button>
+          </Space>
+        }
+      >
+        {assetsOpen ? (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 20 }}>
+            <div>
+              <AssetDropzone
+                title="真实数据校正上传"
+                endpoint="/api/agent/corrections"
+                buttonText="上传校正数据"
+                onUploaded={loadAssets}
+                description="上传实测数据（如统计年鉴、行业实绩），用于替换模型输出中的对应数值。"
+                hint="仅影响 AI 智能体的分析与导出结果，不会修改 GCAM-CHINA 模型原数据，也不会在其他栏目覆写既有数据。"
+              />
+              <div style={{ marginTop: 12 }}>
+                <Text strong style={{ fontSize: 12 }}>已上传的校正集</Text>
+                <div style={{ marginTop: 6 }}>
+                  <CorrectionList
+                    items={corrections}
+                    onToggle={toggleCorrection}
+                    onDelete={deleteCorrection}
+                    busy={assetBusy}
+                  />
+                </div>
+              </div>
+            </div>
+            <div>
+              <AssetDropzone
+                title="参考输出模版上传"
+                endpoint="/api/agent/templates"
+                buttonText="上传输出模版"
+                onUploaded={loadAssets}
+                description="上传历史报告或表格模版，AI 会据此组织输出结构：可作参考式（模仿结构风格），也可作填充式（保留原表头写入数据），由 AI 自行判断。"
+                hint="模版只提供输出形式，数值仍来自查证到的真实数据与校正值。"
+              />
+              <div style={{ marginTop: 12 }}>
+                <Text strong style={{ fontSize: 12 }}>已上传的输出模版</Text>
+                <div style={{ marginTop: 6 }}>
+                  <TemplateList items={templates} onDelete={deleteTemplateAsset} busy={assetBusy} />
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            上传真实数据校正值与参考输出模版，AI 会在分析时先套用校正值，再按模版组织输出。
+          </Text>
+        )}
+      </Card>
       <Card
         size="small"
         styles={{ body: { padding: 0 } }}
@@ -380,6 +567,24 @@ function ChatSession({ activeId }: { activeId: string }) {
           </div>
         </div>
       </Card>
+
+      <Modal
+        open={logModal}
+        title="真实数据校正记录"
+        onCancel={() => setLogModal(false)}
+        footer={null}
+        width={780}
+      >
+        <Paragraph type="secondary">
+          每次分析中应用的校正都会记录在此：模型原始值 → 校正值，以及校正集与来源文件。
+        </Paragraph>
+        <Input.TextArea
+          value={corrLog}
+          autoSize={{ minRows: 12, maxRows: 24 }}
+          readOnly
+          style={{ fontFamily: 'Consolas, Monaco, monospace', fontSize: 12 }}
+        />
+      </Modal>
 
       <Modal
         open={templateModal}

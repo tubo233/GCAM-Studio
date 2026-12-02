@@ -14,6 +14,7 @@ import {
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd'
@@ -33,7 +34,7 @@ import { apiGet, apiPost } from '../api'
 import { useProfiles } from '../context/ProfileContext'
 import LogConsole from '../components/LogConsole'
 import { StepFooter, StepHeader } from '../components/WorkflowChrome'
-import type { Job, RunInfo } from '../types'
+import type { Job, PreflightFinding, RunInfo } from '../types'
 
 const { Text } = Typography
 
@@ -163,6 +164,35 @@ export default function Runs() {
     const isFast = runMode === 'fast'
     setStarting(true)
     try {
+      // Preflight first: report configuration problems before a multi-hour run.
+      if (!isDry) {
+        const check = await apiGet<{ findings: PreflightFinding[] }>(`/api/profiles/${activeId}/preflight`)
+        const blockers = (check.findings || []).filter((f) => f.level === 'blocker')
+        if (blockers.length) {
+          const ok = await new Promise<boolean>((resolve) => {
+            Modal.confirm({
+              title: '配置存在可能导致运行失败的问题',
+              width: 620,
+              okText: '仍要运行',
+              cancelText: '返回修改',
+              okButtonProps: { danger: true },
+              content: (
+                <Space direction="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
+                  {blockers.map((f) => (
+                    <Alert key={f.code} type="error" showIcon message={f.message} description={f.hint} />
+                  ))}
+                </Space>
+              ),
+              onOk: () => resolve(true),
+              onCancel: () => resolve(false),
+            })
+          })
+          if (!ok) {
+            setStarting(false)
+            return
+          }
+        }
+      }
       const job = await apiPost<Job>(`/api/profiles/${activeId}/run`, {
         scenario_name: v.scenario_name || undefined,
         config_revision: inputs.revision,
@@ -544,16 +574,23 @@ export default function Runs() {
             },
             {
               title: '操作',
-              width: 130,
+              width: 170,
               render: (_, r) =>
-                r.status === 'success' ? (
-                  <Button
-                    type="primary"
-                    size="small"
-                    onClick={() => nav(`/results?runId=${encodeURIComponent(r.run_id)}`)}
-                  >
-                    分析结果 →
-                  </Button>
+                r.status === 'success' || r.results_available ? (
+                  <Space size={6}>
+                    <Button
+                      type="primary"
+                      size="small"
+                      onClick={() => nav(`/results?runId=${encodeURIComponent(r.run_id)}`)}
+                    >
+                      分析结果 →
+                    </Button>
+                    {r.status !== 'success' && (
+                      <Tooltip title={r.result_note || '模型已算完，但政策目标搜索未达标'}>
+                        <Tag color="orange">目标未达标</Tag>
+                      </Tooltip>
+                    )}
+                  </Space>
                 ) : (
                   <Text type="secondary">—</Text>
                 ),

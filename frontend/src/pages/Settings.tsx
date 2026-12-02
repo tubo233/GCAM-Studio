@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { Alert, Button, Card, Form, Input, InputNumber, Modal, Space, Spin, Table, Tag, Typography, message } from 'antd'
-import { FolderOpenOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
+import { ApiOutlined, FolderOpenOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
 import { useNavigate } from 'react-router-dom'
 import { apiGet, apiPost, apiPut } from '../api'
 import { StepHeader } from '../components/WorkflowChrome'
@@ -216,6 +216,30 @@ export default function Settings() {
     await load()
   }
 
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<any>(null)
+
+  const testLlm = async () => {
+    // Save pending edits first so the probe uses exactly what is on screen.
+    try {
+      const v = await form.validateFields()
+      await apiPut<any>('/api/settings', v)
+    } catch (err: any) {
+      setTestResult({ ok: false, message: errorDetail(err, '保存设置失败，请先修正表单。') })
+      return
+    }
+    setTesting(true)
+    setTestResult(null)
+    try {
+      const r = await apiPost<any>('/api/chat/test')
+      setTestResult(r)
+    } catch (err: any) {
+      setTestResult({ ok: false, message: errorDetail(err, '测试失败，请检查接口地址与模型名。') })
+    } finally {
+      setTesting(false)
+    }
+  }
+
   const canEdit = health?.can_edit_settings === true
   const checks = health
     ? [
@@ -267,15 +291,37 @@ export default function Settings() {
             <Form.Item name="java" label="java.exe（JDK 21）">
               <PathField placeholder="选择 java.exe" onBrowse={() => setPicker({ field: 'java', mode: 'file', title: '选择 java.exe', initial: form.getFieldValue('java') || '' })} />
             </Form.Item>
-            <Typography.Title level={5}>数据对话模型</Typography.Title>
+            <Typography.Title level={5}>AI 智能体模型</Typography.Title>
             <Typography.Paragraph type="secondary">
               使用支持工具调用和流式输出的接口。API Key 通过主机环境变量 GCAM_STUDIO_LLM_API_KEY 设置，设置后重开启动窗口。
             </Typography.Paragraph>
             <Form.Item name="llm_base_url" label="API Base URL" extra="填写到 API 根路径，例如以 /v1 结尾。">
               <Input placeholder="https://provider.example/v1" />
             </Form.Item>
-            <Form.Item name="llm_model" label="模型名">
+            <Form.Item name="llm_model" label="模型名" extra="须与该 API Key 实际支持的模型 ID 完全一致。">
               <Input placeholder="服务商提供的模型 ID" />
+            </Form.Item>
+            <Form.Item label="连接测试">
+              <Space direction="vertical" style={{ width: '100%' }}>
+                <Space wrap>
+                  <Button icon={<ApiOutlined />} onClick={testLlm} loading={testing}>
+                    测试连接
+                  </Button>
+                  {testResult && (
+                    <Tag color={testResult.ok ? 'green' : 'red'}>
+                      {testResult.ok ? '连接正常' : '连接失败'}
+                    </Tag>
+                  )}
+                </Space>
+                {testResult && !testResult.ok && (
+                  <Alert type="error" showIcon message={testResult.message} />
+                )}
+                {testResult?.ok && !!testResult.available_models?.length && (
+                  <Typography.Text type="secondary">
+                    该 Key 可用的模型：{testResult.available_models.join('、')}
+                  </Typography.Text>
+                )}
+              </Space>
             </Form.Item>
             <Form.Item name="max_builds" label="每个 Profile 保留的构建数">
               <InputNumber min={1} max={20} />
