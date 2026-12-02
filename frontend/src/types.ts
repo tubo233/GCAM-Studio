@@ -65,6 +65,10 @@ export interface Job {
 
 export interface RunInfo {
   input_warnings?: string[]
+  preflight?: PreflightFinding[]
+  preflight_blockers?: PreflightFinding[]
+  results_available?: boolean
+  result_note?: string
   stage?: string
   run_id: string
   profile_id: string
@@ -80,6 +84,14 @@ export interface RunInfo {
   stop_year?: number
   calculated_through?: number
   error?: string
+}
+
+export interface PreflightFinding {
+  level: 'blocker' | 'warning' | 'info'
+  code: string
+  message: string
+  hint?: string
+  components?: string[]
 }
 
 export interface FileInfo {

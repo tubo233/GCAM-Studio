@@ -9,7 +9,7 @@ import {
   SlidersOutlined,
   ApartmentOutlined,
   ExperimentOutlined,
-  MessageOutlined,
+  RobotOutlined,
 } from '@ant-design/icons'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useProfiles } from '../context/ProfileContext'
@@ -61,7 +61,7 @@ export default function AppLayout() {
   const currentStep = stepForPath(loc.pathname)
   const selectedKey =
     (currentStep ? WORKFLOW_STEPS.find((s) => s.step === currentStep)?.key : null) ||
-    (['/chat', '/settings'].includes(loc.pathname) ? loc.pathname : '/')
+    (['/agent', '/settings'].includes(loc.pathname) ? loc.pathname : '/')
 
   const menuItems: any[] = [
     { key: '/', icon: <DashboardOutlined />, label: '工作台总览' },
@@ -88,7 +88,7 @@ export default function AppLayout() {
   ]
 
   if (localConsole) {
-    menuItems.push({ key: '/chat', icon: <MessageOutlined />, label: '数据对话' })
+    menuItems.push({ key: '/agent', icon: <RobotOutlined />, label: 'AI 智能体' })
     menuItems.push({
       type: 'group',
       label: '系统',

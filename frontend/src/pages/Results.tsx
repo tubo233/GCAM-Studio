@@ -85,11 +85,13 @@ export default function Results() {
 
   const load = useCallback(async () => {
     const [r, q] = await Promise.all([apiGet<RunInfo[]>('/api/runs'), apiGet<any>('/api/catalog/queries')])
-    const successful = r.filter((x) => x.status === 'success')
-    setRuns(successful)
+    // A run may have failed in the policy target search while the model body
+    // still solved every period. Its numbers are usable, but flagged.
+    const usable = r.filter((x) => x.status === 'success' || x.results_available)
+    setRuns(usable)
     setRunsLoaded(true)
     setQueries(q.flat)
-    const nextRunId = pickDefaultRunId(successful, urlRunId, currentRun.current)
+    const nextRunId = pickDefaultRunId(usable, urlRunId, currentRun.current)
     if (nextRunId !== currentRun.current) {
       setRunId(nextRunId)
     }
@@ -260,7 +262,7 @@ export default function Results() {
             label: '单次运行查询与分析',
             children: runsLoaded && !runs.length ? (
               <Card>
-                <Empty description="暂无成功完成的 GCAM 运行记录">
+                <Empty description="暂无可用于分析的 GCAM 运行记录">
                   <Button type="primary" onClick={() => nav('/runs')}>
                     前往 ④ 检查与运行 →
                   </Button>
@@ -283,7 +285,9 @@ export default function Results() {
                         value: r.run_id,
                         label: `${r.scenario_name || r.run_id} · ${profileNameMap.get(r.profile_id) || r.profile_id}${
                           r.validation_only ? ' · 快速验证' : ''
-                        } · ${String(r.created_at || '').slice(0, 10)}`,
+                        } · ${String(r.created_at || '').slice(0, 10)}${
+                          r.status !== 'success' ? ' · 目标未达标' : ''
+                        }`,
                       }))}
                     />
                     <Button
@@ -297,6 +301,16 @@ export default function Results() {
                     </Button>
                   </Space>
                 </Card>
+
+                {activeRun && activeRun.status !== 'success' && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    style={{ marginBottom: 16 }}
+                    message="本次运行未达成气候目标，碳价未收敛"
+                    description={`${activeRun.result_note || '模型各计算期已全部求解完毕，结果数据库可用。'} 下方数据可用于分析，但不代表该情景满足目标约束。`}
+                  />
+                )}
 
                 {activeRun?.validation_only && (
                   <Alert
