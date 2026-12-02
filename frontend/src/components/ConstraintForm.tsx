@@ -89,7 +89,7 @@ ${lines.join('\n')}
   }
 
   return (
-    <Modal open title="新建政策与约束" width={540} okText="预览并保存" onOk={create} onCancel={close}>
+    <Modal className="gs-constraint-form" open title="新建政策与约束" width={540} okText="预览并保存" onOk={create} onCancel={close}>
       <Segmented
         block
         value={mode}

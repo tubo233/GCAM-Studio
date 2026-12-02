@@ -85,9 +85,12 @@ export function describeWorkflowSteps(status: WorkflowStatus): WorkflowStepView[
   const { total, diagnostic } = status.resultCounts
 
   // ① 情景设定
-  const step1Sub = hasProfile
-    ? `${status.sspLabel || 'SSP'} · ${status.enabledPolicies} 项政策启用`
-    : '先选择情景'
+  // run-inputs 还没读回来时不要显示「SSP · 0 项政策」这种像真数据的占位
+  const step1Sub = !hasProfile
+    ? '先选择情景'
+    : status.runInputs
+      ? `${status.sspLabel || 'SSP'} · ${status.enabledPolicies} 项政策启用`
+      : '读取中…'
 
   // ② 参数与数据（永远不算完成）
   const step2Sub =

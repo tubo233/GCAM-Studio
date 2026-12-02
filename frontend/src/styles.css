@@ -6428,3 +6428,303 @@ body {
 
 /* T9 审查：AI 报告里的大表格限高滚动（原版分页 20 行/页，改为容器内滚动） */
 .gs-agent__tblscroll { max-height: 420px; overflow: auto; }
+
+/* ===== T10 参数与数据 / 数据文件 / XML 浏览（沿用 Scenario.dc.html 视觉） ===== */
+
+.gs-param-page {
+  max-width: 1240px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.gs-param-page > .step-header {
+  margin-bottom: 0;
+}
+
+.gs-param-page .change-bar {
+  margin: 0;
+}
+
+/* 页签：分段按钮 */
+.gs-param__seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 11px;
+  background: var(--gs-seg-bg);
+}
+
+.gs-param__seg button {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--gs-text-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  box-shadow: none;
+  white-space: nowrap;
+}
+
+.gs-param__seg button[aria-pressed="true"] {
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.10);
+}
+
+.gs-param__seg button:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+/* 面板与筛选按钮 */
+.gs-param__panel {
+  padding: 22px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.gs-param__panel > .gs-help,
+.gs-param__stack > .gs-help {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.gs-param__stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.gs-param__filters .ant-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.gs-param__filters .ant-btn-primary {
+  font-weight: 600;
+}
+
+/* 底部轻量导航 */
+.gs-param__foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.gs-param__foot .ant-btn {
+  height: 40px;
+  padding: 0 16px;
+  border-radius: 10px;
+  font-size: 13.5px;
+}
+
+.gs-param__foot .ant-btn-primary {
+  font-weight: 600;
+}
+
+/* antd 卡片：新外观（仅这些页面） */
+.gs-param-page .ant-card,
+.gs-data .ant-card,
+.gs-xml .ant-card {
+  border-radius: var(--gs-radius-card);
+  border-color: var(--gs-border);
+  box-shadow: var(--gs-shadow-card);
+}
+
+.gs-param-page .ant-card .ant-card-head,
+.gs-data .ant-card .ant-card-head,
+.gs-xml .ant-card .ant-card-head {
+  min-height: 0;
+  padding: 18px 24px 14px;
+  border-bottom: 1px solid var(--gs-divider);
+  background: transparent;
+}
+
+.gs-param-page .ant-card .ant-card-head .ant-card-head-title,
+.gs-data .ant-card .ant-card-head .ant-card-head-title,
+.gs-xml .ant-card .ant-card-head .ant-card-head-title {
+  padding: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--gs-text);
+}
+
+.gs-param-page .ant-card .ant-card-extra,
+.gs-data .ant-card .ant-card-extra,
+.gs-xml .ant-card .ant-card-extra {
+  padding: 0;
+}
+
+.gs-param-page .ant-card .ant-card-body,
+.gs-data .ant-card .ant-card-body,
+.gs-xml .ant-card .ant-card-body {
+  padding: 20px 24px;
+}
+
+/* 表格：灰底小字表头、无竖线 */
+.gs-param-tbl .ant-table {
+  background: transparent;
+  font-size: 13px;
+}
+
+.gs-param-tbl .ant-table .ant-table-thead > tr > th {
+  background: var(--gs-subtle);
+  color: var(--gs-text-3);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--gs-border);
+}
+
+.gs-param-tbl .ant-table .ant-table-thead > tr > th::before {
+  display: none !important;
+}
+
+.gs-param-tbl .ant-table .ant-table-tbody > tr > td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--gs-divider);
+}
+
+.gs-param-tbl .ant-table .ant-table-tbody > tr:last-child > td {
+  border-bottom: 0;
+}
+
+.gs-param-tbl .ant-table-cell {
+  border-inline-start: 0 !important;
+}
+
+.gs-param-tbl .ant-table-placeholder {
+  background: transparent;
+}
+
+.gs-param-tbl .ant-table-placeholder > td {
+  border-bottom: 0;
+}
+
+.gs-param-tbl .ant-table-pagination.ant-pagination {
+  margin: 14px 0 0;
+}
+
+.gs-param-tbl .ant-table-row-selected > td {
+  background: var(--gs-accent-soft);
+}
+
+/* 数据文件页 */
+.gs-data {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.gs-data__shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.gs-data__path {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-data__meta .ant-descriptions-item-label {
+  color: var(--gs-text-3);
+  font-size: 12px;
+}
+
+.gs-data__meta .ant-descriptions-item-content {
+  color: var(--gs-text);
+  font-size: 13px;
+}
+
+/* XML 浏览 */
+.gs-xml {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* 左侧文件列表选中态 */
+.split-list {
+  border-right: 1px solid var(--gs-divider);
+}
+
+.file-row {
+  padding: 9px 10px;
+  border-radius: 8px;
+  border-left: 3px solid transparent;
+}
+
+.file-row.active {
+  border-left-color: var(--gs-accent);
+  color: var(--gs-text);
+}
+
+.file-row.active .ant-typography {
+  color: var(--gs-accent-ink);
+}
+
+/* 可编辑单元格 */
+.editable-cell {
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 6px;
+}
+
+/* 日志深色框 */
+.code-box {
+  border-radius: var(--gs-radius-control);
+  font-family: var(--gs-font-mono);
+  padding: 12px 14px;
+}
+
+.gs-log__status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 政策弹窗：标题与控件 */
+.gs-policy-editor .ant-modal .ant-modal-title,
+.gs-policy-batch .ant-modal .ant-modal-title,
+.gs-constraint-form .ant-modal .ant-modal-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--gs-text);
+}
+
+.gs-policy-editor .ant-modal-content,
+.gs-policy-batch .ant-modal-content,
+.gs-constraint-form .ant-modal-content {
+  border-radius: var(--gs-radius-card);
+}
+
+.gs-policy-editor .ant-tabs-tab {
+  font-size: 13px;
+}
+
+.gs-constraint-form .ant-segmented {
+  background: var(--gs-muted-soft);
+  border-radius: 10px;
+}

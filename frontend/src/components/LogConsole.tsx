@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Tag } from 'antd'
 
 const statusNames: Record<string, string> = { queued: '排队中', running: '运行中', success: '已完成', failed: '失败', cancelled: '已取消' }
 
@@ -95,13 +94,22 @@ export default function LogConsole({
     if (boxRef.current) boxRef.current.scrollTop = boxRef.current.scrollHeight
   }, [lines])
 
+  const statusTone =
+    status === 'success'
+      ? 'gs-chip--ok'
+      : status === 'failed'
+        ? 'gs-chip--err'
+        : status === 'queued' || status === 'running'
+          ? 'gs-chip--run'
+          : 'gs-chip--muted'
+
   return (
     <div>
-      <div style={{ marginBottom: 8 }}>
-        状态：
-        <Tag color={status === 'success' ? 'green' : status === 'failed' ? 'red' : 'blue'}>
+      <div className="gs-log__status" style={{ marginBottom: 8 }}>
+        <span className="gs-help">状态：</span>
+        <span className={`gs-chip ${statusTone}`}>
           {statusNames[status] || status || '等待中'}
-        </Tag>
+        </span>
       </div>
       <pre ref={boxRef} className="code-box" style={{ height }}>
         {lines.length ? lines.join('\n') : '等待日志…'}

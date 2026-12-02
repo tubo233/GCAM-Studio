@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Alert, Button, Card, Input, Select, Space, Table, Tag, Typography, message } from 'antd'
+import { Alert, Button, Card, Input, Select, Space, Table, Typography, message } from 'antd'
 import { CheckCircleOutlined, ReloadOutlined, SaveOutlined, SearchOutlined } from '@ant-design/icons'
 import Editor from '@monaco-editor/react'
 import { apiGet, apiPut, apiPost } from '../api'
@@ -7,7 +7,7 @@ import { changed } from '../components/InputChanges'
 import { useProfiles } from '../context/ProfileContext'
 import type { XmlItem } from '../types'
 
-const { Title, Text } = Typography
+const { Title } = Typography
 
 export default function XmlBrowser({
   kindFilter,
@@ -99,7 +99,7 @@ export default function XmlBrowser({
   }
 
   return (
-    <div>
+    <div className={embedded ? 'gs-xml' : 'gs-page gs-xml'}>
       {!embedded && (
         <>
           <Title level={3} className="page-title">{pageTitle || '情景组件 XML'}</Title>
@@ -141,6 +141,7 @@ export default function XmlBrowser({
           </Space>
           <div style={{ maxHeight: 'calc(100vh - 240px)', overflow: 'auto' }}>
             <Table
+              className="gs-param-tbl"
               size="small"
               rowKey="id"
               dataSource={filtered}
@@ -148,8 +149,8 @@ export default function XmlBrowser({
               onRow={(r) => ({ onClick: () => { if (!saving) setSelected(r) }, style: { cursor: 'pointer' } })}
               rowClassName={(r) => (selected?.id === r.id ? 'ant-table-row-selected' : '')}
               columns={[
-                { title: '文件', dataIndex: 'name', ellipsis: true },
-                { title: '分类', dataIndex: 'category', width: 100, render: (v) => <Tag>{v}</Tag> },
+                { title: '文件', dataIndex: 'name', ellipsis: true, render: (v) => <span className="gs-mono">{v}</span> },
+                { title: '分类', dataIndex: 'category', width: 100, render: (v) => <span className="gs-chip gs-chip--muted">{v}</span> },
               ]}
             />
           </div>
@@ -161,12 +162,12 @@ export default function XmlBrowser({
             title={
               selected ? (
                 <Space wrap size={6}>
-                  <Text strong>{selected.name}</Text>
-                  <Tag style={{ marginInlineEnd: 0 }}>{selected.category}</Tag>
+                  <span className="gs-mono" style={{ fontSize: 14, fontWeight: 600 }}>{selected.name}</span>
+                  <span className="gs-chip gs-chip--muted">{selected.category}</span>
                   {selected.scenario_name && (
-                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                    <span className="gs-chip">
                       scenario: {selected.scenario_name}
-                    </Tag>
+                    </span>
                   )}
                 </Space>
               ) : (

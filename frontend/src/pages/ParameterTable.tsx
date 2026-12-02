@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Alert, Button, Card, Input, Modal, Select, Space, Table, Tabs, Tag, Tooltip, message } from 'antd'
+import { Alert, Button, Card, Input, Modal, Select, Space, Table, Tabs, Tooltip, message } from 'antd'
 import { useSearchParams } from 'react-router-dom'
 import { apiGet, apiPut } from '../api'
 import { useProfiles } from '../context/ProfileContext'
@@ -181,7 +181,7 @@ export function ParameterGrid({
     }
   }
   return (
-    <Space direction="vertical" style={{ width: '100%' }}>
+    <Space direction="vertical" className="gs-param-grid" style={{ width: '100%' }}>
       <Space wrap>
         <Select
           aria-label="参数来源"
@@ -235,7 +235,7 @@ export function ParameterGrid({
           </Button>
           {matches.map((s) => (
             <Button key={s} size="small" onClick={() => openMatch(s)}>
-              {filename(s)}
+              <span className="gs-mono">{filename(s)}</span>
             </Button>
           ))}
         </Space>
@@ -243,6 +243,7 @@ export function ParameterGrid({
       {scanError && <Alert type="warning" message={scanError} />}
       {error && <Alert type="warning" message={error} />}
       <Table
+        className="gs-param-tbl"
         size="small"
         rowKey="id"
         dataSource={data?.rows || []}
@@ -260,19 +261,18 @@ export function ParameterGrid({
             render: (_, r) => [r.sector, r.technology, r.input, r.policy].filter(Boolean).join(' · ') || '—',
           },
           { title: '参数', dataIndex: 'label' },
-          { title: '年份', dataIndex: 'year' },
+          { title: '年份', dataIndex: 'year', align: 'right', className: 'gs-num' },
           {
             title: '当前值',
+            align: 'right',
             render: (_, r) => (
-              <Space size={4} wrap>
+              <Space size={4} wrap className="gs-num">
                 <span>
                   {r.value} {r.unit || ''}
                 </span>
                 {r.specified && (
                   <Tooltip title={`原值：${r.original ?? '—'}`}>
-                    <Tag color="orange" style={{ marginInlineEnd: 0 }}>
-                      已指定
-                    </Tag>
+                    <span className="gs-chip gs-chip--warn">已指定</span>
                   </Tooltip>
                 )}
               </Space>
@@ -280,6 +280,7 @@ export function ParameterGrid({
           },
           {
             title: '',
+            align: 'right',
             render: (_, r) => (
               <Space>
                 <Button size="small" onClick={() => start([r])}>
@@ -355,8 +356,8 @@ export default function ParameterTable() {
   const { activeId } = useProfiles()
   const [params] = useSearchParams()
   return activeId ? (
-    <div key={activeId}>
-      <h2>统一参数表</h2>
+    <div key={activeId} className="gs-param-page">
+      <h2 className="gs-page__title">统一参数表</h2>
       <InputChanges pid={activeId} />
       <Card>
         <Tabs

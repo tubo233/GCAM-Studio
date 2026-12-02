@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Alert, Button, Card, Space, Tabs, Tag, Typography } from 'antd'
+import { Alert, Button, Space } from 'antd'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { apiGet } from '../api'
 import { useProfiles } from '../context/ProfileContext'
@@ -9,9 +9,15 @@ import { fieldGroups, ParameterGrid } from './ParameterTable'
 import DataFiles from './DataFiles'
 import XmlBrowser from './XmlBrowser'
 
-const { Text } = Typography
-
 type HubTab = 'xml' | 'csv' | 'raw-xml'
+
+const HUB_TABS: { key: HubTab; label: string }[] = [
+  { key: 'xml', label: '模型参数' },
+  { key: 'csv', label: '底层源数据 CSV' },
+  { key: 'raw-xml', label: '原始 XML 源码' },
+]
+
+const HUB_DESCRIPTION = '按需调整人口、GDP、技术成本与效率或底层 CSV；不需要可以直接跳过。'
 
 const CSV_DOMAINS: { id: string; label: string; modules: string[]; patterns: string[] }[] = [
   { id: 'all', label: '全部领域', modules: [], patterns: [] },
@@ -54,7 +60,7 @@ const CSV_DOMAINS: { id: string; label: string; modules: string[]; patterns: str
 
 export default function ParameterHub() {
   const nav = useNavigate()
-  const { activeId, active } = useProfiles()
+  const { activeId } = useProfiles()
   const [searchParams, setSearchParams] = useSearchParams()
   const [chinaInput, setChinaInput] = useState('')
   const [domainId, setDomainId] = useState('all')
@@ -105,12 +111,12 @@ export default function ParameterHub() {
 
   if (!activeId) {
     return (
-      <div>
+      <div className="gs-param-page">
         <StepHeader
           step={2}
           title="参数与数据"
-          description="按需微调人口、GDP、技术参数或底层 CSV（不做精细数据改动可直接跳过）。"
-          tags={<Tag>可选步骤</Tag>}
+          description={HUB_DESCRIPTION}
+          tags={<span className="gs-chip gs-chip--muted">可选</span>}
         />
         <Alert
           type="warning"
@@ -129,107 +135,111 @@ export default function ParameterHub() {
   const activeDomain = CSV_DOMAINS.find((d) => d.id === domainId) || CSV_DOMAINS[0]
 
   return (
-    <div key={activeId}>
+    <div key={activeId} className="gs-param-page">
       <StepHeader
         step={2}
-        title={`参数与数据 · ${active?.name || activeId}`}
-        description="按需调整人口、GDP、技术成本/效率或底层 CSV（不做精细数据改动可直接跳过进入第 ③ 步）。"
-        tags={<Tag>可选步骤</Tag>}
+        title="参数与数据"
+        description={HUB_DESCRIPTION}
+        tags={<span className="gs-chip gs-chip--muted">可选</span>}
       />
 
       <InputChanges pid={activeId} defaultExpanded={false} />
 
-      <Card>
-        <Tabs
-          activeKey={tab}
-          onChange={(k) => updateParams({ tab: k })}
-          items={[
-            {
-              key: 'xml',
-              label: '快捷模型参数（推荐 · 立即生效）',
-              children: (
-                <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Text type="secondary">
-                    直接定位并修改当前情景生效 XML 中的地区与年份数值，保存后立即生效，无需重新运行 R 构建。
-                  </Text>
-                  <Space wrap size={[8, 8]}>
-                    <Button
-                      size="small"
-                      type={!group ? 'primary' : 'default'}
-                      onClick={() => updateParams({ group: null, source: null })}
-                    >
-                      全部
-                    </Button>
-                    {Object.keys(fieldGroups).map((g) => (
-                      <Button
-                        key={g}
-                        size="small"
-                        type={group === g ? 'primary' : 'default'}
-                        onClick={() => updateParams({ group: g, source: null })}
-                      >
-                        {g}
-                      </Button>
-                    ))}
-                  </Space>
-                  <ParameterGrid
-                    pid={activeId}
-                    group={group}
-                    initialSource={source}
-                    initialQuery={query}
-                  />
-                </Space>
-              ),
-            },
-            {
-              key: 'csv',
-              label: '底层源数据 CSV（修改后需 R 重建 XML）',
-              children: (
-                <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Text type="secondary">
-                    编辑 gcamdata 底层 CSV 源表并写入当前情景覆盖层；下次运行前会自动（或点击上方“生成并查看派生值”）通过 R 重建派生 XML。
-                  </Text>
-                  <Space wrap size={[6, 6]}>
-                    {CSV_DOMAINS.map((d) => (
-                      <Button
-                        key={d.id}
-                        size="small"
-                        type={domainId === d.id ? 'primary' : 'default'}
-                        onClick={() => {
-                          setDomainId(d.id)
-                          if (module) updateParams({ module: null })
-                        }}
-                      >
-                        {d.label}
-                      </Button>
-                    ))}
-                  </Space>
-                  <DataFiles
-                    embedded
-                    chinaInput={chinaInput}
-                    initialModule={module}
-                    initialFile={file}
-                    initialSearch={search}
-                    logicalModules={activeDomain.modules}
-                    patternFilter={activeDomain.patterns}
-                  />
-                </Space>
-              ),
-            },
-            {
-              key: 'raw-xml',
-              label: '原始 XML 源码（高级）',
-              children: (
-                <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Text type="secondary">
-                    面向高级用户的 XML 源码编辑器：支持查看、校验并覆盖任意 gcamdata 组件、政策文件或额外组件源码。
-                  </Text>
-                  <XmlBrowser embedded />
-                </Space>
-              ),
-            },
-          ]}
-        />
-      </Card>
+      <div className="gs-param__seg" role="tablist" aria-label="参数与数据视图">
+        {HUB_TABS.map((entry) => (
+          <button
+            key={entry.key}
+            type="button"
+            role="tab"
+            aria-selected={tab === entry.key}
+            aria-pressed={tab === entry.key}
+            onClick={() => updateParams({ tab: entry.key })}
+          >
+            {entry.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'xml' && (
+        <section className="gs-card gs-param__panel" role="tabpanel" aria-label="模型参数">
+          <p className="gs-help">
+            直接定位并修改当前情景生效 XML 中的地区与年份数值，保存后立即生效，无需重新运行 R 构建。
+          </p>
+          <Space wrap size={[8, 8]} className="gs-param__filters">
+            <Button
+              size="small"
+              type={!group ? 'primary' : 'default'}
+              onClick={() => updateParams({ group: null, source: null })}
+            >
+              全部
+            </Button>
+            {Object.keys(fieldGroups).map((g) => (
+              <Button
+                key={g}
+                size="small"
+                type={group === g ? 'primary' : 'default'}
+                onClick={() => updateParams({ group: g, source: null })}
+              >
+                {g}
+              </Button>
+            ))}
+          </Space>
+          <ParameterGrid
+            pid={activeId}
+            group={group}
+            initialSource={source}
+            initialQuery={query}
+          />
+        </section>
+      )}
+
+      {tab === 'csv' && (
+        <section className="gs-param__stack" role="tabpanel" aria-label="底层源数据 CSV">
+          <p className="gs-help">
+            编辑 gcamdata 底层 CSV 源表并写入当前情景覆盖层；下次运行前会自动（或点击上方“生成并查看派生值”）通过 R 重建派生 XML。
+          </p>
+          <Space wrap size={[6, 6]} className="gs-param__filters">
+            {CSV_DOMAINS.map((d) => (
+              <Button
+                key={d.id}
+                size="small"
+                type={domainId === d.id ? 'primary' : 'default'}
+                onClick={() => {
+                  setDomainId(d.id)
+                  if (module) updateParams({ module: null })
+                }}
+              >
+                {d.label}
+              </Button>
+            ))}
+          </Space>
+          <DataFiles
+            embedded
+            chinaInput={chinaInput}
+            initialModule={module}
+            initialFile={file}
+            initialSearch={search}
+            logicalModules={activeDomain.modules}
+            patternFilter={activeDomain.patterns}
+          />
+        </section>
+      )}
+
+      {tab === 'raw-xml' && (
+        <section className="gs-param__stack" role="tabpanel" aria-label="原始 XML 源码">
+          <p className="gs-help">
+            面向高级用户的 XML 源码编辑器：支持查看、校验并覆盖任意 gcamdata 组件、政策文件或额外组件源码。
+          </p>
+          <XmlBrowser embedded />
+        </section>
+      )}
+
+      <div className="gs-param__foot">
+        <Button onClick={() => nav('/scenario')}>回到情景设定</Button>
+        <Button type="primary" onClick={() => nav('/runs')}>
+          下一步：检查与运行 →
+        </Button>
+      </div>
     </div>
   )
 }

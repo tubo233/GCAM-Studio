@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Alert, Button, Card, Descriptions, Drawer, Dropdown, Empty, Input, InputNumber, List, Modal, Radio, Select, Space, Table, Tag, Tooltip, Typography, message,
+  Alert, Button, Card, Descriptions, Drawer, Dropdown, Empty, Input, InputNumber, List, Modal, Radio, Select, Space, Table, Tooltip, Typography, message,
 } from 'antd'
 import { DiffOutlined, DownOutlined, DownloadOutlined, EditOutlined, ReloadOutlined, SearchOutlined, UndoOutlined } from '@ant-design/icons'
 import { changed } from '../components/InputChanges'
@@ -290,6 +290,8 @@ export default function DataFiles({
       key: c,
       width: Math.max(110, Math.min(240, c.length * 12 + 40)),
       ellipsis: true,
+      align: info.year_columns.includes(c) ? ('right' as const) : undefined,
+      className: info.year_columns.includes(c) ? 'gs-num' : undefined,
       render: (_: any, __: any, idx: number) => {
         const colIdx = info.columns.indexOf(c)
         const value = rows[idx]?.[colIdx] ?? ''
@@ -301,7 +303,7 @@ export default function DataFiles({
   const dataSource = rows.map((r, i) => ({ key: rowIds[i] ?? i, ...Object.fromEntries(info?.columns.map((c, j) => [c, r[j]]) || []) }))
 
   return (
-    <div>
+    <div className={embedded ? 'gs-data' : 'gs-page gs-data'}>
       {!embedded && (
         <>
           <Title level={3} className="page-title">数据文件</Title>
@@ -309,11 +311,11 @@ export default function DataFiles({
         </>
       )}
 
-      {!activeId && <Alert type="warning" showIcon message="请先在顶部选择一个参数环境（Profile）" style={{ marginBottom: 16 }} />}
+      {!activeId && <Alert type="warning" showIcon message="请先在顶部选择一个参数环境（Profile）" />}
 
       {!!shortcuts.length && (
-        <Space wrap style={{ marginBottom: 12 }}>
-          <Text>本情景常用输入</Text>
+        <div className="gs-data__shortcuts">
+          <Text className="gs-help">本情景常用输入</Text>
           {[...shortcuts, ['省级能源平衡', 'gcam-china/en_balance_Mtce_Yh_province.csv']].map(([label, name]) => {
             const target = files.find(f => f.path === name)
             return target && (
@@ -332,7 +334,7 @@ export default function DataFiles({
               </Button>
             )
           })}
-        </Space>
+        </div>
       )}
       <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
         <Card style={{ width: 340, flex: '0 0 340px' }} styles={{ body: { padding: 12 } }}>
@@ -363,10 +365,10 @@ export default function DataFiles({
                   onClick={() => { if (!writingRef.current) setSelected(f) }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                    <Text ellipsis style={{ maxWidth: 220 }}>{f.name}</Text>
-                    <Tag style={{ marginInlineEnd: 0 }} color={f.file_type === 'xlsx' ? 'gold' : 'default'}>{f.file_type}</Tag>
+                    <Text ellipsis className="gs-mono" style={{ maxWidth: 220 }}>{f.name}</Text>
+                    <span className="gs-chip gs-chip--muted">{f.file_type}</span>
                   </div>
-                  <div className="muted" style={{ marginTop: 2 }}>{f.title || f.path}</div>
+                  <div className="muted" style={{ marginTop: 2 }}>{f.title || <span className="gs-mono">{f.path}</span>}</div>
                   <div className="muted">{f.rows?.toLocaleString()} 行 · {fmtSize(f.size)}</div>
                 </div>
               )}
@@ -379,7 +381,7 @@ export default function DataFiles({
             <Card><Empty description="选择左侧文件开始" /></Card>
           ) : (
             <Card
-              title={<Space><Text strong>{selected.name}</Text><Tag>{selected.module_label}</Tag>{info?.is_overlay && <Tag color="orange">已修改</Tag>}</Space>}
+              title={<Space><span className="gs-mono" style={{ fontSize: 14, fontWeight: 600 }}>{selected.name}</span><span className="gs-chip gs-chip--muted">{selected.module_label}</span>{info?.is_overlay && <span className="gs-chip gs-chip--warn">已修改</span>}</Space>}
               extra={
                 <Space>
                   <Button icon={<EditOutlined />} onClick={() => { setBulkCol(info?.columns[0] || ''); setBulkOpen(true) }} disabled={!ready || writing || selected.file_type === 'xlsx'}>批量修改</Button>
@@ -423,7 +425,7 @@ export default function DataFiles({
               {activeId && (!ready || loading) && <Alert type={loadError ? 'error' : 'info'} showIcon message={loadError || '正在读取所选数据，请等待加载完成'} />}
               {ready && info && (
                 <>
-                  <Descriptions size="small" column={4} style={{ marginBottom: 12 }}>
+                  <Descriptions size="small" column={4} className="gs-data__meta" style={{ marginBottom: 12 }}>
                     <Descriptions.Item label="标题" span={2}>{info.title || '-'}</Descriptions.Item>
                     <Descriptions.Item label="单位">{info.units || '-'}</Descriptions.Item>
                     <Descriptions.Item label="行数">{info.rows.toLocaleString()}</Descriptions.Item>
@@ -431,8 +433,8 @@ export default function DataFiles({
                     <Descriptions.Item label="格式">{info.long_format ? '长表（year 列）' : '宽表（年份列）'}</Descriptions.Item>
                     <Descriptions.Item label="改动">{info.diff_count ? <a onClick={openDiff}>{info.diff_count} 处</a> : '无'}</Descriptions.Item>
                   </Descriptions>
-                  <div className="muted" style={{ marginBottom: 10 }}>路径：{selected.path}</div>
-                  {info.description && <Alert type="info" showIcon message={info.description} style={{ marginBottom: 12 }} />}
+                  <div className="gs-data__path">路径：<span className="gs-mono">{selected.path}</span></div>
+                  {info.description && <p className="gs-help" style={{ margin: '0 0 12px' }}>{info.description}</p>}
                   {selected.file_type === 'xlsx' ? (
                     <Alert type="warning" showIcon message="Excel 文件暂以原文件方式管理：可下载、替换，不支持表格内编辑。" />
                   ) : (
@@ -461,11 +463,11 @@ export default function DataFiles({
                           />
                         )}
                         <Text type="secondary">双击单元格编辑</Text>
-                        {dirty > 0 && <Tag color="green">本次会话已保存 {dirty} 次</Tag>}
+                        {dirty > 0 && <span className="gs-chip gs-chip--ok">本次会话已保存 {dirty} 次</span>}
                       </Space>
                       <Table
+                        className="gs-data__tbl gs-param-tbl"
                         size="small"
-                        bordered
                         key={contextKey}
                         loading={loading || writing}
                         dataSource={dataSource}
@@ -492,12 +494,13 @@ export default function DataFiles({
 
       <Drawer title="与基线差异" open={diffOpen} onClose={() => setDiffOpen(false)} width={720}>
         <Table
+          className="gs-param-tbl"
           size="small"
           rowKey={(_, i) => String(i)}
           dataSource={diff}
           columns={[
-            { title: '行', dataIndex: 'row', width: 60 },
-            { title: '键', dataIndex: 'key', render: (v) => <span className="muted">{JSON.stringify(v)}</span> },
+            { title: '行', dataIndex: 'row', width: 60, align: 'right', className: 'gs-num' },
+            { title: '键', dataIndex: 'key', render: (v) => <span className="muted gs-mono">{JSON.stringify(v)}</span> },
             { title: '列', dataIndex: 'column', width: 160 },
             { title: '原值', dataIndex: 'old', width: 140 },
             { title: '新值', dataIndex: 'new', width: 140 },

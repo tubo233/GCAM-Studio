@@ -118,7 +118,8 @@ export default function PolicyFileEditor({
   return (
     <Modal
       open
-      title={canRename ? targetPath || file.path : file.path}
+      className="gs-policy-editor"
+      title={<span className="gs-mono" style={{ fontSize: 15, fontWeight: 600 }}>{canRename ? targetPath || file.path : file.path}</span>}
       width={900}
       onCancel={close}
       footer={
@@ -143,6 +144,7 @@ export default function PolicyFileEditor({
             <Text strong>保存文件名：</Text>
             <Input
               aria-label="保存文件名"
+              className="gs-mono"
               style={{ width: 320 }}
               value={targetPath}
               status={hasNonAscii || !targetPath.trim() ? 'error' : hasSpaces ? 'warning' : undefined}
@@ -257,6 +259,7 @@ export default function PolicyFileEditor({
                   onChange={(e) => setFilter(e.target.value)}
                 />
                 <Table
+                  className="gs-param-tbl"
                   size="small"
                   rowKey="id"
                   dataSource={rows.filter((r) => {
@@ -280,7 +283,7 @@ export default function PolicyFileEditor({
                     { title: '地区', dataIndex: 'region' },
                     { title: '市场', dataIndex: 'market' },
                     { title: '政策', dataIndex: 'policy' },
-                    { title: '参数', render: (_, r) => r.el.tagName },
+                    { title: '参数', render: (_, r) => <span className="gs-mono">{r.el.tagName}</span> },
                     {
                       title: '年份',
                       render: (_, r) =>
@@ -347,7 +350,7 @@ export default function PolicyFileEditor({
               <Input.TextArea
                 aria-label="政策 XML 源码"
                 rows={18}
-                style={{ fontFamily: 'monospace' }}
+                style={{ fontFamily: 'var(--gs-font-mono)', fontSize: 12.5 }}
                 value={text}
                 onChange={(e) => setText(e.target.value)}
               />

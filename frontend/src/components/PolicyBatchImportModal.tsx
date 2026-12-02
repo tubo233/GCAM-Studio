@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Alert, Button, Input, Modal, Space, Switch, Table, Tag, Typography, message } from 'antd'
+import { Alert, Button, Input, Modal, Space, Switch, Table, Typography, message } from 'antd'
 import { apiPut } from '../api'
 import {
   analyzePolicyXml,
@@ -190,6 +190,7 @@ export default function PolicyBatchImportModal({
   return (
     <Modal
       open
+      className="gs-policy-batch"
       title={`批量导入政策 XML（共 ${rows.length} 个文件，可启用 ${enabledRows.length} 个）`}
       width={1020}
       onCancel={busy ? undefined : close}
@@ -247,6 +248,7 @@ export default function PolicyBatchImportModal({
         {error && <Alert type="error" showIcon message={error} />}
 
         <Table
+          className="gs-param-tbl"
           size="small"
           rowKey="key"
           pagination={false}
@@ -264,6 +266,7 @@ export default function PolicyBatchImportModal({
                 return (
                   <Space direction="vertical" size={2} style={{ width: '100%' }}>
                     <Input
+                      className="gs-mono"
                       size="small"
                       disabled={!r.analysis.valid || busy}
                       value={r.targetName}
@@ -320,16 +323,16 @@ export default function PolicyBatchImportModal({
               width: 190,
               render: (_, r) => {
                 if (!r.analysis.valid) {
-                  return <Tag color="error">XML 错误不可导入</Tag>
+                  return <span className="gs-chip gs-chip--err">XML 错误不可导入</span>
                 }
                 return (
                   <Space direction="vertical" size={4}>
                     {r.analysis.autoMergedCount > 0 ? (
-                      <Tag color="processing">已自动合并 {r.analysis.autoMergedCount} 个 scenario</Tag>
+                      <span className="gs-chip gs-chip--run">已自动合并 {r.analysis.autoMergedCount} 个 scenario</span>
                     ) : (
-                      <Tag color="success">正常</Tag>
+                      <span className="gs-chip gs-chip--ok">正常</span>
                     )}
-                    {r.analysis.sameMarketWarnings.length > 0 && <Tag color="warning">同市场重复上限</Tag>}
+                    {r.analysis.sameMarketWarnings.length > 0 && <span className="gs-chip gs-chip--warn">同市场重复上限</span>}
                   </Space>
                 )
               },
@@ -365,7 +368,7 @@ export default function PolicyBatchImportModal({
                       </Text>
                       {yearText}
                       {rootTag && rootTag !== 'scenario' && (
-                        <Tag style={{ marginLeft: 8 }}>{rootTag}</Tag>
+                        <span className="gs-chip gs-mono" style={{ marginLeft: 8 }}>{rootTag}</span>
                       )}
                     </div>
                   </Space>
