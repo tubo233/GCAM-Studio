@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import queue
 import threading
 import uuid
@@ -48,6 +49,39 @@ class Job:
     updated_at: str = field(default_factory=utcnow)
     _log_lock: Any = field(default_factory=threading.RLock, repr=False, compare=False)
     _lease_token: str | None = field(default=None, repr=False, compare=False)
+    _download: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    _download_scrub: Callable[[str], str] | None = field(default=None, repr=False, compare=False)
+    _download_finalizing: bool = field(default=False, repr=False, compare=False)
+
+    def seal_download_for_completion(self) -> None:
+        """Stop accepting cancellation before committing activation or the final result."""
+        with self._log_lock:
+            self.check_cancelled()
+            self._download_finalizing = True
+
+    @property
+    def download(self) -> dict[str, Any] | None:
+        with self._log_lock:
+            return copy.deepcopy(self._download)
+
+    def set_download_progress(self, *, progress: float | None = None, **fields: Any) -> None:
+        with self._log_lock:
+            if self._download is None:
+                self._download = {}
+            self._download.update(self._scrub_download(fields))
+            if progress is not None:
+                self.progress = max(self.progress, min(1.0, progress))
+            self.updated_at = utcnow()
+
+    def _scrub_download(self, value: Any) -> Any:
+        scrub = self._download_scrub
+        if isinstance(value, str) and scrub is not None:
+            return scrub(value)
+        if isinstance(value, dict):
+            return {k: self._scrub_download(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._scrub_download(v) for v in value]
+        return copy.deepcopy(value)
 
     @property
     def lease_token(self) -> str | None:
@@ -56,6 +90,8 @@ class Job:
     def log(self, line: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
         with self._log_lock:
+            if self._download_scrub is not None:
+                line = self._download_scrub(line)
             self.logs.append(f"[{stamp}] {line}")
             self.updated_at = utcnow()
             if len(self.logs) > 20000:
@@ -78,6 +114,10 @@ class Job:
             self.check_cancelled()
 
     def to_dict(self, include_logs: bool = False) -> dict[str, Any]:
+        with self._log_lock:
+            return self._to_dict_locked(include_logs)
+
+    def _to_dict_locked(self, include_logs: bool) -> dict[str, Any]:
         d = {
             "id": self.id,
             "kind": self.kind,
@@ -94,7 +134,9 @@ class Job:
             "updated_at": self.updated_at,
         }
         if include_logs:
-            d["logs"] = self.logs
+            d["logs"] = self.logs.copy()
+        if self._download is not None:
+            d["download"] = copy.deepcopy(self._download)
         if self.result is not None:
             d["result"] = self.result
         return d
@@ -243,6 +285,8 @@ class JobManager:
         kind: str = "env_download",
         profile_id: str = "",
         precheck: Callable[[], Any] | None = None,
+        download: dict[str, Any] | None = None,
+        download_scrub: Callable[[str], str] | None = None,
     ) -> Job:
         """Atomically verify idle, optionally run precheck under lock, and enqueue a download job."""
         token = uuid.uuid4().hex
@@ -268,7 +312,10 @@ class JobManager:
                 title=title,
                 profile_id=profile_id,
                 _lease_token=token,
+                _download_scrub=download_scrub,
             )
+            if download is not None:
+                job.set_download_progress(**download)
             setattr(job, "_fn", fn)
             with self.lock:
                 if self._maintenance_lease is None or self._maintenance_lease.get("token") != token:
@@ -301,8 +348,13 @@ class JobManager:
                 return False
             if job.status in ("success", "failed", "cancelled"):
                 return False
-            job.cancel_requested = True
-            proc = job.process
+            with job._log_lock:
+                if job._download_finalizing:
+                    return False
+                job.cancel_requested = True
+                if job.kind == "env_download" and job.status == "queued":
+                    job.set_download_progress(speed_bps=None, error_code="cancelled")
+                proc = job.process
         job.log("收到取消请求…")
         if proc is not None:
             try:
