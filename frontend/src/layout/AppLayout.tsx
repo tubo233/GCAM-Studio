@@ -13,7 +13,7 @@ export default function AppLayout() {
   return (
     <Layout hasSider style={{ minHeight: '100vh' }}>
       <Sidebar />
-      <Content style={{ background: 'var(--gs-bg)', padding: '24px 28px', minWidth: 0 }}>
+      <Content style={{ background: 'var(--gs-bg)', padding: '32px 40px 56px', minWidth: 0 }}>
         <Outlet />
       </Content>
     </Layout>

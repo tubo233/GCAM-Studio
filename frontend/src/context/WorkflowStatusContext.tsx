@@ -3,7 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { apiGet } from '../api'
 import { useProfiles } from './ProfileContext'
 import { describeRunStatus } from '../utils/runStatus'
-import type { Job, RunInfo } from '../types'
+import type { Job, Profile, RunInfo } from '../types'
 
 /** 侧栏与总览页共用的一份工作流状态（只在这里请求一次）。 */
 export interface WorkflowStatus {
@@ -23,6 +23,9 @@ export interface WorkflowStatus {
   activeRuns: RunInfo[]
   resultCounts: { total: number; diagnostic: number }
   refresh: () => void
+  /** 当前情景（与 ProfileContext 同源，方便共用步骤状态函数） */
+  activeId: string
+  active?: Profile
 }
 
 const DEFAULT: WorkflowStatus = {
@@ -42,6 +45,8 @@ const DEFAULT: WorkflowStatus = {
   activeRuns: [],
   resultCounts: { total: 0, diagnostic: 0 },
   refresh: () => {},
+  activeId: '',
+  active: undefined,
 }
 
 const Ctx = createContext<WorkflowStatus>(DEFAULT)
@@ -54,6 +59,122 @@ function sspFromRunInputs(runInputs: any): string {
     if (match) return match[1].toUpperCase()
   }
   return ''
+}
+
+/** 工作流某一步的展示状态（侧栏与总览页共用，口径只在这里维护一次）。 */
+export interface WorkflowStepView {
+  num: number
+  title: string
+  to: string
+  /** 判定“当前所在步骤”的路径前缀 */
+  match: string[]
+  /** 一行状态小字 */
+  sub: React.ReactNode
+  /** `sub` 的色调：`plain` / `ok` / `run` / `warn` / `err` / `muted` */
+  subTone: string
+  done: boolean
+  /** 可选步骤不参与“下一步”判定 */
+  optional: boolean
+}
+
+/** 四步流程的状态行；侧栏与总览页都从这里取，避免两处口径漂移。 */
+export function describeWorkflowSteps(status: WorkflowStatus): WorkflowStepView[] {
+  const hasProfile = !!status.activeId
+  const latestRun = status.activeRuns[0]
+  const latestStatus = latestRun ? describeRunStatus(latestRun) : null
+  const { total, diagnostic } = status.resultCounts
+
+  // ① 情景设定
+  const step1Sub = hasProfile
+    ? `${status.sspLabel || 'SSP'} · ${status.enabledPolicies} 项政策启用`
+    : '先选择情景'
+
+  // ② 参数与数据（永远不算完成）
+  const step2Sub =
+    status.overlayChanges > 0 ? `可选 · ${status.overlayChanges} 项覆盖改动` : '可选 · 未改动'
+
+  // ③ 检查与运行
+  const step3: { node: React.ReactNode; tone: string } = (() => {
+    if (status.activeJob) {
+      return {
+        node: status.activeJob.status === 'queued' ? '排队中' : '正在运行',
+        tone: 'run',
+      }
+    }
+    if (status.pendingChanges > 0) {
+      return { node: `${status.pendingChanges} 项改动待运行`, tone: 'warn' }
+    }
+    if (latestStatus) {
+      return { node: `最近：${latestStatus.run.label}`, tone: latestStatus.run.tone }
+    }
+    return { node: '尚未运行', tone: 'muted' }
+  })()
+
+  // ④ 结果与对比
+  const step4: { node: React.ReactNode; tone: string } = (() => {
+    if (total <= 0) return { node: '暂无结果', tone: 'muted' }
+    if (diagnostic > 0) {
+      return {
+        node: (
+          <>
+            {`${Math.max(0, total - diagnostic)} 份可对比 · `}
+            <span className="gs-tone--warn">{`${diagnostic} 份仅供诊断`}</span>
+          </>
+        ),
+        tone: 'plain',
+      }
+    }
+    return { node: `${Math.max(0, total - diagnostic)} 份可对比`, tone: 'plain' }
+  })()
+
+  return [
+    {
+      num: 1,
+      title: '情景设定',
+      to: '/scenario',
+      match: ['/scenario', '/model-config', '/policy'],
+      sub: step1Sub,
+      subTone: 'plain',
+      done: hasProfile,
+      optional: false,
+    },
+    {
+      num: 2,
+      title: '参数与数据',
+      to: '/parameters',
+      match: ['/parameters', '/parameter-table', '/data', '/xml'],
+      sub: step2Sub,
+      subTone: 'plain',
+      done: false,
+      optional: true,
+    },
+    {
+      num: 3,
+      title: '检查与运行',
+      to: '/runs',
+      match: ['/runs'],
+      sub: step3.node,
+      subTone: step3.tone,
+      done: latestRun?.status === 'success' && status.pendingChanges === 0,
+      optional: false,
+    },
+    {
+      num: 4,
+      title: '结果与对比',
+      to: '/results',
+      match: ['/results', '/compare'],
+      sub: step4.node,
+      subTone: step4.tone,
+      done: total > 0,
+      optional: false,
+    },
+  ]
+}
+
+/** 下一步要做的必选步骤（第一个既未完成也非可选的步骤）。 */
+export function nextWorkflowStep(steps: WorkflowStepView[]): number | null {
+  const next = steps.find((s) => !s.optional && !s.done)
+  return next ? next.num : null
 }
 
 export function WorkflowStatusProvider({ children }: { children: React.ReactNode }) {
@@ -195,6 +316,8 @@ export function WorkflowStatusProvider({ children }: { children: React.ReactNode
       activeRuns,
       resultCounts,
       refresh,
+      activeId,
+      active,
     }),
     [
       health,
@@ -213,6 +336,8 @@ export function WorkflowStatusProvider({ children }: { children: React.ReactNode
       activeRuns,
       resultCounts,
       refresh,
+      activeId,
+      active,
     ],
   )
 

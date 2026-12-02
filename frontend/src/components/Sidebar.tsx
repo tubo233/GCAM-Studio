@@ -12,15 +12,9 @@ import {
 } from '@ant-design/icons'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useProfiles } from '../context/ProfileContext'
-import { useWorkflowStatus } from '../context/WorkflowStatusContext'
+import { describeWorkflowSteps, useWorkflowStatus } from '../context/WorkflowStatusContext'
 import { isLocalConsole } from '../localAccess'
-import { describeRunStatus } from '../utils/runStatus'
-import type { RunInfo } from '../types'
-
-type RunWithProgress = RunInfo & {
-  current_year?: number | null
-  completed_periods?: number[] | number | null
-}
+import PeriodProgress, { periodInfo } from './PeriodProgress'
 
 /** 步骤状态小字的色调 -> 样式修饰名 */
 function subMod(tone: string): string {
@@ -38,9 +32,6 @@ export default function Sidebar() {
   const [query, setQuery] = useState('')
 
   const hasProfile = !!activeId
-  const latestRun = status.activeRuns[0] as RunWithProgress | undefined
-  const latestStatus = latestRun ? describeRunStatus(latestRun) : null
-  const { total, diagnostic } = status.resultCounts
 
   /** 精确匹配路径或其子路径 */
   const onPath = (prefixes: string[]) =>
@@ -57,102 +48,14 @@ export default function Sidebar() {
     return profiles.filter((p) => String(p.name || '').toLowerCase().includes(q))
   }, [profiles, query])
 
-  // ① 情景设定
-  const step1Sub = hasProfile
-    ? `${status.sspLabel || 'SSP'} · ${status.enabledPolicies} 项政策启用`
-    : '先选择情景'
-
-  // ② 参数与数据（永远不算完成）
-  const step2Sub = status.overlayChanges > 0 ? `可选 · ${status.overlayChanges} 项覆盖改动` : '可选 · 未改动'
-
-  // ③ 检查与运行
-  const step3: { node: React.ReactNode; tone: string } = (() => {
-    if (status.activeJob) {
-      return {
-        node: status.activeJob.status === 'queued' ? '排队中' : '正在运行',
-        tone: 'run',
-      }
-    }
-    if (status.pendingChanges > 0) {
-      return { node: `${status.pendingChanges} 项改动待运行`, tone: 'warn' }
-    }
-    if (latestStatus) {
-      return { node: `最近：${latestStatus.run.label}`, tone: latestStatus.run.tone }
-    }
-    return { node: '尚未运行', tone: 'muted' }
-  })()
-
-  // ④ 结果与对比
-  const step4: { node: React.ReactNode; tone: string } = (() => {
-    if (total <= 0) return { node: '暂无结果', tone: 'muted' }
-    if (diagnostic > 0) {
-      return {
-        node: (
-          <>
-            {`${Math.max(0, total - diagnostic)} 份可对比 · `}
-            <span className="gs-side__step-sub--warn">{`${diagnostic} 份仅供诊断`}</span>
-          </>
-        ),
-        tone: 'plain',
-      }
-    }
-    return { node: `${Math.max(0, total - diagnostic)} 份可对比`, tone: 'plain' }
-  })()
-
-  const steps: {
-    num: number
-    title: string
-    to: string
-    match: string[]
-    sub: React.ReactNode
-    subTone: string
-    done: boolean
-  }[] = [
-    {
-      num: 1,
-      title: '情景设定',
-      to: '/scenario',
-      match: ['/scenario', '/model-config', '/policy'],
-      sub: step1Sub,
-      subTone: 'plain',
-      done: hasProfile,
-    },
-    {
-      num: 2,
-      title: '参数与数据',
-      to: '/parameters',
-      match: ['/parameters', '/parameter-table', '/data', '/xml'],
-      sub: step2Sub,
-      subTone: 'plain',
-      done: false,
-    },
-    {
-      num: 3,
-      title: '检查与运行',
-      to: '/runs',
-      match: ['/runs'],
-      sub: step3.node,
-      subTone: step3.tone,
-      done: latestRun?.status === 'success' && status.pendingChanges === 0,
-    },
-    {
-      num: 4,
-      title: '结果与对比',
-      to: '/results',
-      match: ['/results', '/compare'],
-      sub: step4.node,
-      subTone: step4.tone,
-      done: total > 0,
-    },
-  ]
+  // 四步状态行：与总览页共用同一份口径
+  const steps = useMemo(() => describeWorkflowSteps(status), [status])
 
   // 底部运行中卡片
   const activeJobRun = useMemo(() => {
     if (!status.activeJob) return undefined
     const pid = (status.activeJob as any).profile_id || activeId
-    return (status.runs as RunWithProgress[]).find(
-      (r) => r.status === 'running' && (!pid || r.profile_id === pid),
-    )
+    return status.runs.find((r) => r.status === 'running' && (!pid || r.profile_id === pid))
   }, [status.activeJob, status.runs, activeId])
 
   const jobPercent = useMemo(() => {
@@ -162,16 +65,16 @@ export default function Sidebar() {
     return Math.max(0, Math.min(100, Math.round(pct)))
   }, [status.activeJob])
 
-  const completedPeriods = (() => {
-    const value = activeJobRun?.completed_periods
-    if (Array.isArray(value)) return value.length
-    const n = Number(value)
-    return Number.isFinite(n) ? n : 0
-  })()
-  const currentYear = activeJobRun?.current_year
+  const progress = useMemo(() => periodInfo(activeJobRun), [activeJobRun])
+  const completedPeriods = progress.completed ?? 0
+  const currentYear = progress.currentYear
 
   const runSubline =
-    currentYear != null ? `求解 ${currentYear} 年 · 已完成 ${completedPeriods} 期` : `进度 ${jobPercent}%`
+    currentYear != null
+      ? `求解 ${currentYear} 年 · 已完成 ${completedPeriods} 期`
+      : progress.total != null
+        ? `已完成 ${completedPeriods} / ${progress.total} 期`
+        : `进度 ${jobPercent}%`
 
   const profileName = active?.name || activeId
   const profileHint: { text: string; tone: string } = (() => {
@@ -384,15 +287,14 @@ export default function Sidebar() {
             {status.activeJob.status === 'queued' ? '排队中' : '正在运行'}
           </span>
           <span className="gs-side__run-title">{status.activeJob.title || status.activeJob.kind}</span>
-          <span
-            className="gs-side__run-bar"
-            role="progressbar"
-            aria-valuenow={jobPercent}
-            aria-valuemin={0}
-            aria-valuemax={100}
-          >
-            <span className="gs-side__run-bar-fill" style={{ width: `${jobPercent}%` }} />
-          </span>
+          <PeriodProgress
+            completed={progress.completed}
+            total={progress.total}
+            currentYear={progress.currentYear}
+            progress={jobPercent}
+            startYear={progress.years?.[0]}
+            endYear={progress.years && progress.years.length ? progress.years[progress.years.length - 1] : undefined}
+          />
           <span className="gs-side__run-sub">{runSubline}</span>
         </button>
       )}

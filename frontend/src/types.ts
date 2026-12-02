@@ -193,6 +193,13 @@ export interface RunInfo {
   target_outcome?: string
   target_error?: string
   error?: string
+  /** 公历年，仅 running + solve 阶段有效 */
+  current_year?: number | null
+  /** 本轮已求解的模型 period 编号（旧后端可能给数字） */
+  completed_periods?: number[] | number | null
+  /** `period_years[period]` 是该期的公历年 */
+  period_years?: number[]
+  progress_updated_at?: string | null
 }
 
 export interface PreflightFinding {

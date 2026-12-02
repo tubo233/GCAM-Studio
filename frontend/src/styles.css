@@ -921,3 +921,655 @@ body {
   outline: 2px solid var(--gs-accent);
   outline-offset: 1px;
 }
+
+/* ===== 工作台总览（gs- 前缀，颜色只用 --gs-* 变量） ===== */
+:root {
+  /* 主色/运行色底上的文字 */
+  --gs-on-accent: #FFFFFF;
+  --gs-on-run: #FFFFFF;
+}
+
+/* 状态小字的通用色调（侧栏与总览共用） */
+.gs-tone--ok { color: var(--gs-accent-ink); }
+.gs-tone--run { color: var(--gs-run-ink); }
+.gs-tone--warn { color: var(--gs-warn-ink); }
+.gs-tone--err { color: var(--gs-err-ink); }
+.gs-tone--muted { color: var(--gs-muted-ink); }
+
+.gs-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.gs-linkbtn {
+  appearance: none;
+  border: 0;
+  background: none;
+  padding: 0;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--gs-accent-ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.gs-linkbtn:hover { text-decoration: underline; }
+
+.gs-chip--icon {
+  gap: 6px;
+  padding-inline: 10px;
+}
+
+/* 页面骨架 */
+.gs-page {
+  max-width: 1160px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.gs-page__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.gs-page__head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gs-page__eyebrow {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--gs-text-3);
+}
+
+.gs-page__title {
+  margin: 0;
+  font-size: 26px;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--gs-text);
+}
+
+.gs-overview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px;
+  align-items: flex-start;
+}
+
+.gs-overview__main {
+  flex: 999 1 560px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.gs-overview__side {
+  flex: 1 1 300px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* 卡片 */
+.gs-panel {
+  padding: 20px 24px;
+}
+
+.gs-panel--lg {
+  padding: 24px 28px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.gs-panel--side {
+  padding: 20px 22px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gs-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.gs-panel__title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--gs-text);
+}
+
+.gs-panel--clickable {
+  cursor: pointer;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.gs-panel--clickable:hover {
+  border-color: var(--gs-input-border);
+  box-shadow: 0 2px 8px rgba(16, 24, 40, 0.06);
+}
+
+/* 当前情景大卡片 */
+.gs-current__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.gs-current__main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.gs-current__label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--gs-text-3);
+}
+
+.gs-current__name {
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.3;
+  font-weight: 700;
+  color: var(--gs-text);
+}
+
+.gs-current__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gs-current__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.gs-current__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.gs-current__empty-text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--gs-text-2);
+  max-width: 620px;
+}
+
+/* 提示条 */
+.gs-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.gs-banner--warn {
+  background: var(--gs-warn-soft);
+  border-color: var(--gs-warn-border);
+  color: var(--gs-warn-ink);
+}
+
+.gs-banner--ok {
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-ink);
+}
+
+.gs-banner--muted {
+  background: var(--gs-muted-soft);
+  color: var(--gs-muted-ink);
+}
+
+.gs-banner__text {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gs-banner__strong {
+  font-weight: 600;
+}
+
+/* 四步流程进度 */
+.gs-flow {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 12px;
+}
+
+.gs-flow__item { display: flex; }
+
+.gs-flow__cell {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--gs-border);
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.gs-flow__cell:hover {
+  border-color: var(--gs-input-border);
+  box-shadow: 0 2px 8px rgba(16, 24, 40, 0.06);
+}
+
+.gs-flow__cell--next {
+  border: 1.5px solid var(--gs-accent);
+  background: var(--gs-accent-soft);
+}
+
+.gs-flow__bar {
+  display: block;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--gs-border);
+  overflow: hidden;
+}
+
+.gs-flow__bar--next { background: var(--gs-on-accent); }
+
+.gs-flow__bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--gs-accent);
+}
+
+.gs-flow__row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gs-flow__num {
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.gs-flow__num--done {
+  border-color: transparent;
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-ink);
+}
+
+.gs-flow__num--next {
+  border-color: transparent;
+  background: var(--gs-accent);
+  color: var(--gs-on-accent);
+}
+
+.gs-flow__title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.gs-flow__cell--next .gs-flow__title { color: var(--gs-accent-ink); }
+
+.gs-flow__tag {
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 0 7px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.gs-flow__tag--optional {
+  color: var(--gs-text-3);
+  border: 1px solid var(--gs-border);
+}
+
+.gs-flow__tag--next {
+  color: var(--gs-on-accent);
+  background: var(--gs-accent);
+}
+
+.gs-flow__sub {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--gs-text-3);
+}
+
+/* 简单表格（设计稿 .tbl） */
+.gs-tbl-wrap { overflow-x: auto; }
+
+.gs-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.gs-tbl th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--gs-text-3);
+  font-size: 12px;
+  padding: 0 14px 10px;
+  border-bottom: 1px solid var(--gs-border);
+  white-space: nowrap;
+}
+
+.gs-tbl td {
+  padding: 13px 14px;
+  border-bottom: 1px solid var(--gs-divider);
+  white-space: nowrap;
+  color: var(--gs-text);
+  vertical-align: middle;
+}
+
+.gs-tbl tr:last-child td { border-bottom: 0; }
+
+.gs-tbl th:first-child,
+.gs-tbl td:first-child { padding-left: 0; }
+
+.gs-tbl th:last-child,
+.gs-tbl td:last-child {
+  padding-right: 0;
+  text-align: right;
+}
+
+.gs-tbl__muted { color: var(--gs-text-3); }
+
+/* 情景库小卡片 */
+.gs-lib {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+}
+
+.gs-lib__card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--gs-border);
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.gs-lib__card:hover {
+  border-color: var(--gs-input-border);
+  box-shadow: 0 2px 8px rgba(16, 24, 40, 0.06);
+}
+
+.gs-lib__card--active {
+  border: 1.5px solid var(--gs-accent);
+}
+
+.gs-lib__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gs-lib__name {
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-lib__meta {
+  font-size: 12.5px;
+  color: var(--gs-text-3);
+}
+
+/* 正在运行卡片 */
+.gs-live {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gs-live__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gs-live__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--gs-run-ink);
+}
+
+.gs-live__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--gs-run);
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.16);
+  flex: none;
+}
+
+.gs-live__elapsed {
+  font-size: 12.5px;
+  color: var(--gs-text-3);
+}
+
+.gs-live__headline {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.gs-live__name {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-live__stop {
+  font-size: 12.5px;
+  color: var(--gs-text-3);
+}
+
+.gs-live__stats {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gs-live__big {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.gs-live__big-sub {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--gs-text-3);
+}
+
+.gs-live__year {
+  font-size: 12.5px;
+  color: var(--gs-text-2);
+}
+
+/* 分期进度条（PeriodProgress） */
+.gs-periods {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gs-periods__cells {
+  display: flex;
+  gap: 3px;
+}
+
+.gs-periods__cell {
+  flex: 1 1 0;
+  height: 8px;
+  border-radius: 3px;
+  background: var(--gs-border);
+}
+
+.gs-periods__cell--done { background: var(--gs-accent); }
+.gs-periods__cell--run { background: var(--gs-run); }
+
+.gs-periods__scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+}
+
+.gs-periods__bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--gs-border);
+  overflow: hidden;
+}
+
+.gs-periods__bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--gs-run);
+}
+
+/* 运行环境列表 */
+.gs-env {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  font-size: 13px;
+}
+
+.gs-env__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gs-env__name {
+  flex: 1;
+  min-width: 0;
+  color: var(--gs-text);
+}
+
+.gs-env__state {
+  color: var(--gs-text-3);
+  white-space: nowrap;
+}
+
+.gs-env__state--err { color: var(--gs-err-ink); }
+
+.gs-env__icon {
+  flex: none;
+  display: flex;
+}
+
+.gs-env__path {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+  word-break: break-all;
+  padding-top: 10px;
+  border-top: 1px solid var(--gs-divider);
+}
+
+/* ---- T4 设计稿对齐修正（Main.dc.html） ---- */
+.gs-current__chips .gs-chip {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  gap: 6px;
+}
+.gs-current__chips .gs-chip:not(.gs-chip--ok) {
+  background: var(--gs-muted-soft);
+  color: var(--gs-text-2);
+}
+.gs-lib__card > .gs-status {
+  align-self: flex-start;
+  justify-content: flex-start;
+}
+.gs-lib__current {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--gs-accent-ink);
+  background: var(--gs-accent-soft);
+}
