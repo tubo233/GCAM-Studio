@@ -1,8 +1,6 @@
 import React, { useState } from 'react'
-import { Alert, Button, Space, Tag, Typography, Upload, message } from 'antd'
-import { InboxOutlined, UploadOutlined } from '@ant-design/icons'
-
-const { Text } = Typography
+import { Upload, message } from 'antd'
+import { InboxOutlined } from '@ant-design/icons'
 
 const ACCEPT = '.xlsx,.xlsm,.xls,.csv,.tsv,.docx,.pdf,.txt,.md'
 
@@ -57,37 +55,24 @@ export default function AssetDropzone({
   }
 
   return (
-    <div>
-      <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>{title}</div>
+    <div className="gs-agent-drop">
+      <div className="gs-agent-drop__title">{title}</div>
       <Upload.Dragger
         accept={ACCEPT}
         multiple={false}
         showUploadList={false}
         disabled={disabled || busy}
         customRequest={upload}
-        style={{ padding: '10px 0', background: '#fafbfc' }}
       >
-        <p style={{ margin: 0 }}>
-          <InboxOutlined style={{ fontSize: 26, color: '#1677ff' }} />
+        <p className="gs-agent-drop__icon"><InboxOutlined /></p>
+        <p className="gs-agent-drop__text">
+          将文件拖到此处，或 <span className="gs-agent-drop__link">点击选择</span>
+          {busy ? '（上传中…）' : ''}
         </p>
-        <p style={{ margin: '6px 0 2px', fontSize: 13 }}>
-          将文件拖到此处，或 <a>点击选择</a>
-        </p>
-        <p style={{ margin: 0, fontSize: 12, color: '#8c8c8c' }}>
-          支持 Excel / Word / CSV / PDF / TXT，单个文件不超过 20 MB
-        </p>
+        <p className="gs-agent-drop__hint">支持 Excel / Word / CSV / PDF / TXT，单个文件不超过 20 MB</p>
       </Upload.Dragger>
-      <div style={{ fontSize: 12, color: '#595959', marginTop: 8, lineHeight: 1.7 }}>
-        {description}
-      </div>
-      {hint && (
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginTop: 8, fontSize: 12 }}
-          message={<Text style={{ fontSize: 12 }}>{hint}</Text>}
-        />
-      )}
+      <div className="gs-agent-drop__desc">{description}</div>
+      {hint && <div className="gs-agent-drop__tip">{hint}</div>}
     </div>
   )
 }

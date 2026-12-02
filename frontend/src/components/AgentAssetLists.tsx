@@ -1,8 +1,6 @@
 import React from 'react'
-import { Button, Empty, Space, Switch, Tag, Tooltip, Typography } from 'antd'
+import { Tooltip } from 'antd'
 import { DeleteOutlined } from '@ant-design/icons'
-
-const { Text } = Typography
 
 export type CorrectionItem = {
   id: string
@@ -15,6 +13,33 @@ export type CorrectionItem = {
   coverage?: { years?: number[]; regions?: string[]; metrics?: string[]; metric_count?: number }
 }
 
+function DeleteButton({ label, disabled, onClick }: { label: string; disabled?: boolean; onClick: () => void }) {
+  return (
+    <Tooltip title={label}>
+      <button
+        type="button"
+        className="gs-agent__del"
+        aria-label={label}
+        disabled={disabled}
+        onClick={onClick}
+      >
+        <DeleteOutlined />
+      </button>
+    </Tooltip>
+  )
+}
+
+function coverageText(item: CorrectionItem): string {
+  const cov = item.coverage || {}
+  const years = cov.years || []
+  const regions = cov.regions || []
+  const parts: string[] = []
+  if (regions.length) parts.push(`${regions.length} 省`)
+  if (years.length) parts.push(years.length > 1 ? `${years[0]}–${years[years.length - 1]}` : String(years[0]))
+  if (!parts.length && item.rows) parts.push(`${item.rows} 条`)
+  return parts.join(' · ') || item.source_file
+}
+
 export function CorrectionList({
   items, onToggle, onDelete, busy,
 }: {
@@ -24,62 +49,32 @@ export function CorrectionList({
   busy?: boolean
 }) {
   if (!items.length) {
-    return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="尚未上传校正数据" />
+    return <span className="gs-agent__libempty">尚未上传校正数据</span>
   }
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      {items.map((item) => {
-        const cov = item.coverage || {}
-        const years = cov.years || []
-        const regions = cov.regions || []
-        return (
-          <div
-            key={item.id}
-            style={{
-              border: '1px solid #f0f0f0', borderRadius: 6, padding: '8px 10px',
-              background: item.enabled ? '#fff' : '#fafafa', opacity: item.enabled ? 1 : 0.65,
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <div style={{ minWidth: 0 }}>
-                <Text strong style={{ fontSize: 13 }}>{item.name}</Text>
-                <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 2, wordBreak: 'break-all' }}>
-                  {item.source_file} · {item.rows} 条
-                  {years.length ? ` · ${years[0]}–${years[years.length - 1]} 年` : ''}
-                  {regions.length ? ` · ${regions.slice(0, 4).join('、')}` : ''}
-                </div>
-              </div>
-              <Space size={4}>
-                <Tooltip title={item.enabled ? '停用后不参与校正' : '启用后参与校正'}>
-                  <Switch
-                    size="small"
-                    checked={item.enabled}
-                    disabled={busy}
-                    onChange={(checked) => onToggle(item.id, checked)}
-                  />
-                </Tooltip>
-                <Button
-                  size="small"
-                  type="text"
-                  danger
-                  icon={<DeleteOutlined />}
-                  disabled={busy}
-                  onClick={() => onDelete(item.id)}
-                />
-              </Space>
-            </div>
-            {(item.notes || []).length > 0 && (
-              <div style={{ marginTop: 4 }}>
-                {(item.notes || []).map((note, i) => (
-                  <Tag key={i} color="blue" style={{ fontSize: 11, marginInlineEnd: 4 }}>
-                    {note}
-                  </Tag>
-                ))}
-              </div>
-            )}
-          </div>
-        )
-      })}
+    <div className="gs-agent__liblist">
+      {items.map((item) => (
+        <div key={item.id} className={`gs-agent__libitem${item.enabled ? '' : ' is-off'}`}>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={item.enabled}
+            aria-label={`${item.enabled ? '停用' : '启用'} ${item.name}`}
+            className="gs-agent-switch"
+            disabled={busy}
+            onClick={() => onToggle(item.id, !item.enabled)}
+          />
+          <span className="gs-agent__libtext">
+            <span className="gs-agent__libname" title={item.name}>{item.name}</span>
+            <span className="gs-agent__libsub">{item.enabled ? coverageText(item) : '已停用'}</span>
+          </span>
+          <DeleteButton
+            label={`删除 ${item.name}`}
+            disabled={busy}
+            onClick={() => onDelete(item.id)}
+          />
+        </div>
+      ))}
     </div>
   )
 }
@@ -94,58 +89,59 @@ export type TemplateItem = {
   columns?: string[]
 }
 
+function DocIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="gs-agent__docicon"
+    >
+      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+    </svg>
+  )
+}
+
 export function TemplateList({
-  items, onDelete, busy,
+  items, onDelete, busy, activeId,
 }: {
   items: TemplateItem[]
   onDelete: (id: string) => void
   busy?: boolean
+  activeId?: string
 }) {
   if (!items.length) {
-    return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="尚未上传输出模版" />
+    return <span className="gs-agent__libempty">尚未上传报告模板</span>
   }
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      {items.map((item) => (
-        <div
-          key={item.id}
-          style={{ border: '1px solid #f0f0f0', borderRadius: 6, padding: '8px 10px', background: '#fff' }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <div style={{ minWidth: 0 }}>
-              <Text strong style={{ fontSize: 13 }}>{item.name}</Text>
-              <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 2, wordBreak: 'break-all' }}>
-                {item.source_file}
-              </div>
-            </div>
-            <Button
-              size="small"
-              type="text"
-              danger
-              icon={<DeleteOutlined />}
+    <div className="gs-agent__liblist">
+      {items.map((item) => {
+        const active = activeId === item.id
+        return (
+          <div
+            key={item.id}
+            className={`gs-agent__libitem gs-agent__libitem--template${active ? ' is-active' : ''}`}
+          >
+            <DocIcon />
+            <span className="gs-agent__libtext">
+              <span className="gs-agent__libname" title={item.name}>{item.name}</span>
+            </span>
+            {active && <span className="gs-agent__using">使用中</span>}
+            <DeleteButton
+              label={`删除 ${item.name}`}
               disabled={busy}
               onClick={() => onDelete(item.id)}
             />
           </div>
-          <div style={{ marginTop: 4 }}>
-            {(item.modes || ['reference']).map((mode) => (
-              <Tag key={mode} color={mode === 'fill' ? 'purple' : 'cyan'} style={{ fontSize: 11, marginInlineEnd: 4 }}>
-                {mode === 'fill' ? '可填充' : '可参考'}
-              </Tag>
-            ))}
-          </div>
-          {(item.sections || []).length > 0 && (
-            <div style={{ fontSize: 11, color: '#595959', marginTop: 4 }}>
-              章节：{(item.sections || []).slice(0, 4).join(' / ')}
-            </div>
-          )}
-          {(item.columns || []).length > 0 && (
-            <div style={{ fontSize: 11, color: '#595959', marginTop: 2, wordBreak: 'break-all' }}>
-              表格列：{(item.columns || []).slice(0, 8).join('、')}
-            </div>
-          )}
-        </div>
-      ))}
+        )
+      })}
     </div>
   )
 }
