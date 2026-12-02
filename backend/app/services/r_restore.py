@@ -163,6 +163,34 @@ def r_home_for_script(rscript: Path) -> Path:
     return rscript.parents[2] if rscript.parent.name.lower() == "x64" else rscript.parent.parent
 
 
+def select_r_library(settings: Any, *, home: Path | None = None) -> tuple[Path, bool]:
+    """Return (effective library, restored_selected) for the explicitly configured Rscript."""
+    rscript_text = _config.normalize_rscript_path(getattr(settings, "rscript", ""))
+    if rscript_text:
+        try:
+            restored = r_library_dir(Path(rscript_text), home=home)
+            if storage_safety.check_ancestors_no_reparse(restored)[0] and restored.is_dir():
+                return restored, True
+        except (OSError, IndexError):
+            pass
+    base_home = Path(home) if home is not None else _config.HOME
+    return base_home / "runtime" / "r-lib", False
+
+
+def r_library_env(
+    settings: Any,
+    env: dict[str, str] | None = None,
+    *,
+    home: Path | None = None,
+) -> tuple[dict[str, str], Path, bool]:
+    """Return (child env, effective library, restored_selected), leaving env intact on legacy fallback."""
+    child_env = dict(env) if env is not None else _config.env_for_tools(settings)
+    library, restored = select_r_library(settings, home=home)
+    if restored:
+        child_env.update(R_LIBS=str(library), R_LIBS_USER=str(library), R_LIBS_SITE="")
+    return child_env, library, restored
+
+
 def _require_clean_path(path: Path) -> None:
     if not storage_safety.check_ancestors_no_reparse(path)[0]:
         raise DownloadError(400, "invalid_target", "目标目录包含链接或重解析点，无法安全安装。")

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import config as _config
+from . import r_restore
 from .runtime_probe import (
     lockfile_signature,
     probe_java_candidate,
@@ -49,15 +50,17 @@ def _file_stat_key(path: Path | None) -> tuple[Any, ...]:
 
 def _cache_key(settings: _config.AppSettings, paths: _config.Paths) -> tuple[Any, ...]:
     java_layout = _config.resolve_java_layout(settings.java)
-    rscript_text = _config.strip_tool_path(settings.rscript)
+    rscript_text = _config.normalize_rscript_path(settings.rscript)
     rscript_path = Path(rscript_text) if rscript_text else None
     gcam_root = _active_gcam_root(settings, paths)
+    r_library, _restored = r_restore.select_r_library(settings)
     return (
         str(settings.java),
         _file_stat_key(java_layout["executable"]),
         _file_stat_key(java_layout["jvm_dll"]),
         str(settings.rscript),
         _file_stat_key(rscript_path),
+        _file_stat_key(r_library),
         _file_stat_key(paths.r_lib),
         str(settings.gcam_root),
         str(gcam_root) if gcam_root is not None else "",
@@ -91,7 +94,7 @@ def _tool_checks(*, force: bool = False) -> dict[str, Any]:
         "r_version_status": "unknown",
     }
 
-    env = _config.env_for_tools(settings)
+    env, _library, _restored = r_restore.r_library_env(settings)
 
     if _config.strip_tool_path(settings.java):
         java_probe = probe_java_candidate(
