@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import HOME, PATHS, SETTINGS, env_for_tools, require_file
-from . import csv_engine, profiles
+from . import csv_engine, profiles, r_restore, storage_safety
 from .processes import run_streaming
 
 MIRROR_DIRS = ["R", "inst", "data", "exec"]
@@ -178,7 +178,11 @@ def _run_build(
     log("运行 R：" + " ".join(cmd))
     t0 = time.time()
     last_progress = -1
-    returncode = run_streaming(cmd, cwd=build_dir, env=env_for_tools(SETTINGS),
+    env = env_for_tools(SETTINGS)
+    restored_library = r_restore.r_library_dir(Path(SETTINGS.rscript))
+    if storage_safety.check_ancestors_no_reparse(restored_library)[0] and restored_library.is_dir():
+        env.update(R_LIBS=str(restored_library), R_LIBS_USER=str(restored_library), R_LIBS_SITE="")
+    returncode = run_streaming(cmd, cwd=build_dir, env=env,
                                log_path=log_file, log_fn=log, process_cb=process_cb, timeout=timeout)
     elapsed = time.time() - t0
     if returncode != 0:

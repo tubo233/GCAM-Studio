@@ -1101,28 +1101,41 @@ def api_run_query(run_id: str, body: dict[str, Any] = Body(...)) -> dict[str, An
 
 
 # --------------------------------------------------------------------------- jobs
+from . import env_download_api
+
+env_download_api.register_env_download_routes(app, _require_local)
+
+
 @app.get("/api/jobs")
-def api_jobs() -> dict[str, Any]:
-    return _ok(jobs.MANAGER.list())
+def api_jobs(request: Request = None) -> dict[str, Any]:
+    return _ok(env_download_api.serialize_job_list(is_local=env_download_api.is_local_request(request)))
 
 
 @app.get("/api/jobs/{job_id}")
-def api_job(job_id: str, include_logs: bool = True) -> dict[str, Any]:
+def api_job(job_id: str, include_logs: bool = True, request: Request = None) -> dict[str, Any]:
     job = jobs.MANAGER.get(job_id)
     if not job:
         raise HTTPException(404, "任务不存在")
-    return _ok(job.to_dict(include_logs=include_logs))
+    return _ok(env_download_api.serialize_job(
+        job, is_local=env_download_api.is_local_request(request), include_logs=include_logs,
+    ))
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-def api_job_cancel(job_id: str) -> dict[str, Any]:
-    return _ok({"cancelled": jobs.MANAGER.cancel(job_id)})
+def api_job_cancel(job_id: str, request: Request = None) -> dict[str, Any]:
+    return _ok(env_download_api.cancel_job_with_guard(job_id, request, _require_local))
 
 
 @app.get("/api/jobs/{job_id}/events")
 async def api_job_events(job_id: str, request: Request, after: int = -1):
+    try:
+        last_event_id = int(request.headers.get("last-event-id", "-1"))
+    except ValueError:
+        last_event_id = -1
+    is_local = env_download_api.is_local_request(request)
+
     async def gen():
-        idx = max(after + 1, int(request.headers.get("last-event-id", "-1")) + 1)
+        idx = max(after + 1, last_event_id + 1, 0)
         while True:
             if await request.is_disconnected():
                 break
@@ -1131,14 +1144,15 @@ async def api_job_events(job_id: str, request: Request, after: int = -1):
                 yield "event: error\ndata: not found\n\n"
                 break
             idx, chunk = job.logs_since(idx)
+            snapshot = env_download_api.serialize_job(job, is_local=is_local)
             for line in chunk:
-                event_id = idx
+                data = {"line": env_download_api.sanitize_sse_line(line, job=job, is_local=is_local),
+                        "status": snapshot["status"], "progress": snapshot["progress"]}
+                yield f"id: {idx}\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n"
                 idx += 1
-                yield f"id: {event_id}\ndata: " + json.dumps({"line": line, "status": job.status, "progress": job.progress}, ensure_ascii=False) + "\n\n"
-            if job.status in ("success", "failed", "cancelled"):
-                if idx >= job.log_offset + len(job.logs):
-                    yield "event: done\ndata: " + json.dumps(job.to_dict(), ensure_ascii=False) + "\n\n"
-                    break
+            if snapshot["status"] in ("success", "failed", "cancelled") and idx >= snapshot["log_count"]:
+                yield "event: done\ndata: " + json.dumps(snapshot, ensure_ascii=False) + "\n\n"
+                break
             await asyncio.sleep(0.4)
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
