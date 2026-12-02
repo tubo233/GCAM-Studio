@@ -1,10 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, Button, Card, Modal, Radio, Select, Space, Tag, Typography, message } from 'antd'
+import { Alert, Button, Modal, Select, message } from 'antd'
 import { apiPost, apiPut } from '../api'
 import { changed } from './InputChanges'
 import type { ProvincialCoverage } from '../types'
-
-const { Text } = Typography
 
 const EMPTY_COUNTS = { expected: 0, direct: 0, indirect: 0, covered: 0, missing: 0, uncertain: 0 }
 
@@ -13,6 +11,14 @@ function detailText(error: any, fallback: string) {
   if (typeof detail === 'string') return detail
   if (detail?.message) return String(detail.message)
   return error?.message || fallback
+}
+
+function showError(error: any, fallback: string) {
+  if (error?.response?.data?.code === 'busy') {
+    message.warning(error.response?.data?.detail || '系统正忙，请稍后再试')
+    return
+  }
+  message.error(detailText(error, fallback))
 }
 
 export default function ProvincialCoveragePanel({
@@ -64,7 +70,7 @@ export default function ProvincialCoveragePanel({
       }
       return result
     } catch (error: any) {
-      message.error(detailText(error, '省级覆盖检查失败'))
+      showError(error, '省级覆盖检查失败')
       return null
     } finally {
       setLoading(false)
@@ -91,6 +97,12 @@ export default function ProvincialCoveragePanel({
   const missing = active?.missing || []
   const unknown = active?.unknown || []
   const sourceLabel = preview?.source?.label || coverage.source?.label || ''
+  const sourceName = sourceLabel ? sourceLabel.split(/[\\/]/).pop() : ''
+  const market = active?.scope?.market || 'CO2_LTG'
+  const covered = counts.covered || counts.direct + counts.indirect
+  const expected = counts.expected || active?.province_count || coverage.province_count || 0
+  const total = expected || counts.direct + counts.indirect + counts.uncertain + counts.missing
+  const pct = (value: number) => (total > 0 ? `${(value / total) * 100}%` : '0%')
 
   const changeMode = async (value: 'custom' | 'national_uniform') => {
     touched.current = true
@@ -105,7 +117,7 @@ export default function ProvincialCoveragePanel({
       changed()
       await loadPreview(value, startYear)
     } catch (error: any) {
-      message.error(detailText(error, '保存省级覆盖模式失败'))
+      showError(error, '保存省级覆盖模式失败')
     }
   }
 
@@ -122,7 +134,7 @@ export default function ProvincialCoveragePanel({
       changed()
       await loadPreview(mode, value)
     } catch (error: any) {
-      message.error(detailText(error, '保存起始年失败'))
+      showError(error, '保存起始年失败')
     }
   }
 
@@ -163,98 +175,170 @@ export default function ProvincialCoveragePanel({
         setModalOpen(false)
       }
     } catch (error: any) {
-      message.error(detailText(error, '加入当前情景失败'))
+      showError(error, '加入当前情景失败')
     } finally {
       setApplying(false)
     }
   }
 
   return (
-    <Card
-      size="small"
-      title={
-        <Space wrap>
-          <span>政策覆盖范围（省级 CO2 连接）</span>
-          <Tag color="gold">实验候选</Tag>
-          <Tag>{mode === 'national_uniform' ? '缺失将阻止运行' : '仅提醒'}</Tag>
-        </Space>
-      }
-      extra={<Text type="secondary" style={{ fontSize: 12 }}>仅静态 XML 检查 · 不验证减排效果</Text>}
-    >
-      <Space direction="vertical" size={10} style={{ width: '100%' }}>
-        <Alert
-          type="info"
-          showIcon
-          message="依据本次生效文件逐省检查 CO2 → CO2_LTG 连接；已确认/预期/缺失/未知只说明静态政策连接，不代表模型实际价格传导或减排效果。"
-        />
-        <Space wrap size={[8, 6]}>
-          <Tag color="green">已确认 {counts.direct}</Tag>
-          <Tag color="cyan">预期 {counts.indirect}</Tag>
-          <Tag color="red">缺失 {counts.missing}</Tag>
-          <Tag color="orange">未知 {counts.uncertain}</Tag>
-          <Tag>共 {preview?.province_count ?? coverage.province_count ?? counts.expected} 个省级地区</Tag>
-          <Tag color="blue">{targetYear} 年起</Tag>
-        </Space>
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          适用范围：{sourceLabel ? `${sourceLabel.split(/[\\/]/).pop()} · ` : ''}
-          中国省级地区 · 目标市场 CO2_LTG · {targetYear} 年。
-          {locked ? ` 目标文件/标准连接只支持 ${options[0]} 起，其他起始年已禁用生成。` : ''}
-        </Text>
-        <Space wrap align="center">
-          <Text strong>研究假设模式：</Text>
-          <Radio.Group value={mode} onChange={(event) => void changeMode(event.target.value)}>
-            <Radio.Button value="custom">自定义 / 试点（仅提醒）</Radio.Button>
-            <Radio.Button value="national_uniform">全国统一省级能源CO2碳价</Radio.Button>
-          </Radio.Group>
-          <Text strong>起始年：</Text>
+    <section className="gs-card gs-sec gs-sec--cov" aria-labelledby="cov-title">
+      <div className="gs-cov__head">
+        <div className="gs-sec__head" style={{ flex: '1 1 320px' }}>
+          <div className="gs-sec__title-row">
+            <h2 id="cov-title" className="gs-section-title gs-sec__title">
+              省级碳价连接
+            </h2>
+            <span className="gs-cov__exp">实验</span>
+          </div>
+          <p className="gs-sec__desc">
+            「全国固定碳价」启用后检查：{expected} 个省的能源 CO₂ 是否都连到了碳市场{' '}
+            <span className="gs-mono">{market}</span>。
+          </p>
+        </div>
+        <span role="group" aria-label="连接方式" className="gs-cov__mode">
+          <button
+            type="button"
+            aria-pressed={mode === 'custom'}
+            onClick={() => void changeMode('custom')}
+          >
+            自定义 / 试点
+          </button>
+          <button
+            type="button"
+            aria-pressed={mode === 'national_uniform'}
+            onClick={() => void changeMode('national_uniform')}
+          >
+            全国统一碳价
+          </button>
+        </span>
+      </div>
+
+      <div className="gs-cov__summary">
+        <div className="gs-cov__numbers">
+          <span className="gs-cov__num">
+            <strong className="gs-num">{covered}</strong>
+            <span className="gs-cov__sub"> / {expected} 省已覆盖</span>
+          </span>
+          <span className="gs-cov__year">
+            目标年 <span className="gs-num">{targetYear}</span>
+          </span>
+        </div>
+        <span role="img" className="gs-cov__bar" aria-label={`直接连接 ${counts.direct} 省，间接 ${counts.indirect} 省，不确定 ${counts.uncertain} 省，缺失 ${counts.missing} 省`}>
+          {counts.direct > 0 && <span className="gs-cov__seg--direct" style={{ width: pct(counts.direct) }} />}
+          {counts.indirect > 0 && <span className="gs-cov__seg--indirect" style={{ width: pct(counts.indirect) }} />}
+          {counts.uncertain > 0 && <span className="gs-cov__seg--uncertain" style={{ width: pct(counts.uncertain) }} />}
+          {counts.missing > 0 && <span className="gs-cov__seg--missing" style={{ width: pct(counts.missing) }} />}
+        </span>
+        <span className="gs-cov__legend">
+          <span>
+            <span className="gs-cov__swatch gs-cov__seg--direct" />
+            直接 <span className="gs-num">{counts.direct}</span>
+          </span>
+          <span>
+            <span className="gs-cov__swatch gs-cov__seg--indirect" />
+            间接 <span className="gs-num">{counts.indirect}</span>
+          </span>
+          <span className="gs-cov__legend-item">
+            <span className="gs-cov__swatch gs-cov__seg--uncertain" />
+            不确定 <span className="gs-num">{counts.uncertain}</span>
+          </span>
+          <span className="gs-cov__legend-item--warn">
+            <span className="gs-cov__swatch gs-cov__seg--missing" />
+            缺失 <span className="gs-num">{counts.missing}</span>
+          </span>
+        </span>
+      </div>
+
+      {mode === 'custom' ? (
+        missing.length > 0 ? (
+          <div className="gs-cov__note gs-cov__note--warn">
+            <span className="gs-cov__note-title">以下省份未连接（试点模式只提醒）：</span>
+            {missing.map((province) => (
+              <span className="gs-cov__tag gs-cov__tag--err" key={province}>
+                {province}
+              </span>
+            ))}
+          </div>
+        ) : (
+          <div className="gs-cov__note gs-cov__note--warn">
+            <span className="gs-cov__note-title">
+              当前为自定义 / 试点模式：省级缺失只提醒、不强制 31 省，也不会阻止 /run。
+            </span>
+          </div>
+        )
+      ) : missing.length > 0 ? (
+        <div className="gs-cov__note gs-cov__note--err">
+          <span className="gs-cov__note-title">
+            全国统一碳价要求全部覆盖，以下省份未连接，会阻止运行：
+          </span>
+          {missing.map((province) => (
+            <span className="gs-cov__tag gs-cov__tag--err" key={province}>
+              {province}
+            </span>
+          ))}
+        </div>
+      ) : (
+        <div className="gs-cov__note gs-cov__note--ok">
+          <span className="gs-cov__note-title">全国统一省级能源CO2碳价模式：当前没有已确认缺失的省级地区。</span>
+        </div>
+      )}
+
+      {unknown.length > 0 && (
+        <div className="gs-cov__note gs-cov__note--warn">
+          <span className="gs-cov__note-title">
+            以下地区无法确认（未知不等同于缺失，不会阻止运行）：
+          </span>
+          {unknown.map((province) => (
+            <span className="gs-cov__tag gs-cov__tag--warn" key={province}>
+              {province} · 不确定
+            </span>
+          ))}
+        </div>
+      )}
+
+      {stale && (
+        <div className="gs-cov__note gs-cov__note--warn">
+          <span className="gs-cov__note-title">
+            配置已更改，下面的覆盖结果来自上一次检查。点击「重新检查」后再预览或加入。
+          </span>
+        </div>
+      )}
+
+      <div className="gs-cov__bottom">
+        <div className="gs-cov__field">
+          <label htmlFor="cov-start" className="gs-field__label">
+            起征年份
+          </label>
           <Select
-            style={{ width: 120 }}
+            id="cov-start"
+            style={{ width: 120, height: 40 }}
             value={startYear || targetYear}
             disabled={locked || loading}
             onChange={(value) => void changeYear(value)}
             options={options.map((year) => ({ value: year, label: `${year} 年起` }))}
           />
-        </Space>
-        {mode === 'custom' ? (
-          <Alert
-            type="warning"
-            showIcon
-            message="当前为自定义 / 试点模式：省级缺失只提醒、不强制 31 省，也不会阻止 /run。若研究假设是全国统一省级能源碳价，请明确切换模式并生成连接。"
-          />
-        ) : (
-          <Alert
-            type={missing.length ? 'error' : 'success'}
-            showIcon
-            message={
-              missing.length
-                ? `已明确选择全国统一省级能源CO2碳价：${missing.length} 个已确认缺失地区将阻止保存配置和 /run，直到加入省级连接或改回提醒模式。`
-                : '全国统一省级能源CO2碳价模式：当前没有已确认缺失的省级地区。'
-            }
-          />
-        )}
-        {unknown.length > 0 && (
-          <Alert
-            type="warning"
-            showIcon
-            message={`${unknown.length} 个地区无法确认（未知不等同于缺失，不会阻止运行）：${unknown.slice(0, 12).join('、')}${unknown.length > 12 ? '…' : ''}`}
-          />
-        )}
-        {stale && (
-          <Alert
-            type="warning"
-            showIcon
-            message="配置已更改，下面的覆盖结果来自上一次检查。点击“重新检查”后再预览或加入。"
-          />
-        )}
-        <Space wrap>
-          <Button loading={loading} onClick={() => void loadPreview(mode, startYear)}>
-            重新检查
-          </Button>
-          <Button type="primary" loading={loading} onClick={() => void openPreview()}>
-            预览 {targetYear} 省级连接
-          </Button>
-        </Space>
-      </Space>
+        </div>
+        <span className="gs-cov__source">
+          来源：<span className="gs-mono">{sourceName || '当前有效配置'}</span> · 只做静态检查，不校验经济合理性
+          {locked ? ` · 目标文件/标准连接只支持 ${options[0]} 起` : ''}
+        </span>
+        <Button
+          style={{ height: 40, borderRadius: 10, fontSize: 13.5, fontWeight: 500 }}
+          loading={loading}
+          onClick={() => void loadPreview(mode, startYear)}
+        >
+          重新检查
+        </Button>
+        <Button
+          type="primary"
+          style={{ height: 40, borderRadius: 10, fontSize: 13.5, fontWeight: 600 }}
+          loading={loading}
+          onClick={() => void openPreview()}
+        >
+          预览省级连接 XML
+        </Button>
+      </div>
 
       <Modal
         open={modalOpen}
@@ -274,34 +358,21 @@ export default function ProvincialCoveragePanel({
           </Button>,
         ]}
       >
-        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+        <div className="gs-cov__modal">
           <Alert
             type="warning"
             showIcon
             message="实验候选：不会自动应用，也不修改 GCAM 安装目录；加入后仅写当前 Profile 的覆盖文件。省级连接尚未经真实 GCAM 运行验证，不声称减排效果成立。"
           />
-          <Space wrap>
-            <Tag color="green">已确认 {counts.direct}</Tag>
-            <Tag color="cyan">预期 {counts.indirect}</Tag>
-            <Tag color="red">缺失 {counts.missing}</Tag>
-            <Tag color="orange">未知 {counts.uncertain}</Tag>
-            <Tag>{preview?.preview_filename || `${targetYear} 省级连接`}</Tag>
-          </Space>
+          <span className="gs-cov__legend">
+            <span className="gs-cov__legend-item--ok">已确认 {counts.direct}</span>
+            <span className="gs-cov__legend-item--warn">预期 {counts.indirect}</span>
+            <span className="gs-cov__legend-item--err">缺失 {counts.missing}</span>
+            <span className="gs-cov__legend-item--warn">未知 {counts.uncertain}</span>
+            <span className="gs-cov__tag">{preview?.preview_filename || `${targetYear} 省级连接`}</span>
+          </span>
           {preview?.preview_xml ? (
-            <pre
-              style={{
-                maxHeight: 380,
-                overflow: 'auto',
-                fontSize: 12,
-                background: '#f8fafc',
-                border: '1px solid #e2e8f0',
-                borderRadius: 6,
-                padding: 12,
-                margin: 0,
-              }}
-            >
-              {preview.preview_xml}
-            </pre>
+            <pre className="gs-cov__pre">{preview.preview_xml}</pre>
           ) : (
             <Alert
               type="success"
@@ -321,8 +392,8 @@ export default function ProvincialCoveragePanel({
               }
             />
           )}
-        </Space>
+        </div>
       </Modal>
-    </Card>
+    </section>
   )
 }

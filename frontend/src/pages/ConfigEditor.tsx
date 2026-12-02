@@ -1,26 +1,38 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, Button, Card, Collapse, Form, Input, Modal, Select, Space, Table, Tabs, Tag, Typography, message } from 'antd'
-import { DeleteOutlined, PlusOutlined, SaveOutlined, UploadOutlined } from '@ant-design/icons'
+import { Alert, Button, Card, Collapse, Drawer, Form, Input, Modal, Select, Space, Table, Typography, message } from 'antd'
+import { ArrowRightOutlined, DeleteOutlined, PlusOutlined, UploadOutlined } from '@ant-design/icons'
 import { apiGet, apiPost, apiPut, http } from '../api'
 import { useNavigate } from 'react-router-dom'
-import InputChanges, { changed } from '../components/InputChanges'
+import InputChanges, { changed, filename } from '../components/InputChanges'
+import PreflightPanel from '../components/PreflightPanel'
 import ScenarioSettings from './ScenarioSettings'
 import { StepHeader } from '../components/WorkflowChrome'
 import { useProfiles } from '../context/ProfileContext'
-import type { XmlItem } from '../types'
+import { useWorkflowStatus } from '../context/WorkflowStatusContext'
+import type { PreflightReport, XmlItem } from '../types'
 
 const { Text } = Typography
+
+/** 统一处理提交失败：后端维护状态下 409/busy 用琥珀提示，其余仍是错误提示。 */
+function showError(error: any, fallback: string) {
+  if (error?.response?.data?.code === 'busy') {
+    message.warning(error.response?.data?.detail || '系统正忙，请稍后再试')
+    return true
+  }
+  message.error(error?.response?.data?.detail || fallback)
+  return false
+}
 
 export default function ConfigEditor() {
   const navigate = useNavigate()
   const { activeId } = useProfiles()
   if (!activeId) {
     return (
-      <div>
+      <div className="gs-page">
         <StepHeader
           step={1}
           title="情景设定"
-          description="选择基础社会经济模板、配置排放政策约束与全球气候目标。"
+          description="选择社会经济路线，启用政策与约束，决定是否搜索全球气候目标。"
         />
         <Alert
           type="warning"
@@ -41,6 +53,7 @@ export default function ConfigEditor() {
 function ProfileConfig({ activeId }: { activeId: string }) {
   const navigate = useNavigate()
   const { active, setActiveId, reload } = useProfiles()
+  const { refresh, inputChanges } = useWorkflowStatus()
   const fileRef = useRef<HTMLInputElement>(null)
   const [error, setError] = useState('')
   const [config, setConfig] = useState<any>(null)
@@ -52,14 +65,23 @@ function ProfileConfig({ activeId }: { activeId: string }) {
 
   const [xmls, setXmls] = useState<XmlItem[]>([])
   const [open, setOpen] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [addKind, setAddKind] = useState('xml')
   const [addPath, setAddPath] = useState('')
   const [addName, setAddName] = useState('')
   const [saving, setSaving] = useState(false)
   const [copyOpen, setCopyOpen] = useState(false)
   const [copyName, setCopyName] = useState('')
+  const [preflight, setPreflight] = useState<PreflightReport | null>(null)
 
   const hasUnsaved = !!(config && savedForm && savedForm !== formSignature(config))
+  const blocking = !!preflight?.blocking
+  const changedPolicies = useMemo(() => {
+    const list = inputChanges?.recorded && Array.isArray(inputChanges.changes) ? inputChanges.changes : []
+    return list
+      .filter((change: any) => /\.xml$/i.test(change.source || ''))
+      .map((change: any) => ({ name: filename(change.source), type: change.type }))
+  }, [inputChanges])
 
   const load = async () => {
     if (!activeId) return
@@ -90,6 +112,7 @@ function ProfileConfig({ activeId }: { activeId: string }) {
           const r = await http.put(`/api/profiles/${activeId}/config/import`, body)
           await load()
           changed()
+          refresh()
           const count = r.data.data.config_repairs
           message.success(
             [
@@ -101,7 +124,7 @@ function ProfileConfig({ activeId }: { activeId: string }) {
               .join('，'),
           )
         } catch (e: any) {
-          message.error(e.response?.data?.detail || '导入失败')
+          showError(e, '导入失败')
           throw e
         }
       },
@@ -122,9 +145,10 @@ function ProfileConfig({ activeId }: { activeId: string }) {
       setConfig(next)
       setSavedForm(formSignature(next))
       changed()
+      refresh()
       return saved
     } catch (e: any) {
-      message.error(e.response?.data?.detail || '保存失败')
+      showError(e, '保存失败')
       return null
     } finally {
       setSaving(false)
@@ -152,7 +176,7 @@ function ProfileConfig({ activeId }: { activeId: string }) {
         const job = await apiPost(`/api/profiles/${activeId}/run`, { config_revision: saved.revision })
         navigate('/runs', { state: { jobId: job.id } })
       } catch (e: any) {
-        message.error(e.response?.data?.detail || '提交运行失败')
+        showError(e, '提交运行失败')
       }
     }
   }
@@ -183,7 +207,7 @@ function ProfileConfig({ activeId }: { activeId: string }) {
       setCopyOpen(false)
       message.success(`已另存并切换到新情景「${name}」`)
     } catch (e: any) {
-      message.error(e.response?.data?.detail || '另存为失败')
+      showError(e, '另存为失败')
     } finally {
       setSaving(false)
     }
@@ -208,256 +232,291 @@ function ProfileConfig({ activeId }: { activeId: string }) {
   }
 
   return (
-    <div>
+    <div className="gs-page">
       <StepHeader
         step={1}
-        title={`情景设定 · ${active?.name || activeId}`}
-        description="选择社会经济模板（SSP）、启用或新建碳税/排放约束，并决定是否开启全球气候目标搜索。"
-        tags={
+        title="情景设定"
+        description="选择社会经济路线，启用政策与约束，决定是否搜索全球气候目标。"
+        extra={
           config ? (
             hasUnsaved ? (
-              <Tag color="orange">有未保存改动</Tag>
+              <span className="gs-savepill gs-savepill--warn">
+                <span className="gs-savepill__dot" />
+                有未保存改动
+              </span>
             ) : (
-              <Tag color="green">配置已保存</Tag>
+              <span className="gs-savepill gs-savepill--ok">
+                <span className="gs-savepill__dot" />
+                已保存
+              </span>
             )
           ) : undefined
         }
-        extra={
-          <>
-            <Button disabled={!config} loading={saving} onClick={openSaveCopy}>
-              另存为新情景
-            </Button>
-            <Button type="primary" icon={<SaveOutlined />} disabled={!config} loading={saving} onClick={() => save(false)}>
-              保存配置
-            </Button>
-            <Button disabled={!config} loading={saving} onClick={() => save(true)}>
-              保存并立即运行
-            </Button>
-          </>
-        }
       />
 
-      {hasUnsaved && (
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 8 }}
-          message="当前页面有尚未保存的配置改动，点击“保存配置”或底部“下一步”时将自动保存并更新对比清单。"
-        />
+      {!config ? (
+        <Alert type={error ? 'error' : 'info'} showIcon message={error || '正在加载配置…'} />
+      ) : (
+        <div className="gs-scenario__cols">
+          <div className="gs-scenario__main">
+            <ScenarioSettings
+              id={activeId}
+              config={config}
+              setConfig={setConfig}
+              xmls={xmls}
+              refreshPolicies={async () => {
+                setXmls(await apiGet<XmlItem[]>('/api/catalog/xml', { profile_id: activeId }))
+              }}
+              onGoStep3={saveAndNavigate}
+              onPreflightChange={setPreflight}
+              changedPolicies={changedPolicies}
+            />
+
+            <button type="button" className="gs-adv" onClick={() => setAdvancedOpen(true)}>
+              <span className="gs-adv__text">
+                <span className="gs-adv__title">高级：主配置 XML</span>
+                <span className="gs-adv__sub">
+                  {config.components.length} 个组件的加载顺序、核心文件路径与标量开关；可导入手工 configuration.xml
+                </span>
+              </span>
+              <ArrowRightOutlined style={{ fontSize: 18, color: 'var(--gs-text-3)' }} />
+            </button>
+          </div>
+
+          <aside className="gs-scenario__side" aria-label="改动与保存">
+            <InputChanges pid={activeId} variant="aside" />
+            <PreflightPanel report={preflight} variant="aside" titleId="scenario-preflight-title" />
+
+            <section className="gs-card gs-side-card" aria-labelledby="save-title">
+              <h2 id="save-title" className="gs-side-title">
+                保存与运行
+              </h2>
+              <p className="gs-side-desc">下一步默认完整运行至 2100，也可改为快速验证或仅检查配置。</p>
+              {blocking ? (
+                <button
+                  type="button"
+                  className="gs-save__main"
+                  disabled
+                  aria-describedby="scenario-preflight-title"
+                >
+                  先处理运行前检查的问题
+                </button>
+              ) : (
+                <button type="button" className="gs-save__main" disabled={saving} onClick={() => saveAndNavigate('/runs')}>
+                  保存并检查运行
+                  <ArrowRightOutlined />
+                </button>
+              )}
+              <div className="gs-save__row">
+                <Button
+                  style={{ flex: 1, height: 40, borderRadius: 10, fontSize: 13.5, fontWeight: 500 }}
+                  disabled={!config}
+                  loading={saving}
+                  onClick={() => save(false)}
+                >
+                  仅保存
+                </Button>
+                <Button
+                  style={{ flex: 1, height: 40, borderRadius: 10, fontSize: 13.5, fontWeight: 500 }}
+                  disabled={!config}
+                  loading={saving}
+                  onClick={openSaveCopy}
+                >
+                  另存为新情景
+                </Button>
+              </div>
+              <div className="gs-save__link">
+                <button
+                  type="button"
+                  className="gs-linkbtn"
+                  disabled={blocking || saving || !config}
+                  onClick={() => save(true)}
+                >
+                  保存并直接运行
+                </button>
+              </div>
+            </section>
+          </aside>
+        </div>
       )}
 
-      <InputChanges pid={activeId} defaultExpanded={false} title="相比上次运行" />
-
-      <Card>
-        {!config ? (
-          <Alert type={error ? 'error' : 'info'} showIcon message={error || '正在加载配置…'} />
-        ) : (
-          <Tabs
-            items={[
-              {
-                key: 'scenario',
-                label: '情景与政策配置',
-                children: (
-                  <ScenarioSettings
-                    id={activeId}
-                    config={config}
-                    setConfig={setConfig}
-                    xmls={xmls}
-                    refreshPolicies={async () => {
-                      setXmls(await apiGet<XmlItem[]>('/api/catalog/xml', { profile_id: activeId }))
+      <Drawer
+        title="高级：主配置 XML"
+        open={advancedOpen}
+        onClose={() => setAdvancedOpen(false)}
+        width={960}
+        destroyOnClose
+      >
+        {config && (
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            <Alert
+              type="info"
+              showIcon
+              message="用于直接导入 GCAM 手工主配置（configuration*.xml）、调整组件加载顺序或修改标量开关。"
+              action={
+                <>
+                  <input
+                    type="file"
+                    accept=".xml"
+                    hidden
+                    ref={fileRef}
+                    onChange={(e) => {
+                      importConfig(e.target.files?.[0])
+                      e.target.value = ''
                     }}
-                    onGoStep3={saveAndNavigate}
                   />
-                ),
-              },
-              {
-                key: 'advanced',
-                label: `高级主配置 XML（${config.components.length} 组件）`,
-                children: (
-                  <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-                    <Alert
-                      type="info"
-                      showIcon
-                      message="用于直接导入 GCAM 手工主配置（configuration*.xml）、调整组件加载顺序或修改标量开关。"
-                      action={
-                        <>
-                          <input
-                            type="file"
-                            accept=".xml"
-                            hidden
-                            ref={fileRef}
-                            onChange={(e) => {
-                              importConfig(e.target.files?.[0])
-                              e.target.value = ''
-                            }}
-                          />
-                          <Button size="small" icon={<UploadOutlined />} onClick={() => fileRef.current?.click()}>
-                            导入手工主配置 (.xml)
-                          </Button>
-                        </>
-                      }
-                    />
-                    <Collapse
-                      defaultActiveKey={['components']}
-                      items={[
-                        {
-                          key: 'components',
-                          label: `情景组件加载顺序 (${config.components.length})`,
-                          children: (
-                            <>
-                              <Space style={{ marginBottom: 10 }} wrap>
-                                <Button icon={<PlusOutlined />} onClick={() => setOpen(true)}>
-                                  添加组件
-                                </Button>
-                                <Text type="secondary">组件按从上到下的顺序加载；后加载的会覆盖先加载的同名参数。</Text>
-                              </Space>
-                              <Table
-                                size="small"
-                                rowKey={(_, i) => String(i)}
-                                dataSource={config.components}
-                                pagination={false}
-                                columns={[
-                                  {
-                                    title: '名称',
-                                    dataIndex: 'name',
-                                    width: 240,
-                                    render: (v, _, i) => (
-                                      <Input size="small" value={v} onChange={(e) => updateComponent(i, 'name', e.target.value)} />
-                                    ),
-                                  },
-                                  {
-                                    title: '文件',
-                                    dataIndex: 'value',
-                                    render: (v, _, i) => (
-                                      <Input size="small" value={v} onChange={(e) => updateComponent(i, 'value', e.target.value)} />
-                                    ),
-                                  },
-                                  {
-                                    title: '顺序',
-                                    width: 160,
-                                    render: (_, __, i) => (
-                                      <Space size={4}>
-                                        {[-1, 1].map((step) => (
-                                          <Button
-                                            key={step}
-                                            size="small"
-                                            disabled={i + step < 0 || i + step >= config.components.length}
-                                            onClick={() => {
-                                              const rows = [...config.components]
-                                              rows.splice(i + step, 0, rows.splice(i, 1)[0])
-                                              setConfig({ ...config, components: rows })
-                                            }}
-                                          >
-                                            {step < 0 ? '上移' : '下移'}
-                                          </Button>
-                                        ))}
-                                        <Button
-                                          size="small"
-                                          danger
-                                          icon={<DeleteOutlined />}
-                                          onClick={() =>
-                                            setConfig({
-                                              ...config,
-                                              components: config.components.filter((_: any, j: number) => j !== i),
-                                            })
-                                          }
-                                        />
-                                      </Space>
-                                    ),
-                                  },
-                                ]}
-                              />
-                            </>
-                          ),
-                        },
-                        {
-                          key: 'files',
-                          label: `核心文件路径 (${config.files.length})`,
-                          children: (
-                            <Table
-                              size="small"
-                              rowKey="name"
-                              dataSource={config.files}
-                              pagination={false}
-                              columns={[
-                                { title: '名称', dataIndex: 'name', width: 220 },
-                                {
-                                  title: '值',
-                                  dataIndex: 'value',
-                                  render: (v, r: any) => (
-                                    <Input
-                                      size="small"
-                                      value={v}
-                                      onChange={(e) => {
-                                        const files = config.files.map((f: any) =>
-                                          f.name === r.name ? { ...f, value: e.target.value } : f,
-                                        )
-                                        setConfig({ ...config, files })
-                                      }}
-                                    />
-                                  ),
-                                },
-                              ]}
-                            />
-                          ),
-                        },
-                        {
-                          key: 'scalars',
-                          label: '开关与标量参数 (Strings / Bools / Ints / Doubles)',
-                          children: (
-                            <Space direction="vertical" style={{ width: '100%' }} size={14}>
-                              {['strings', 'bools', 'ints', 'doubles'].map((key) => (
-                                <Card size="small" title={key} key={key}>
-                                  <Table
+                  <Button size="small" icon={<UploadOutlined />} onClick={() => fileRef.current?.click()}>
+                    导入手工主配置 (.xml)
+                  </Button>
+                </>
+              }
+            />
+            <Collapse
+              defaultActiveKey={['components']}
+              items={[
+                {
+                  key: 'components',
+                  label: `情景组件加载顺序 (${config.components.length})`,
+                  children: (
+                    <>
+                      <Space style={{ marginBottom: 10 }} wrap>
+                        <Button icon={<PlusOutlined />} onClick={() => setOpen(true)}>
+                          添加组件
+                        </Button>
+                        <Text type="secondary">组件按从上到下的顺序加载；后加载的会覆盖先加载的同名参数。</Text>
+                      </Space>
+                      <Table
+                        size="small"
+                        rowKey={(_, i) => String(i)}
+                        dataSource={config.components}
+                        pagination={false}
+                        columns={[
+                          {
+                            title: '名称',
+                            dataIndex: 'name',
+                            width: 240,
+                            render: (v, _, i) => (
+                              <Input size="small" value={v} onChange={(e) => updateComponent(i, 'name', e.target.value)} />
+                            ),
+                          },
+                          {
+                            title: '文件',
+                            dataIndex: 'value',
+                            render: (v, _, i) => (
+                              <Input size="small" value={v} onChange={(e) => updateComponent(i, 'value', e.target.value)} />
+                            ),
+                          },
+                          {
+                            title: '顺序',
+                            width: 160,
+                            render: (_, __, i) => (
+                              <Space size={4}>
+                                {[-1, 1].map((step) => (
+                                  <Button
+                                    key={step}
                                     size="small"
-                                    rowKey="name"
-                                    dataSource={config[key]}
-                                    pagination={false}
-                                    columns={[
-                                      { title: '名称', dataIndex: 'name', width: 260 },
-                                      {
-                                        title: '值',
-                                        dataIndex: 'value',
-                                        render: (v, r: any) => (
-                                          <Input
-                                            size="small"
-                                            value={v}
-                                            onChange={(e) => {
-                                              const arr = config[key].map((x: any) =>
-                                                x.name === r.name ? { ...x, value: e.target.value } : x,
-                                              )
-                                              setConfig({ ...config, [key]: arr })
-                                            }}
-                                          />
-                                        ),
-                                      },
-                                    ]}
-                                  />
-                                </Card>
-                              ))}
-                            </Space>
+                                    disabled={i + step < 0 || i + step >= config.components.length}
+                                    onClick={() => {
+                                      const rows = [...config.components]
+                                      rows.splice(i + step, 0, rows.splice(i, 1)[0])
+                                      setConfig({ ...config, components: rows })
+                                    }}
+                                  >
+                                    {step < 0 ? '上移' : '下移'}
+                                  </Button>
+                                ))}
+                                <Button
+                                  size="small"
+                                  danger
+                                  icon={<DeleteOutlined />}
+                                  onClick={() =>
+                                    setConfig({
+                                      ...config,
+                                      components: config.components.filter((_: any, j: number) => j !== i),
+                                    })
+                                  }
+                                />
+                              </Space>
+                            ),
+                          },
+                        ]}
+                      />
+                    </>
+                  ),
+                },
+                {
+                  key: 'files',
+                  label: `核心文件路径 (${config.files.length})`,
+                  children: (
+                    <Table
+                      size="small"
+                      rowKey="name"
+                      dataSource={config.files}
+                      pagination={false}
+                      columns={[
+                        { title: '名称', dataIndex: 'name', width: 220 },
+                        {
+                          title: '值',
+                          dataIndex: 'value',
+                          render: (v, r: any) => (
+                            <Input
+                              size="small"
+                              value={v}
+                              onChange={(e) => {
+                                const files = config.files.map((f: any) =>
+                                  f.name === r.name ? { ...f, value: e.target.value } : f,
+                                )
+                                setConfig({ ...config, files })
+                              }}
+                            />
                           ),
                         },
                       ]}
                     />
-                  </Space>
-                ),
-              },
-            ]}
-          />
+                  ),
+                },
+                {
+                  key: 'scalars',
+                  label: '开关与标量参数 (Strings / Bools / Ints / Doubles)',
+                  children: (
+                    <Space direction="vertical" style={{ width: '100%' }} size={14}>
+                      {['strings', 'bools', 'ints', 'doubles'].map((key) => (
+                        <Card size="small" title={key} key={key}>
+                          <Table
+                            size="small"
+                            rowKey="name"
+                            dataSource={config[key]}
+                            pagination={false}
+                            columns={[
+                              { title: '名称', dataIndex: 'name', width: 260 },
+                              {
+                                title: '值',
+                                dataIndex: 'value',
+                                render: (v, r: any) => (
+                                  <Input
+                                    size="small"
+                                    value={v}
+                                    onChange={(e) => {
+                                      const arr = config[key].map((x: any) =>
+                                        x.name === r.name ? { ...x, value: e.target.value } : x,
+                                      )
+                                      setConfig({ ...config, [key]: arr })
+                                    }}
+                                  />
+                                ),
+                              },
+                            ]}
+                          />
+                        </Card>
+                      ))}
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </Space>
         )}
-      </Card>
-
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 20 }}>
-        <Space wrap>
-          <Button disabled={!config} loading={saving} onClick={() => saveAndNavigate('/parameters')}>
-            保存并调整参数（可选）
-          </Button>
-          <Button type="primary" disabled={!config} loading={saving} onClick={() => saveAndNavigate('/runs')}>
-            保存并检查运行
-          </Button>
-        </Space>
-      </div>
+      </Drawer>
 
       <Modal title="添加情景组件" open={open} onOk={addComponent} onCancel={() => setOpen(false)} okText="添加">
         <Form layout="vertical">

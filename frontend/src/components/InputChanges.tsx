@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { Alert, Button, Card, Space, Tag, Typography } from 'antd'
-import { DownOutlined, ReloadOutlined, UpOutlined } from '@ant-design/icons'
+import { ArrowRightOutlined, DownOutlined, ReloadOutlined, UpOutlined } from '@ant-design/icons'
 import { apiGet, apiPost } from '../api'
 
 export const changed = () => window.dispatchEvent(new Event('scenario-input-saved'))
@@ -45,12 +45,20 @@ type Report = {
   pending?: boolean
 }
 
-const CHANGE_TAG_COLORS: Record<string, string> = {
-  新增: 'green',
-  修改: 'orange',
-  停用: 'red',
-  配置: 'blue',
-  调整: 'purple',
+const CHANGE_TONES: Record<string, string> = {
+  新增: 'ok',
+  修改: 'warn',
+  停用: 'err',
+  配置: 'run',
+  调整: 'run',
+}
+
+const TONE_STYLE: Record<string, React.CSSProperties> = {
+  ok: { background: 'var(--gs-accent-soft)', color: 'var(--gs-accent-ink)', borderColor: 'transparent' },
+  run: { background: 'var(--gs-run-soft)', color: 'var(--gs-run-ink)', borderColor: 'transparent' },
+  warn: { background: 'var(--gs-warn-soft)', color: 'var(--gs-warn-ink)', borderColor: 'transparent' },
+  err: { background: 'var(--gs-err-soft)', color: 'var(--gs-err-ink)', borderColor: 'transparent' },
+  muted: { background: 'var(--gs-muted-soft)', color: 'var(--gs-muted-ink)', borderColor: 'transparent' },
 }
 
 const STATUS_TEXT: Record<string, string> = {
@@ -59,6 +67,17 @@ const STATUS_TEXT: Record<string, string> = {
   running: '运行中',
   cancelled: '已取消',
   interrupted: '已中断',
+}
+
+const regionLabel = (region?: string) =>
+  region === 'SC' ? '四川' : region === 'CQ' ? '重庆' : region || ''
+
+const formatWhen = (value?: string) => {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 function Details({ pid, source }: { pid: string; source: string }) {
@@ -81,7 +100,7 @@ function Details({ pid, source }: { pid: string; source: string }) {
     }
   }, [pid, source, offset])
   return (
-    <div style={{ padding: '6px 12px', background: '#f8fafc', borderRadius: 6, marginTop: 4 }}>
+    <div style={{ padding: '6px 12px', background: 'var(--gs-subtle)', border: '1px solid var(--gs-divider)', borderRadius: 6, marginTop: 4 }}>
       {error ||
         (!data ? (
           <span className="muted">读取改动明细…</span>
@@ -115,14 +134,14 @@ function ChangeLine({ pid, c, version }: { pid: string; c: Change; version: numb
   const [open, setOpen] = useState(false)
   return (
     <div style={{ marginTop: 6 }}>
-      <Tag color={CHANGE_TAG_COLORS[c.type] || 'default'}>{c.type}</Tag>
+      <Tag style={TONE_STYLE[CHANGE_TONES[c.type] || 'muted']}>{c.type}</Tag>
       {['配置', '调整'].includes(c.type) ? (
         <span style={{ fontSize: 13 }}>
           {c.source}　<Typography.Text type="secondary">{c.before || '—'} → {c.after || '—'}</Typography.Text>
         </span>
       ) : (
         <Button type="link" title={c.source} size="small" style={{ paddingInline: 4 }} onClick={() => setOpen((v) => !v)}>
-          {filename(c.source)}　
+          {filename(c.source)}
           {c.single
             ? `${locationLabel(c.single)}　${c.single.before ?? '—'} → ${c.single.after ?? '—'}`
             : c.summary}{' '}
@@ -134,20 +153,61 @@ function ChangeLine({ pid, c, version }: { pid: string; c: Change; version: numb
   )
 }
 
+function AsideItem({ c }: { c: Change }) {
+  if (c.type === '新增' || c.type === '停用') {
+    return (
+      <li className="gs-change__item">
+        <span className="gs-change__meta">{c.type}</span>
+        <span className={`gs-change__${c.type === '新增' ? 'plus' : 'minus'}`}>
+          {c.type === '新增' ? '+' : '−'} {filename(c.source)}
+        </span>
+      </li>
+    )
+  }
+
+  const single = c.single
+  const meta = [c.type, single ? regionLabel(single.region) : '', single?.year].filter(Boolean).join(' · ')
+  const name = single ? `${single.label || filename(c.source)}${single.unit ? `（${single.unit}）` : ''}` : filename(c.source)
+  return (
+    <li className="gs-change__item">
+      <span className="gs-change__meta">{meta}</span>
+      <span className="gs-change__name">{name}</span>
+      {single ? (
+        <span className="gs-change__value">
+          <span className="gs-change__old">{single.before ?? '—'}</span>
+          <ArrowRightOutlined style={{ fontSize: 14, color: 'var(--gs-text-3)' }} />
+          <strong className="gs-change__new">{single.after ?? '—'}</strong>
+        </span>
+      ) : ['配置', '调整'].includes(c.type) ? (
+        <span className="gs-change__value">
+          <span className="gs-change__old">{c.before || '—'}</span>
+          <ArrowRightOutlined style={{ fontSize: 14, color: 'var(--gs-text-3)' }} />
+          <strong className="gs-change__new">{c.after || '—'}</strong>
+        </span>
+      ) : (
+        <span className="gs-change__summary">{c.summary || '文件内容或结构已变更'}</span>
+      )}
+    </li>
+  )
+}
+
 export default function InputChanges({
   pid,
   defaultExpanded = false,
   title = '相比上次运行',
+  variant = 'default',
 }: {
   pid: string
   defaultExpanded?: boolean
   title?: string
+  variant?: 'default' | 'aside'
 }) {
   const version = useInputVersion()
   const [data, setData] = useState<Report>()
   const [job, setJob] = useState('')
   const [starting, setStarting] = useState(false)
   const [expanded, setExpanded] = useState(defaultExpanded)
+  const [showAll, setShowAll] = useState(false)
   const [showSources, setShowSources] = useState(false)
   const [error, setError] = useState('')
 
@@ -203,13 +263,17 @@ export default function InputChanges({
   }, [pid, version])
 
   const renderStatusBadge = () => {
-    if (error) return <Tag color="red">读取失败</Tag>
-    if (!data) return <Tag>读取中…</Tag>
+    if (error) return <Tag style={TONE_STYLE.err}>读取失败</Tag>
+    if (!data) return <Tag style={TONE_STYLE.muted}>读取中…</Tag>
     if (!data.recorded) {
-      return data.reference ? <Tag>上次值未记录</Tag> : <Tag color="blue">尚无实际运行记录</Tag>
+      return (
+        <Tag style={TONE_STYLE[data.reference ? 'muted' : 'run']}>
+          {data.reference ? '上次值未记录' : '尚无实际运行记录'}
+        </Tag>
+      )
     }
-    if (!data.changes.length) return <Tag color="green">与上次运行一致</Tag>
-    return <Tag color="orange">共 {data.changes.length} 项改动</Tag>
+    if (!data.changes.length) return <Tag style={TONE_STYLE.ok}>与上次运行一致</Tag>
+    return <Tag style={TONE_STYLE.warn}>共 {data.changes.length} 项改动</Tag>
   }
 
   const refSummary = data?.reference
@@ -217,6 +281,66 @@ export default function InputChanges({
         STATUS_TEXT[data.reference.status] || data.reference.status
       }`
     : ''
+
+  if (variant === 'aside') {
+    const changes = data?.changes || []
+    const visible = showAll ? changes : changes.slice(0, 6)
+    const lastRun = data?.reference
+      ? formatWhen(data.reference.model_started_at || data.reference.created_at)
+      : ''
+    return (
+      <section className="gs-card gs-side-card gs-change-card" aria-labelledby="gs-diff-title">
+        <div className="gs-change__head">
+          <div className="gs-change__title-row">
+            <h2 id="gs-diff-title" className="gs-change__title">{title}</h2>
+            {data && data.recorded && changes.length > 0 && (
+              <span className="gs-change__badge">{changes.length} 项改动</span>
+            )}
+            {error && <span className="gs-chip gs-chip--err">读取失败</span>}
+          </div>
+          {lastRun && <span className="gs-change__time">上次运行 {lastRun}</span>}
+        </div>
+
+        {error ? (
+          <p className="gs-change__note">{error}</p>
+        ) : !data ? (
+          <p className="gs-change__note">正在读取情景对照…</p>
+        ) : !data.recorded ? (
+          <p className="gs-change__note">
+            {data.reference
+              ? '该运行记录缺少输入快照，以下列出当前生效的政策与自定义文件。'
+              : '此情景尚未启动过模型运行，首次运行后将自动保存输入快照作为对照基准。'}
+          </p>
+        ) : !changes.length ? (
+          <p className="gs-change__note">当前保存的配置与输入数据和上次运行完全一致。</p>
+        ) : (
+          <>
+            <ul className="gs-change__list">
+              {visible.map((c, index) => (
+                <AsideItem key={`${c.source}/${c.type}/${index}`} c={c} />
+              ))}
+            </ul>
+            {changes.length > 6 && (
+              <button type="button" className="gs-linkbtn" onClick={() => setShowAll((v) => !v)}>
+                {showAll ? '收起' : '展开全部'}
+              </button>
+            )}
+          </>
+        )}
+
+        {data?.pending && (
+          <div className="gs-change__pending">
+            <span>底层源数据（CSV）已修改，尚未生成派生 XML。</span>
+            <Button size="small" type="primary" loading={starting || !!job} onClick={build}>
+              生成并查看派生值
+            </Button>
+          </div>
+        )}
+
+        <span className="gs-change__foot">运行前会在「检查与运行」再核对一次。</span>
+      </section>
+    )
+  }
 
   if (!expanded) {
     return (
@@ -227,7 +351,7 @@ export default function InputChanges({
           {refSummary && <Typography.Text type="secondary" style={{ fontSize: 12 }}>{refSummary}</Typography.Text>}
           {data?.pending && (
             <>
-              <Tag color="gold" style={{ marginInlineEnd: 0 }}>CSV 已改，待生成 XML</Tag>
+              <Tag style={{ ...TONE_STYLE.warn, marginInlineEnd: 0 }}>CSV 已改，待生成 XML</Tag>
               <Button size="small" type="primary" ghost loading={starting || !!job} onClick={build}>
                 生成并查看派生值
               </Button>
@@ -297,13 +421,13 @@ export default function InputChanges({
               </Typography.Text>
               {Object.entries(data.policy_summaries || {}).map(([k, v]) => (
                 <div key={k} style={{ fontSize: 13 }}>
-                  <Tag color="blue">政策</Tag>
+                  <Tag style={TONE_STYLE.run}>政策</Tag>
                   <Typography.Text strong>{filename(k)}</Typography.Text>　{v}
                 </div>
               ))}
               {!!data.custom?.length && (
                 <div style={{ fontSize: 13 }}>
-                  <Tag color="orange">自定义输入</Tag>
+                  <Tag style={TONE_STYLE.warn}>自定义输入</Tag>
                   {data.custom.join('、')}
                 </div>
               )}
@@ -312,7 +436,7 @@ export default function InputChanges({
                   {showSources ? '收起' : '查看'}当前启用的输入文件（{data.sources.length} 个）
                 </Button>
                 {showSources && (
-                  <div style={{ maxHeight: 180, overflow: 'auto', background: '#f8fafc', padding: 8, borderRadius: 6, fontSize: 12 }}>
+                  <div style={{ maxHeight: 180, overflow: 'auto', background: 'var(--gs-subtle)', padding: 8, borderRadius: 6, fontSize: 12 }}>
                     {data.sources.map((s) => (
                       <div key={s}>{s}</div>
                     ))}

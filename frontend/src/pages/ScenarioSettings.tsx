@@ -1,14 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Alert,
   Button,
-  Card,
-  Col,
   Drawer,
-  Form,
+  Dropdown,
   Input,
   Modal,
-  Row,
   Select,
   Space,
   Switch,
@@ -17,14 +13,21 @@ import {
   Typography,
   message,
 } from 'antd'
-import { ImportOutlined, InboxOutlined, PlusOutlined, ReloadOutlined, UploadOutlined } from '@ant-design/icons'
+import {
+  CheckOutlined,
+  DownOutlined,
+  EllipsisOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  UploadOutlined,
+  WarningOutlined,
+} from '@ant-design/icons'
 import { useSearchParams } from 'react-router-dom'
 import { apiGet, apiPost, apiPut, fmtSize } from '../api'
 import PolicyFileEditor, { type PolicyDraft } from '../components/PolicyFileEditor'
 import PolicyBatchImportModal from '../components/PolicyBatchImportModal'
 import { changed, failure, useInputVersion } from '../components/InputChanges'
 import ConstraintForm from '../components/ConstraintForm'
-import PreflightPanel from '../components/PreflightPanel'
 import ProvincialCoveragePanel from '../components/ProvincialCoveragePanel'
 import { useProfiles } from '../context/ProfileContext'
 import { ParameterGrid } from './ParameterTable'
@@ -51,6 +54,55 @@ const TEMPLATE_HINTS: Record<string, string> = {
   'configuration_china_ssp5.xml': 'SSP5 化石燃料',
 }
 
+const TEMPLATE_NAMES: Record<string, string> = {
+  'configuration_china_ssp1.xml': '可持续发展',
+  'configuration_china_ssp2.xml': '中间路线',
+  'configuration_china_ssp3.xml': '区域竞争',
+  'configuration_china_ssp4.xml': '不平等',
+  'configuration_china_ssp5.xml': '化石燃料驱动',
+}
+
+function templateMeta(value: string) {
+  if (value === 'configuration_china.xml' || value === 'configuration.xml') {
+    return { code: 'Reference', name: '参考基准' }
+  }
+  const matched = value.match(/ssp([1-5])/i)
+  if (matched) {
+    return {
+      code: `SSP${matched[1]}`,
+      name: TEMPLATE_NAMES[value] || TEMPLATE_HINTS[value]?.replace(/^SSP\d\s*/, '') || value,
+    }
+  }
+  return { code: value.replace(/\.xml$/i, ''), name: value }
+}
+
+const displayRegion = (region: string) =>
+  region === 'SC' ? '四川' : region === 'CQ' ? '重庆' : region
+
+function regionText(regions: string[]) {
+  if (!regions.length) return ''
+  const text = regions.slice(0, 5).map(displayRegion).join('、')
+  return regions.length > 5 ? `${text} 等 ${regions.length} 个地区` : text
+}
+
+function yearText(analysis?: PolicyAnalysis) {
+  if (!analysis) return ''
+  if (analysis.minYear != null && analysis.maxYear != null) {
+    return analysis.minYear === analysis.maxYear
+      ? String(analysis.minYear)
+      : `${analysis.minYear}–${analysis.maxYear}`
+  }
+  return analysis.years.join('、')
+}
+
+function policyKind(analysis?: PolicyAnalysis) {
+  if (!analysis) return ''
+  if (analysis.hasExplicitConstraint) return '排放上限'
+  if (analysis.entries.some((entry) => entry.fixedTaxYears.length)) return '碳价'
+  if (analysis.markets.length) return '政策'
+  return ''
+}
+
 const MAX_ANALYZE_BYTES = 2 * 1024 * 1024
 
 type CrossPolicyItem = {
@@ -68,6 +120,8 @@ export default function ScenarioSettings({
   xmls,
   refreshPolicies,
   onGoStep3,
+  onPreflightChange,
+  changedPolicies,
 }: {
   id: string
   config: any
@@ -75,6 +129,8 @@ export default function ScenarioSettings({
   xmls: XmlItem[]
   refreshPolicies: () => Promise<void>
   onGoStep3?: (targetPath: string) => void
+  onPreflightChange?: (report: PreflightReport | null) => void
+  changedPolicies?: { name: string; type: string }[]
 }) {
   const [searchParams] = useSearchParams()
   const { profiles } = useProfiles()
@@ -99,13 +155,24 @@ export default function ScenarioSettings({
             if (live) {
               setAdvice(v.warnings || [])
               setPreflight(v.preflight || null)
-              setPolicyInfo(v.policies || [])
+              const info: { source: string; file: string; description: string }[] = v.policies || []
+              setPolicyInfo(info)
+              info.forEach((item) => {
+                const rel = policyPath(item.file)
+                if (rel) policyInfoCache.current.set(rel, item)
+              })
+              onPreflightChange?.(v.preflight || null)
             }
           })
           .catch((e) => {
             if (live) {
+              if (e?.response?.data?.code === 'busy') {
+                message.warning(e.response?.data?.detail || '系统正忙，请稍后再试')
+                return
+              }
               setAdvice([failure(e)])
               setPreflight(null)
+              onPreflightChange?.(null)
             }
           }),
       200,
@@ -114,7 +181,7 @@ export default function ScenarioSettings({
       live = false
       clearTimeout(timer)
     }
-  }, [id, version, config])
+  }, [id, version, config, onPreflightChange])
 
   const openDrawer = (label: string, group: string, source = '') => {
     setDrawerState({ label, group, source })
@@ -127,8 +194,11 @@ export default function ScenarioSettings({
   const [extra, setExtra] = useState<string[]>([])
   const [templateBusy, setTemplateBusy] = useState(false)
   const [template, setTemplate] = useState<string>()
+  const [recentlyDisabled, setRecentlyDisabled] = useState<string[]>([])
   const importRef = useRef<HTMLInputElement>(null)
   const openId = useRef(0)
+  const analysisCache = useRef(new Map<string, PolicyAnalysis>())
+  const policyInfoCache = useRef(new Map<string, { source: string; file: string; description: string }>())
 
   const [crossOpen, setCrossOpen] = useState(false)
   const [crossLoading, setCrossLoading] = useState(false)
@@ -183,12 +253,12 @@ export default function ScenarioSettings({
         }),
       )
       if (!cancelled) {
-        setActiveAnalyses(
-          results.filter(
-            (item): item is { path: string; analysis: PolicyAnalysis } =>
-              !!item && item.analysis.valid,
-          ),
+        const next = results.filter(
+          (item): item is { path: string; analysis: PolicyAnalysis } =>
+            !!item && item.analysis.valid,
         )
+        next.forEach((item) => analysisCache.current.set(item.path, item.analysis))
+        setActiveAnalyses(next)
       }
     }, 150)
 
@@ -217,6 +287,20 @@ export default function ScenarioSettings({
     [activeAnalyses],
   )
   const findPathConflict = findPath && explicitConstraintPolicies.length > 0
+  const conflictMessages = [
+    ...activeCrossConflicts,
+    ...activeSameMarketWarnings,
+    ...(findPathConflict
+      ? [
+          `已启用的政策（${explicitConstraintPolicies.join('、')}）包含显式 <constraint> 上限，同时开启了「全球气候目标搜索」。两者同时开启可能互相干扰，请确认是否需要关闭 find-path。`,
+        ]
+      : []),
+  ]
+
+  const analysisByPath = useMemo(
+    () => new Map(activeAnalyses.map((item) => [item.path, item.analysis])),
+    [activeAnalyses],
+  )
 
   const openXml = async (path: string, kind: 'xml' | 'policy' = 'policy') => {
     const request = ++openId.current
@@ -242,6 +326,13 @@ export default function ScenarioSettings({
       }
     })
 
+  const toggleRow = (path: string, on: boolean) => {
+    toggle(path, on)
+    setRecentlyDisabled((prev) =>
+      on ? prev.filter((item) => item !== path) : [...new Set([...prev, path])],
+    )
+  }
+
   const useTemplate = async (name: string) => {
     setTemplateBusy(true)
     try {
@@ -253,7 +344,11 @@ export default function ScenarioSettings({
       setTemplate(name)
       message.success(`已切换基础组件模板为 ${name}`)
     } catch (e: any) {
-      message.error(e.response?.data?.detail || '无法读取模板')
+      if (e?.response?.data?.code === 'busy') {
+        message.warning(e.response?.data?.detail || '系统正忙，请稍后再试')
+      } else {
+        message.error(e.response?.data?.detail || '无法读取模板')
+      }
     } finally {
       setTemplateBusy(false)
     }
@@ -278,6 +373,9 @@ export default function ScenarioSettings({
         setConfig({ ...next, revision: result.revision })
       } catch (error: any) {
         setConfig(next)
+        if (error?.response?.data?.code === 'busy') {
+          message.warning(error.response?.data?.detail || '系统正忙，请稍后再试')
+        }
         throw new Error('文件已保存，配置仍在编辑中。' + (error.response?.data?.detail || '请重试保存配置。'))
       }
     }
@@ -396,7 +494,11 @@ export default function ScenarioSettings({
           : `已从「${item.profileName}」引入 ${item.path} 到政策库`,
       )
     } catch (e: any) {
-      message.error(e.response?.data?.detail || e.message || '引入政策失败')
+      if (e?.response?.data?.code === 'busy') {
+        message.warning(e.response?.data?.detail || '系统正忙，请稍后再试')
+      } else {
+        message.error(e.response?.data?.detail || e.message || '引入政策失败')
+      }
     } finally {
       setCrossBusyKey('')
     }
@@ -410,9 +512,31 @@ export default function ScenarioSettings({
     ssp &&
     socio.some((n) => /^socioeconomics_(CORE|SSP[1-5])\.xml$/i.test(n)) &&
     !socio.some((n) => n.toUpperCase() === `SOCIOECONOMICS_SSP${ssp}.XML`)
-  const growthFile = socio.some((n) => /^socioeconomics_CHINA_SSP/i.test(n))
-    ? 'socioeconomics/SSP/SSP_database_2024.csv.gz'
-    : 'gcam-china/SSPS_GDP.csv'
+
+  const socioEntries = (config.components as RowItem[])
+    .filter((r) => /(?:^|[\\/])socioeconomics[^\\/]*\.xml$/i.test(r.value))
+    .map((r) => {
+      const path = r.value.replace(/\\/g, '/')
+      const prefix = (config.model_root || '').replace(/\\/g, '/') + '/input/gcamdata/xml/'
+      const relative =
+        path.match(/^(?:\.\.\/|\.\/)?input\/gcamdata\/xml\/(.+)$/i)?.[1] ||
+        (path.toLowerCase().startsWith(prefix.toLowerCase()) ? path.slice(prefix.length) : '')
+      return { raw: r.value, relative }
+    })
+    .filter((entry) => !!entry.relative)
+
+  const inferredTemplate = (() => {
+    if (template && (config.templates || []).includes(template)) return template
+    const fromSocio = socio
+      .map((name) => name.match(/socioeconomics_(?:CHINA_)?(SSP[1-5])\.xml$/i)?.[1])
+      .find(Boolean)
+    const code = ssp || fromSocio
+    const guess = code ? `configuration_china_ssp${code}.xml` : 'configuration_china.xml'
+    return (config.templates || []).includes(guess) ? guess : ''
+  })()
+  const sspCode = ssp
+    ? `SSP${ssp}`
+    : inferredTemplate.match(/ssp[1-5]/i)?.[0].toUpperCase() || 'Reference'
 
   const goStep3 = (path: string) => {
     if (onGoStep3) onGoStep3(path)
@@ -437,6 +561,24 @@ export default function ScenarioSettings({
     })),
   ]
 
+  const policyRows = [
+    ...activePolicyRows.map((row) => ({ ...row, on: true })),
+    ...recentlyDisabled
+      .filter((path) => !active.includes(path))
+      .map((path) => {
+        const cached = policyInfoCache.current.get(path)
+        return {
+          key: path,
+          name: path,
+          description: cached?.description || '已停用（读取详情中…）',
+          source: cached?.source || '',
+          file: policyRow(path).value,
+          policyRel: path,
+          on: false,
+        }
+      }),
+  ]
+
   const filteredCrossItems = crossItems.filter((item) => {
     const q = crossSearch.trim().toLowerCase()
     if (!q) return true
@@ -447,148 +589,157 @@ export default function ScenarioSettings({
   })
 
   return (
-    <section
-      onDragOver={(e) => {
-        e.preventDefault()
-        if (!dragActive) setDragActive(true)
-      }}
-      onDragLeave={(e) => {
-        if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node)) {
-          setDragActive(false)
-        }
-      }}
-      onDrop={(e) => {
-        e.preventDefault()
-        setDragActive(false)
-        void importPolicies(e.dataTransfer.files)
-      }}
-    >
-      <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-        {/* 卡片 1：基础方案与社会经济输入 */}
-        <Card size="small" title="1. 基础方案与社会经济输入">
-          <Form layout="vertical" component="div">
-            <Row gutter={16}>
-              <Col xs={24} md={12}>
-                <Form.Item
-                  label="基础组件模板（切换 SSP 路线）"
-                  extra="套用模板会保留你额外添加的自定义组件和政策"
-                  style={{ marginBottom: 12 }}
-                >
-                  <Select
-                    style={{ width: '100%' }}
-                    placeholder="选择模板（如 configuration_china_ssp2.xml）"
-                    loading={templateBusy}
-                    disabled={templateBusy}
-                    value={template}
-                    onChange={useTemplate}
-                    options={config.templates.map((value: string) => ({
-                      value,
-                      label: TEMPLATE_HINTS[value] ? `${TEMPLATE_HINTS[value]} (${value})` : value,
-                    }))}
-                  />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={12}>
-                <Form.Item
-                  label="场景名称（scenarioName）"
-                  extra="运行完成后会作为默认结果场景标识写入数据库"
-                  style={{ marginBottom: 12 }}
-                >
-                  <Input
-                    value={config.strings.find((r: RowItem) => r.name === 'scenarioName')?.value || ''}
-                    onChange={(e) =>
-                      setConfig({ ...config, strings: field(config.strings, 'scenarioName', e.target.value) })
-                    }
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-            <div>
-              <Text type="secondary" style={{ marginRight: 8 }}>当前社会经济输入（点击可在右侧抽屉直接编辑地区-年份数值）：</Text>
-              <Space wrap size={6}>
-                {(config.components as RowItem[])
-                  .filter((r) => /(?:^|[\\/])socioeconomics[^\\/]*\.xml$/i.test(r.value))
-                  .map((r, i) => {
-                    const path = r.value.replace(/\\/g, '/')
-                    const prefix = (config.model_root || '').replace(/\\/g, '/') + '/input/gcamdata/xml/'
-                    const relative =
-                      path.match(/^(?:\.\.\/|\.\/)?input\/gcamdata\/xml\/(.+)$/i)?.[1] ||
-                      (path.toLowerCase().startsWith(prefix.toLowerCase()) ? path.slice(prefix.length) : '')
-                    return relative ? (
-                      <Button
-                        size="small"
-                        key={i}
-                        title="在抽屉中按地区和年份编辑"
-                        onClick={() => openDrawer(relative, '', 'input/gcamdata/xml/' + relative)}
-                      >
-                        {relative}
-                      </Button>
-                    ) : (
-                      <Tag key={i}>{r.value}</Tag>
-                    )
-                  })}
-              </Space>
-            </div>
-          </Form>
-          {mismatch && (
-            <Alert
-              type="warning"
-              showIcon
-              style={{ marginTop: 12 }}
-              message={`情景名含 SSP${ssp}，但当前社会经济输入为 ${socio.join('、')}，请确认是否与研究路线一致。`}
-            />
-          )}
-        </Card>
-
-        {/* 卡片 2：约束与政策组件 */}
-        <Card
-          size="small"
-          title={`2. 约束与政策组件（已启用 ${activePolicyRows.length} 项）`}
-          extra={
-            <Space wrap>
-              <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => setCreating(true)}>
-                新建约束 / 碳税
-              </Button>
-              <Button size="small" icon={<UploadOutlined />} onClick={() => importRef.current?.click()}>
-                上传 / 批量导入政策 XML
-              </Button>
-              <Button size="small" icon={<ImportOutlined />} onClick={openCrossProfileModal}>
-                从其他情景引入
-              </Button>
-              <Button size="small" onClick={() => setLibrary((v) => !v)}>
-                {library ? '收起政策库' : '从政策库挑选'}
-              </Button>
-            </Space>
+    <>
+      <div
+        className="gs-scenario__stack"
+        onDragOver={(e) => {
+          e.preventDefault()
+          if (!dragActive) setDragActive(true)
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node)) {
+            setDragActive(false)
           }
-        >
-          <div
-            className="dropzone-hint"
-            role="button"
-            tabIndex={0}
-            onClick={() => importRef.current?.click()}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                importRef.current?.click()
-              }
-            }}
-            style={{
-              cursor: 'pointer',
-              padding: '14px 16px',
-              borderWidth: 1.5,
-              borderColor: dragActive ? '#1677ff' : '#cbd5e1',
-              background: dragActive ? '#eff6ff' : '#f8fafc',
-              color: dragActive ? '#1d4ed8' : '#475569',
-              transition: 'all 0.15s ease',
-            }}
-          >
-            <Space size={8}>
-              <InboxOutlined style={{ fontSize: 16, color: '#1677ff' }} />
-              <span>
-                点击选择或将 1 个或多个政策 <code>.xml</code> 文件拖放到此处（支持批量导入体检、多 scenario 自动合并与冲突告警）
-              </span>
-            </Space>
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          setDragActive(false)
+          void importPolicies(e.dataTransfer.files)
+        }}
+      >
+        {/* 卡片 1：社会经济路线 */}
+        <section className="gs-card gs-sec" aria-labelledby="ssp-title">
+          <div className="gs-sec__head">
+            <h2 id="ssp-title" className="gs-section-title gs-sec__title">
+              社会经济路线
+            </h2>
+            <p className="gs-sec__desc">决定人口与 GDP 输入。切换路线会保留你添加的政策与组件。</p>
           </div>
+
+          <fieldset className="gs-ssp__fieldset">
+            <legend className="gs-sr">选择社会经济路线</legend>
+            <div className="gs-ssp-grid">
+              {(config.templates || []).map((value: string) => {
+                const meta = templateMeta(value)
+                const selected = value === inferredTemplate
+                return (
+                  <button
+                    type="button"
+                    key={value}
+                    className={`gs-ssp${selected ? ' gs-ssp--on' : ''}`}
+                    aria-pressed={selected}
+                    disabled={templateBusy}
+                    onClick={() => void useTemplate(value)}
+                  >
+                    <span className="gs-ssp__top">
+                      <span className="gs-ssp__code">{meta.code}</span>
+                      {selected && (
+                        <span className="gs-ssp__check">
+                          <CheckOutlined />
+                        </span>
+                      )}
+                    </span>
+                    <span className="gs-ssp__name">{meta.name}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </fieldset>
+
+          <div className="gs-field-row">
+            <div className="gs-field">
+              <label htmlFor="scenario-name" className="gs-field__label">
+                场景名称（scenarioName）
+              </label>
+              <Input
+                id="scenario-name"
+                className="gs-input-mono"
+                style={{ height: 40, borderRadius: 10 }}
+                value={config.strings.find((r: RowItem) => r.name === 'scenarioName')?.value || ''}
+                onChange={(e) =>
+                  setConfig({ ...config, strings: field(config.strings, 'scenarioName', e.target.value) })
+                }
+              />
+            </div>
+            <div className="gs-field">
+              <span className="gs-field__label">人口与 GDP 输入</span>
+              <div className="gs-socio">
+                <span>
+                  随 {sspCode} · <span className="gs-socio__note">{socioEntries.length} 项指定值</span>
+                </span>
+                <button
+                  type="button"
+                  className="gs-linkbtn"
+                  disabled={!socioEntries.length}
+                  onClick={() => {
+                    const entry = socioEntries[0]
+                    if (entry) openDrawer(entry.relative, '', 'input/gcamdata/xml/' + entry.relative)
+                  }}
+                >
+                  编辑
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {mismatch && (
+            <div className="gs-banner gs-banner--warn" role="status">
+              <span className="gs-banner__text">
+                情景名含 SSP{ssp}，但当前社会经济输入为 {socio.join('、')}，请确认是否与研究路线一致。
+              </span>
+            </div>
+          )}
+        </section>
+
+        {/* 卡片 2：政策与约束 */}
+        <section className="gs-card gs-sec gs-sec--policy" aria-labelledby="policy-title">
+          <div className="gs-policy__head">
+            <div className="gs-sec__head">
+              <div className="gs-sec__title-row">
+                <h2 id="policy-title" className="gs-section-title gs-sec__title">
+                  政策与约束
+                </h2>
+                <span className="gs-count gs-num">
+                  {activePolicyRows.length} / {policyRows.length} 已启用
+                </span>
+              </div>
+              <p className="gs-sec__desc">排放上限、碳价与能源约束。关闭开关即可临时停用，不会删除文件。</p>
+            </div>
+            <div className="gs-policy__actions">
+              <button type="button" className="gs-btn-outline" onClick={() => setCreating(true)}>
+                <PlusOutlined />
+                新建约束
+              </button>
+              <Dropdown
+                trigger={['click']}
+                menu={{
+                  items: [
+                    { key: 'library', label: library ? '收起政策库' : '从政策库挑选' },
+                    { key: 'cross', label: '从其他情景引入' },
+                  ],
+                  onClick: ({ key }) => {
+                    if (key === 'library') setLibrary((value) => !value)
+                    if (key === 'cross') void openCrossProfileModal()
+                  },
+                }}
+              >
+                <button type="button" className="gs-btn-default">
+                  从政策库或其他情景
+                  <DownOutlined />
+                </button>
+              </Dropdown>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className={`gs-dropzone${dragActive ? ' gs-dropzone--active' : ''}`}
+            onClick={() => importRef.current?.click()}
+          >
+            <UploadOutlined style={{ fontSize: 18, color: 'var(--gs-accent)' }} />
+            <span className="gs-dropzone__strong">把政策 XML 拖到这里，或点击选择文件</span>
+            <span className="gs-dropzone__sub">支持批量，导入前自动核对地区、市场与年份</span>
+          </button>
 
           <input
             ref={importRef}
@@ -602,95 +753,113 @@ export default function ScenarioSettings({
             }}
           />
 
-          {(activeCrossConflicts.length > 0 || activeSameMarketWarnings.length > 0 || findPathConflict) && (
-            <Space direction="vertical" size={8} style={{ width: '100%', marginBottom: 12 }}>
-              {activeCrossConflicts.length > 0 && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message={`已启用政策之间存在 ${activeCrossConflicts.length} 处地区/政策重复定义冲突`}
-                  description={
-                    <Space direction="vertical" size={4}>
-                      {activeCrossConflicts.map((w, i) => (
-                        <div key={i}>{w}</div>
-                      ))}
-                    </Space>
-                  }
-                />
-              )}
-              {activeSameMarketWarnings.length > 0 && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message="已启用政策存在同市场重复 constraint 上限风险"
-                  description={
-                    <Space direction="vertical" size={4}>
-                      {activeSameMarketWarnings.map((w, i) => (
-                        <div key={i}>{w}</div>
-                      ))}
-                    </Space>
-                  }
-                />
-              )}
-              {findPathConflict && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message="显式排放上限与全球气候目标搜索（find-path）同时开启提醒"
-                  description={`当前已启用的政策（${explicitConstraintPolicies.join('、')}）包含显式 <constraint> 上限，同时下方已开启 find-path 目标搜索。两者同时开启可能互相干扰，请确认是否需要关闭下方的 find-path。`}
-                />
-              )}
-            </Space>
+          {conflictMessages.length > 0 && (
+            <div className="gs-alert-warn" role="alert">
+              <WarningOutlined className="gs-alert-warn__icon" aria-hidden="true" />
+              <span className="gs-alert-warn__body">
+                <strong>政策之间存在 {conflictMessages.length} 处冲突或重复定义。</strong>
+                {conflictMessages.map((message, index) => (
+                  <span key={index} className="gs-alert-warn__line">{message}</span>
+                ))}
+              </span>
+            </div>
           )}
 
-          {activePolicyRows.length ? (
-            <Table
-              size="small"
-              rowKey="key"
-              pagination={false}
-              dataSource={activePolicyRows}
-              columns={[
-                { title: '政策文件', dataIndex: 'name', width: 220, render: (v) => <Text strong>{v}</Text> },
-                { title: '作用范围与摘要', dataIndex: 'description' },
-                {
-                  title: '操作',
-                  width: 230,
-                  render: (_, r) => (
-                    <Space>
-                      {r.source && (
-                        <Button size="small" onClick={() => openDrawer(`政策参数 · ${r.name}`, '', r.source)}>
-                          编辑数值
-                        </Button>
-                      )}
-                      {r.policyRel && (
-                        <Button size="small" onClick={() => openXml(r.policyRel!)}>
-                          查看 XML
-                        </Button>
-                      )}
-                      <Button
-                        size="small"
-                        danger
-                        type="text"
-                        onClick={() =>
-                          setConfig({
-                            ...config,
-                            components: config.components.filter((c: RowItem) => c.value !== r.file),
-                          })
-                        }
-                      >
-                        停用
-                      </Button>
-                    </Space>
-                  ),
-                },
-              ]}
-            />
+          {policyRows.length ? (
+            <div className="gs-policy__list">
+              {policyRows.map((row) => {
+                const analysis =
+                  (row.policyRel &&
+                    (analysisByPath.get(row.policyRel) || analysisCache.current.get(row.policyRel))) ||
+                  undefined
+                const title = analysis?.policies[0] || row.name.replace(/\.xml$/i, '')
+                const kind = policyKind(analysis)
+                const region = analysis ? regionText(analysis.regions) : ''
+                const markets = analysis ? analysis.markets.join('、') : ''
+                const years = yearText(analysis)
+                const hasMeta = !!(region || markets || years)
+                const changeType = changedPolicies?.find(
+                  (change) => change.name.toLowerCase() === row.name.toLowerCase(),
+                )?.type
+                const menuItems = [
+                  ...(row.source ? [{ key: 'edit', label: '编辑数值' }] : []),
+                  ...(row.policyRel ? [{ key: 'view', label: '查看 XML' }] : []),
+                  { key: row.on ? 'disable' : 'enable', label: row.on ? '停用' : '启用', danger: row.on },
+                ]
+                return (
+                  <div key={row.key} className={`gs-policy-row${row.on ? '' : ' gs-policy-row--off'}`}>
+                    <Switch
+                      aria-label={`${row.on ? '停用' : '启用'} ${title}`}
+                      checked={row.on}
+                      onChange={(value) => {
+                        if (row.policyRel) toggleRow(row.policyRel, value)
+                      }}
+                    />
+                    <div className="gs-policy-row__main">
+                      <div className="gs-policy-row__titleline">
+                        <span className="gs-policy-row__title">{title}</span>
+                        {kind && <span className="gs-policy-row__kind">{kind}</span>}
+                        {changeType && (
+                          <span className="gs-policy-row__note">
+                            {changeType === '新增' ? '本次新增' : changeType === '停用' ? '已停用' : '已修改'}
+                          </span>
+                        )}
+                      </div>
+                      <span className="gs-mono gs-policy-row__file">{row.name}</span>
+                    </div>
+                    {hasMeta && (
+                      <div className="gs-policy-row__meta">
+                        {region && (
+                          <span>
+                            <span>地区 </span>
+                            {region}
+                          </span>
+                        )}
+                        {markets && (
+                          <span>
+                            <span>市场 </span>
+                            <span className="gs-policy-row__market">{markets}</span>
+                          </span>
+                        )}
+                        {years && (
+                          <span className="gs-num">
+                            <span>年份 </span>
+                            {years}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    <Dropdown
+                      trigger={['click']}
+                      menu={{
+                        items: menuItems,
+                        onClick: ({ key }) => {
+                          if (key === 'edit' && row.source) {
+                            openDrawer(`政策参数 · ${title}`, '', row.source)
+                          } else if (key === 'view' && row.policyRel) {
+                            void openXml(row.policyRel)
+                          } else if (key === 'disable' && row.policyRel) {
+                            toggleRow(row.policyRel, false)
+                          } else if (key === 'enable' && row.policyRel) {
+                            toggleRow(row.policyRel, true)
+                          }
+                        },
+                      }}
+                    >
+                      <button type="button" className="gs-iconbtn" aria-label={`${title} 的更多操作`}>
+                        <EllipsisOutlined />
+                      </button>
+                    </Dropdown>
+                  </div>
+                )
+              })}
+            </div>
           ) : (
-            <Text type="secondary">尚未启用任何政策组件（即纯基准情景）。可点击右上角新建碳税/排放上限或从政策库开启。</Text>
+            <p className="gs-sec__desc">尚未启用任何政策组件（即纯基准情景）。可点击「新建约束」或从政策库开启。</p>
           )}
 
           {library && (
-            <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid #f0f0f0' }}>
+            <div className="gs-library">
               <Space wrap style={{ marginBottom: 10 }}>
                 <Input.Search
                   style={{ width: 260 }}
@@ -720,51 +889,61 @@ export default function ScenarioSettings({
                     title: '启用状态',
                     width: 110,
                     render: (_, p) => (
-                      <Switch aria-label={`启用 ${p}`} checked={active.includes(p)} onChange={(v) => toggle(p, v)} />
+                      <Switch
+                        aria-label={`启用 ${p}`}
+                        checked={active.includes(p)}
+                        onChange={(value) => toggleRow(p, value)}
+                      />
                     ),
                   },
                 ]}
               />
             </div>
           )}
-        </Card>
+        </section>
 
-        {/* 卡片 3：全球气候目标搜索（可选） */}
-        <Card
-          size="small"
-          title="3. 全球气候目标搜索（find-path，可选）"
-          extra={
-            <Space>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {findPath ? '已开启全时段目标搜索' : '未开启（默认按预设政策运行）'}
-              </Text>
-              <Switch
-                aria-label="搜索气候目标"
-                checked={findPath}
-                checkedChildren="开启"
-                unCheckedChildren="关闭"
-                onChange={(checked) =>
-                  setConfig({ ...config, bools: field(config.bools, 'find-path', checked ? '1' : '0') })
-                }
-              />
-            </Space>
-          }
-        >
-          <Space direction="vertical" size={10} style={{ width: '100%' }}>
-            <Space wrap>
-              <Text type="secondary">目标定义文件：</Text>
-              <Select
-                aria-label="目标文件"
-                showSearch
-                value={targetPath || undefined}
-                placeholder="选择目标文件"
-                style={{ minWidth: 280 }}
-                options={options}
-                onChange={(p) =>
-                  setConfig({ ...config, files: field(config.files, 'policy-target-file', policyRow(p).value) })
-                }
-              />
-              <Button
+        {/* 卡片 3：全球气候目标搜索 */}
+        <section className="gs-card gs-sec gs-sec--target" aria-labelledby="target-title">
+          <div className="gs-target__head">
+            <div className="gs-sec__head">
+              <h2 id="target-title" className="gs-section-title gs-sec__title">
+                全球气候目标搜索
+              </h2>
+              <p className="gs-sec__desc">
+                按目标文件迭代调整政策强度并求解全时段。开启后耗时更长，且不能使用快速验证。
+              </p>
+            </div>
+            <Switch
+              aria-label="搜索气候目标"
+              checked={findPath}
+              onChange={(checked) =>
+                setConfig({ ...config, bools: field(config.bools, 'find-path', checked ? '1' : '0') })
+              }
+            />
+          </div>
+
+          {findPath && (
+            <div className="gs-target__row">
+              <div className="gs-target__field">
+                <label htmlFor="target-file" className="gs-field__label">
+                  目标定义文件
+                </label>
+                <Select
+                  id="target-file"
+                  aria-label="目标文件"
+                  showSearch
+                  value={targetPath || undefined}
+                  placeholder="选择目标文件"
+                  className="gs-target__select"
+                  options={options}
+                  onChange={(p) =>
+                    setConfig({ ...config, files: field(config.files, 'policy-target-file', policyRow(p).value) })
+                  }
+                />
+              </div>
+              <button
+                type="button"
+                className="gs-target__link"
                 disabled={!targetPath || !all.includes(targetPath)}
                 onClick={() =>
                   findPath
@@ -772,21 +951,24 @@ export default function ScenarioSettings({
                     : openXml(targetPath)
                 }
               >
-                编辑目标参数
-              </Button>
-              {example.every((p) => all.includes(p)) && (
-                <Button title={example.join('、')} onClick={addExample}>
-                  加入模型自带的 2025 碳价示例组件
-                </Button>
-              )}
-            </Space>
-            {preflight ? (
-              <PreflightPanel report={preflight} />
-            ) : (
-              advice.map((w) => <Alert type="warning" showIcon key={w} message={w} />)
-            )}
-          </Space>
-        </Card>
+                查看文件
+              </button>
+            </div>
+          )}
+
+          {example.every((p) => all.includes(p)) && (
+            <button type="button" className="gs-linkbtn" onClick={addExample}>
+              加入模型自带的 2025 碳价示例组件
+            </button>
+          )}
+
+          {!preflight &&
+            advice.map((warning) => (
+              <div className="gs-banner gs-banner--warn" key={warning} role="status">
+                <span className="gs-banner__text">{warning}</span>
+              </div>
+            ))}
+        </section>
 
         {preflight?.provincial_coverage?.applicable && (
           <ProvincialCoveragePanel
@@ -798,60 +980,35 @@ export default function ScenarioSettings({
           />
         )}
 
-        {/* 底部引导条：需要微调人口、GDP 或技术数据时前往第 ② 步 */}
-        <Card size="small" style={{ background: '#f8fafc' }}>
-          <Space direction="vertical" size={8} style={{ width: '100%' }}>
-            <Text strong>需要调整人口、GDP、技术成本或底层 CSV 数据？（可选 · 进入第 ② 步）</Text>
-            <Space wrap size={[16, 8]}>
-              <Space size={6} wrap>
-                <Text type="secondary" style={{ fontSize: 12 }}>人口与经济：</Text>
-                {['设定人口', '设定 GDP'].map((g) => (
-                  <Button
-                    key={g}
-                    size="small"
-                    onClick={() => goStep3('/parameters?' + new URLSearchParams({ tab: 'xml', group: g }).toString())}
-                  >
-                    {g}
-                  </Button>
-                ))}
-                <Button
-                  size="small"
-                  type="dashed"
-                  onClick={() =>
-                    goStep3(
-                      '/parameters?' +
-                        new URLSearchParams({ tab: 'csv', file: 'gcam-china/Population_Growth_Rates.csv' }).toString(),
-                    )
-                  }
-                >
-                  修改人口增长假设 (CSV)
-                </Button>
-                <Button
-                  size="small"
-                  type="dashed"
-                  onClick={() =>
-                    goStep3('/parameters?' + new URLSearchParams({ tab: 'csv', file: growthFile }).toString())
-                  }
-                >
-                  修改 GDP 假设 (CSV)
-                </Button>
-              </Space>
-              <Space size={6} wrap>
-                <Text type="secondary" style={{ fontSize: 12 }}>排放与技术：</Text>
-                {['排放与碳价', '技术成本', '技术效率', '发电占比'].map((g) => (
-                  <Button
-                    key={g}
-                    size="small"
-                    onClick={() => goStep3('/parameters?' + new URLSearchParams({ tab: 'xml', group: g }).toString())}
-                  >
-                    {g}
-                  </Button>
-                ))}
-              </Space>
-            </Space>
-          </Space>
-        </Card>
-      </Space>
+        {/* 卡片 5：可选的参数与数据入口 */}
+        <section className="gs-card gs-sec gs-sec--data" aria-labelledby="data-title">
+          <div className="gs-sec__head">
+            <h2 id="data-title" className="gs-data__title">
+              还要改人口、GDP 或技术参数？
+            </h2>
+            <p className="gs-data__desc">这些在「参数与数据」里修改，属于可选步骤。</p>
+          </div>
+          <div className="gs-data__buttons">
+            {[
+              { label: '设定人口', group: '设定人口' },
+              { label: '设定 GDP', group: '设定 GDP' },
+              { label: '技术成本与效率', group: '技术成本' },
+              { label: '发电占比', group: '发电占比' },
+            ].map((entry) => (
+              <button
+                type="button"
+                key={entry.label}
+                className="gs-data__link"
+                onClick={() =>
+                  goStep3('/parameters?' + new URLSearchParams({ tab: 'xml', group: entry.group }).toString())
+                }
+              >
+                {entry.label}
+              </button>
+            ))}
+          </div>
+        </section>
+      </div>
 
       <Drawer
         title={drawerState?.label || '编辑参数'}
@@ -998,6 +1155,6 @@ export default function ScenarioSettings({
           />
         </Space>
       </Modal>
-    </section>
+    </>
   )
 }
