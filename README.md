@@ -95,9 +95,11 @@ npm run build:web
 
 仓库包含后端回归测试。0.1.1 已通过真实标准 SSP2 基线至 2100 年、隔离 Profile 修改 CSV 后生成 304 个 XML 并标准求解至 2025 年、结果查询、离线 XML 编辑及跨 Profile 保存验收。
 
+`npm run test:backend`、`npm run dev:api` 与 `npm run package:source` 会自动挑选本机可用的 Python 环境：按 `runtime/venv-source`、`runtime/venv-local`、`runtime/venv`、系统 PATH 的顺序逐个试，谁能真正跑起来且装齐依赖就用谁。`runtime/` 下的虚拟环境若是从别的电脑整包拷来的，解释器仍指向原主机，文件在却跑不起来，这种情况会被自动跳过并在都不可用时逐条说明原因。
+
 ## 发布后续更新
 
-修复源码后先运行 `npm run build:web`。该命令同时生成 `distribution/web.zip` 与校验清单，把这两个文件和源码一起提交到 GitHub `main`，使用新版源码启动器的电脑会在下次正常启动时自动更新。最后运行 `runtime/venv/Scripts/python.exe tools/package_source.py` 生成覆盖包，包内自动记录当前提交号。`distribution/web.zip` 只包含网页资源，不包含 exe。
+修复源码后先运行 `npm run build:web`。该命令同时生成 `distribution/web.zip` 与校验清单，把这两个文件和源码一起提交到 GitHub `main`，使用新版源码启动器的电脑会在下次正常启动时自动更新。最后运行 `npm run package:source` 生成覆盖包，包内自动记录当前提交号。`distribution/web.zip` 只包含网页资源，不包含 exe。
 
 ### AI 智能体
 
