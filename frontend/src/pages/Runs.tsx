@@ -34,7 +34,7 @@ import PreflightPanel from '../components/PreflightPanel'
 import { apiGet, apiPost } from '../api'
 import { useProfiles } from '../context/ProfileContext'
 import LogConsole from '../components/LogConsole'
-import { StepFooter, StepHeader } from '../components/WorkflowChrome'
+import { StepHeader } from '../components/WorkflowChrome'
 import type { Job, PreflightReport, RunInfo } from '../types'
 
 const { Text } = Typography
@@ -404,7 +404,7 @@ export default function Runs() {
   return (
     <div>
       <StepHeader
-        step={4}
+        step={3}
         title="检查与运行"
         description="核对当前情景与相比上次运行的全部改动，选择运行模式并跟踪 GCAM 求解进度。"
       />
@@ -414,10 +414,10 @@ export default function Runs() {
           type="warning"
           showIcon
           style={{ marginBottom: 16 }}
-          message="请先在第 ① 步选择或新建一个情景（Profile）"
+          message="请先在侧栏顶部选择情景，或到情景库新建一个"
           action={
             <Button type="primary" size="small" onClick={() => nav('/profiles')}>
-              前往 ① 选择情景
+              打开情景库
             </Button>
           }
         />
@@ -430,10 +430,10 @@ export default function Runs() {
         extra={
           <Space>
             <Button size="small" onClick={() => nav('/scenario')}>
-              修改配置 ②
+              修改情景设定
             </Button>
             <Button size="small" onClick={() => nav('/parameters')}>
-              调整参数 ③
+              调整参数
             </Button>
           </Space>
         }
@@ -446,7 +446,7 @@ export default function Runs() {
             message={previewError}
             action={
               <Button size="small" onClick={() => nav('/scenario')}>
-                前往 ② 修改配置
+                前往情景设定
               </Button>
             }
           />
@@ -773,11 +773,6 @@ export default function Runs() {
         />
       </Card>
 
-      <StepFooter
-        prev={{ label: '上一步：③ 参数与数据', onClick: () => nav('/parameters') }}
-        next={{ label: '下一步：⑤ 结果与对比', onClick: () => nav('/results') }}
-      />
-
       <Modal
         title="多情景批量排队（串行运行）"
         open={batchOpen}
@@ -880,7 +875,7 @@ export default function Runs() {
                   nav(completedRunId ? `/results?runId=${encodeURIComponent(completedRunId)}` : '/results')
                 }}
               >
-                运行已完成！前往 ⑤ 结果与对比 →
+                运行已完成！前往 ④ 结果与对比 →
               </Button>
             }
           />

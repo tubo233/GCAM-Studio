@@ -26,7 +26,7 @@ import ReactECharts from 'echarts-for-react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { apiGet, apiPost } from '../api'
 import LogConsole from '../components/LogConsole'
-import { StepFooter, StepHeader } from '../components/WorkflowChrome'
+import { StepHeader } from '../components/WorkflowChrome'
 import { useProfiles } from '../context/ProfileContext'
 import Compare from './Compare'
 import type { Job, QueryItem, RunInfo } from '../types'
@@ -348,7 +348,7 @@ export default function Results() {
   return (
     <div>
       <StepHeader
-        step={5}
+        step={4}
         title="结果与对比"
         description="从 BaseX 数据库查询指标、生成折线图与明细表，支持多运行横向对比及按需导出 CSV / Excel。"
       />
@@ -383,7 +383,7 @@ export default function Results() {
                 )}
                 <Empty description="暂无可用于分析的 GCAM 运行记录">
                   <Button type="primary" onClick={() => nav('/runs')}>
-                    前往 ④ 检查与运行 →
+                    前往 ③ 检查与运行 →
                   </Button>
                 </Empty>
               </Card>
@@ -685,12 +685,6 @@ export default function Results() {
             children: <Compare embedded initialSelected={compareSeed} />,
           },
         ]}
-      />
-
-      <StepFooter
-        prev={{ label: '上一步：④ 检查与运行', onClick: () => nav('/runs') }}
-        secondaryNext={{ label: '新建下一对比情景 ①', onClick: () => nav('/profiles') }}
-        next={{ label: '回到工作台总览', onClick: () => nav('/') }}
       />
 
       <Drawer title="查询日志" open={drawer} onClose={() => setDrawer(false)} width={860}>

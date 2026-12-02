@@ -798,10 +798,10 @@ export default function ScenarioSettings({
           />
         )}
 
-        {/* 底部引导条：需要微调人口、GDP 或技术数据时前往第 ③ 步 */}
+        {/* 底部引导条：需要微调人口、GDP 或技术数据时前往第 ② 步 */}
         <Card size="small" style={{ background: '#f8fafc' }}>
           <Space direction="vertical" size={8} style={{ width: '100%' }}>
-            <Text strong>需要调整人口、GDP、技术成本或底层 CSV 数据？（可选 · 进入第 ③ 步）</Text>
+            <Text strong>需要调整人口、GDP、技术成本或底层 CSV 数据？（可选 · 进入第 ② 步）</Text>
             <Space wrap size={[16, 8]}>
               <Space size={6} wrap>
                 <Text type="secondary" style={{ fontSize: 12 }}>人口与经济：</Text>

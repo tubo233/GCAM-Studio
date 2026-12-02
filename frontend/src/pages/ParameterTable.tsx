@@ -214,7 +214,7 @@ export function ParameterGrid({
         {source && <Button onClick={raw}>查看源 XML</Button>}
         {onExpandFull && (
           <Button type="link" onClick={() => onExpandFull({ source, query, group })}>
-            在 ③ 参数与数据中展开完整视图 →
+            在 ② 参数与数据中展开完整视图 →
           </Button>
         )}
       </Space>

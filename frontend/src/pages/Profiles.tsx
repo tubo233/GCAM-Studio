@@ -12,7 +12,7 @@ import {
 import { useNavigate } from 'react-router-dom'
 import { apiDelete, apiPost } from '../api'
 import { useProfiles } from '../context/ProfileContext'
-import { StepFooter, StepHeader } from '../components/WorkflowChrome'
+import { StepHeader } from '../components/WorkflowChrome'
 import type { Profile } from '../types'
 
 const { Text } = Typography
@@ -108,9 +108,9 @@ export default function Profiles() {
   return (
     <div>
       <StepHeader
-        step={1}
-        title="选择或新建情景（Profile）"
-        description="每套情景完全隔离，只保存修改过的配置与覆盖数据，未修改部分自动回落到模型基线。"
+        eyebrow="工具"
+        title="情景库"
+        description="每套情景独立保存配置和数据改动。在这里新建、克隆或删除情景，也可以从侧栏顶部快速切换。"
         extra={
           <>
             <input
@@ -192,7 +192,7 @@ export default function Profiles() {
                 <Space>
                   {r.id === activeId ? (
                     <Button size="small" type="primary" onClick={() => nav('/scenario')}>
-                      进入 ② 情景与政策 →
+                      进入情景设定 →
                     </Button>
                   ) : (
                     <>
@@ -260,16 +260,6 @@ export default function Profiles() {
           ]}
         />
       </Card>
-
-      <StepFooter
-        prev={{ label: '返回工作台总览', onClick: () => nav('/') }}
-        next={{
-          label: '下一步：② 情景与政策',
-          disabled: !activeId,
-          onClick: () => nav('/scenario'),
-        }}
-        hint={active ? `当前情景：${active.name}` : '请先创建或选择一个情景'}
-      />
 
       <Modal
         title="新建情景（Profile）"

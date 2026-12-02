@@ -5,7 +5,7 @@ import { apiGet, apiPost, apiPut, http } from '../api'
 import { useNavigate } from 'react-router-dom'
 import InputChanges, { changed } from '../components/InputChanges'
 import ScenarioSettings from './ScenarioSettings'
-import { StepFooter, StepHeader } from '../components/WorkflowChrome'
+import { StepHeader } from '../components/WorkflowChrome'
 import { useProfiles } from '../context/ProfileContext'
 import type { XmlItem } from '../types'
 
@@ -18,17 +18,17 @@ export default function ConfigEditor() {
     return (
       <div>
         <StepHeader
-          step={2}
-          title="情景与政策"
+          step={1}
+          title="情景设定"
           description="选择基础社会经济模板、配置排放政策约束与全球气候目标。"
         />
         <Alert
           type="warning"
           showIcon
-          message="请先在第 ① 步选择或新建一个情景（Profile）"
+          message="请先在侧栏顶部选择情景，或到情景库新建一个"
           action={
             <Button type="primary" size="small" onClick={() => navigate('/profiles')}>
-              前往 ① 选择情景
+              打开情景库
             </Button>
           }
         />
@@ -210,8 +210,8 @@ function ProfileConfig({ activeId }: { activeId: string }) {
   return (
     <div>
       <StepHeader
-        step={2}
-        title={`情景与政策 · ${active?.name || activeId}`}
+        step={1}
+        title={`情景设定 · ${active?.name || activeId}`}
         description="选择社会经济模板（SSP）、启用或新建碳税/排放约束，并决定是否开启全球气候目标搜索。"
         tags={
           config ? (
@@ -448,22 +448,16 @@ function ProfileConfig({ activeId }: { activeId: string }) {
         )}
       </Card>
 
-      <StepFooter
-        prev={{ label: '上一步：① 选择情景', onClick: () => navigate('/profiles') }}
-        secondaryNext={{
-          label: '③ 参数与数据（可选） →',
-          disabled: !config,
-          loading: saving,
-          onClick: () => saveAndNavigate('/parameters'),
-        }}
-        next={{
-          label: '下一步：④ 检查与运行',
-          disabled: !config,
-          loading: saving,
-          onClick: () => saveAndNavigate('/runs'),
-        }}
-        hint="不做精细数值微调时，可直接跳过第 ③ 步前往运行"
-      />
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 20 }}>
+        <Space wrap>
+          <Button disabled={!config} loading={saving} onClick={() => saveAndNavigate('/parameters')}>
+            保存并调整参数（可选）
+          </Button>
+          <Button type="primary" disabled={!config} loading={saving} onClick={() => saveAndNavigate('/runs')}>
+            保存并检查运行
+          </Button>
+        </Space>
+      </div>
 
       <Modal title="添加情景组件" open={open} onOk={addComponent} onCancel={() => setOpen(false)} okText="添加">
         <Form layout="vertical">

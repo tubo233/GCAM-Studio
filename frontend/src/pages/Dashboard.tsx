@@ -123,7 +123,7 @@ export default function Dashboard() {
     <div>
       <StepHeader
         title="工作台总览"
-        description="GCAM-China v8 · 31 省 + 6 电网 · 基准年 2021 · 按下方 5 步即可完成情景设定、模型求解与结果分析"
+        description="GCAM-China v8 · 31 省 + 6 电网 · 基准年 2021 · 按下方 4 步即可完成情景设定、模型求解与结果分析"
       />
 
       {!envOk && health && (
@@ -138,7 +138,7 @@ export default function Dashboard() {
       )}
 
       <Card
-        title="5 步执行流程"
+        title="4 步执行流程"
         extra={<Text type="secondary" style={{ fontSize: 12 }}>点击任意步骤卡片直接进入</Text>}
         style={{ marginBottom: 16 }}
       >
@@ -224,17 +224,17 @@ export default function Dashboard() {
                 </div>
                 <Space wrap style={{ marginTop: 4 }}>
                   <Button type="primary" onClick={() => nav('/scenario')}>
-                    进入 ② 情景与政策 <ArrowRightOutlined />
+                    进入情景设定 <ArrowRightOutlined />
                   </Button>
-                  <Button onClick={() => nav('/parameters')}>③ 调整参数与数据</Button>
-                  <Button onClick={() => nav('/runs')}>④ 检查与运行</Button>
+                  <Button onClick={() => nav('/parameters')}>调整参数与数据</Button>
+                  <Button onClick={() => nav('/runs')}>③ 检查与运行</Button>
                 </Space>
               </Space>
             ) : (
               <Space direction="vertical" size={8}>
                 <Text type="secondary">当前还没有选中任何情景（Profile）。先创建或选择一个情景，再开始配置政策和运行模型。</Text>
                 <Button type="primary" onClick={() => nav('/profiles')}>
-                  前往 ① 选择或新建情景 <ArrowRightOutlined />
+                  前往情景库选择或新建情景 <ArrowRightOutlined />
                 </Button>
               </Space>
             )}
@@ -250,7 +250,7 @@ export default function Dashboard() {
               rowKey="run_id"
               pagination={false}
               dataSource={runs.slice(0, 6)}
-              locale={{ emptyText: '还没有运行记录，可在第 ④ 步启动首次运行' }}
+              locale={{ emptyText: '还没有运行记录，可在第 ③ 步启动首次运行' }}
               columns={[
                 { title: '场景', dataIndex: 'scenario_name', render: (v, r) => v || r.run_id },
                 { title: '所属情景', dataIndex: 'profile_id', render: (pid) => profileNameMap.get(pid) || pid },

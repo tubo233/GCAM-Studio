@@ -3,7 +3,7 @@ import { Alert, Button, Card, Space, Tabs, Tag, Typography } from 'antd'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { apiGet } from '../api'
 import { useProfiles } from '../context/ProfileContext'
-import { StepFooter, StepHeader } from '../components/WorkflowChrome'
+import { StepHeader } from '../components/WorkflowChrome'
 import InputChanges from '../components/InputChanges'
 import { fieldGroups, ParameterGrid } from './ParameterTable'
 import DataFiles from './DataFiles'
@@ -107,7 +107,7 @@ export default function ParameterHub() {
     return (
       <div>
         <StepHeader
-          step={3}
+          step={2}
           title="参数与数据"
           description="按需微调人口、GDP、技术参数或底层 CSV（不做精细数据改动可直接跳过）。"
           tags={<Tag>可选步骤</Tag>}
@@ -115,10 +115,10 @@ export default function ParameterHub() {
         <Alert
           type="warning"
           showIcon
-          message="请先在第 ① 步选择或新建一个情景（Profile）"
+          message="请先在侧栏顶部选择情景，或到情景库新建一个"
           action={
             <Button type="primary" size="small" onClick={() => nav('/profiles')}>
-              前往 ① 选择情景
+              打开情景库
             </Button>
           }
         />
@@ -131,9 +131,9 @@ export default function ParameterHub() {
   return (
     <div key={activeId}>
       <StepHeader
-        step={3}
+        step={2}
         title={`参数与数据 · ${active?.name || activeId}`}
-        description="按需调整人口、GDP、技术成本/效率或底层 CSV（不做精细数据改动可直接跳过进入第 ④ 步）。"
+        description="按需调整人口、GDP、技术成本/效率或底层 CSV（不做精细数据改动可直接跳过进入第 ③ 步）。"
         tags={<Tag>可选步骤</Tag>}
       />
 
@@ -230,12 +230,6 @@ export default function ParameterHub() {
           ]}
         />
       </Card>
-
-      <StepFooter
-        prev={{ label: '上一步：② 情景与政策', onClick: () => nav('/scenario') }}
-        next={{ label: '下一步：④ 检查与运行', onClick: () => nav('/runs') }}
-        hint="如已完成参数微调（或无需微调），可直接进入第 ④ 步核对并启动运行"
-      />
     </div>
   )
 }
