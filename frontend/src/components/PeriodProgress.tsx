@@ -12,6 +12,10 @@ export interface PeriodProgressProps {
   progress?: number
   startYear?: number
   endYear?: number
+  /** `lg`：大号分期条，每个 period 下方带年份刻度 */
+  size?: 'sm' | 'lg'
+  /** 每期的公历年（`period_years`），与 total 对齐 */
+  years?: number[]
 }
 
 export interface PeriodInfo {
@@ -83,11 +87,60 @@ export default function PeriodProgress({
   progress,
   startYear,
   endYear,
+  size = 'sm',
+  years,
 }: PeriodProgressProps) {
   const cells = total != null && total > 0 ? Math.round(total) : 0
 
   if (cells > 0) {
-    const done = Math.max(0, Math.min(cells, Math.round(finiteNumber(completed) ?? 0)))
+    const rawDone = Math.max(0, Math.min(cells, Math.round(finiteNumber(completed) ?? 0)))
+    const currentIndex = years
+      ? years.findIndex((year) => currentYear != null && year === currentYear)
+      : -1
+    // current_year 比 completed_periods 更直接：以它命中的那一期为“正在求解”。
+    const done = currentIndex >= 0 ? Math.max(0, Math.min(cells, currentIndex)) : rawDone
+
+    if (size === 'lg') {
+      const first = years?.[0]
+      const lastDone = done > 0 ? years?.[Math.min(years.length, done) - 1] : undefined
+      const current = years?.[done]
+      const ariaLabel = years?.length
+        ? done > 0
+          ? `各求解期进度：${first} 至 ${lastDone} 已收敛${current != null ? `，正在求解 ${current}` : ''}`
+          : `各求解期进度：尚未有已收敛期${current != null ? `，正在求解 ${current}` : ''}`
+        : `已完成 ${done} / ${cells} 期`
+      return (
+        <div className="gs-periods gs-periods--lg">
+          <div
+            className="gs-periods__cells"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={cells}
+            aria-valuenow={done}
+            aria-label={ariaLabel}
+          >
+            {Array.from({ length: cells }, (_, i) => {
+              const state = i < done ? 'done' : i === done ? 'run' : ''
+              return (
+                <span className="gs-periods__col" key={i}>
+                  <span
+                    className={`gs-periods__cell${state ? ` gs-periods__cell--${state}` : ''}`}
+                  />
+                  {years?.[i] != null && (
+                    <span
+                      className={`gs-periods__year gs-num${state ? ` gs-periods__year--${state}` : ''}`}
+                    >
+                      {years[i]}
+                    </span>
+                  )}
+                </span>
+              )
+            })}
+          </div>
+        </div>
+      )
+    }
+
     return (
       <div className="gs-periods">
         <div

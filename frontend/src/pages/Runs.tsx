@@ -1,9 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
-  Card,
-  Descriptions,
+  Checkbox,
   Drawer,
   Form,
   Input,
@@ -13,64 +12,39 @@ import {
   Space,
   Switch,
   Table,
-  Tag,
   Tooltip,
-  Typography,
   message,
 } from 'antd'
 import {
   ArrowRightOutlined,
+  CaretRightFilled,
   CheckCircleOutlined,
-  PlayCircleOutlined,
-  ReloadOutlined,
-  StopOutlined,
-  ThunderboltOutlined,
-  ToolOutlined,
+  CheckOutlined,
+  CodeOutlined,
+  InfoCircleOutlined,
+  QuestionCircleOutlined,
   UnorderedListOutlined,
+  WarningOutlined,
 } from '@ant-design/icons'
 import { useLocation, useNavigate } from 'react-router-dom'
 import InputChanges from '../components/InputChanges'
-import PreflightPanel from '../components/PreflightPanel'
+import PeriodProgress, { periodInfo } from '../components/PeriodProgress'
 import { apiGet, apiPost } from '../api'
 import { useProfiles } from '../context/ProfileContext'
+import { useWorkflowStatus } from '../context/WorkflowStatusContext'
 import LogConsole from '../components/LogConsole'
 import { StepHeader } from '../components/WorkflowChrome'
+import { describeRunStatus, toneClass } from '../utils/runStatus'
 import type { Job, PreflightReport, RunInfo } from '../types'
-
-const { Text } = Typography
 
 type RunMode = 'full' | 'fast' | 'dry'
 
-const stageNames: Record<string, string> = {
-  build: '生成 XML',
-  configure: '准备配置',
-  solve: '模型求解',
-  output: '写入结果库',
-  complete: '完成',
-}
-
-const JOB_STATUS: Record<string, { label: string; color: string }> = {
-  queued: { label: '排队中', color: 'default' },
-  running: { label: '运行中', color: 'blue' },
-  success: { label: '已完成', color: 'green' },
-  failed: { label: '失败', color: 'red' },
-  cancelled: { label: '已取消', color: 'orange' },
-}
-
-const RUN_STATUS: Record<string, { label: string; color: string }> = {
-  success: { label: '成功', color: 'green' },
-  running: { label: '运行中', color: 'blue' },
-  queued: { label: '排队中', color: 'default' },
-  failed: { label: '失败', color: 'red' },
-  cancelled: { label: '已取消', color: 'orange' },
-  interrupted: { label: '已中断', color: 'orange' },
-  'dry-run': { label: '仅检查', color: 'default' },
-}
-
-const JOB_KIND: Record<string, string> = {
-  run: '模型运行',
-  build: '生成 XML',
-  query: '结果查询',
+const SSP_NAMES: Record<string, string> = {
+  SSP1: '可持续发展',
+  SSP2: '中间路线',
+  SSP3: '区域竞争',
+  SSP4: '不平等',
+  SSP5: '化石燃料驱动',
 }
 
 type RunInputs = {
@@ -95,49 +69,123 @@ function labelWarning(name: string, inputs: RunInputs) {
   return ''
 }
 
-function describeTargetStatus(run: RunInfo): { label: string; color: string; diagnostic: boolean } | null {
-  if (run.validation_only) {
-    return { label: '快速验证 · 目标未确认', color: 'orange', diagnostic: false }
+function socioLabel(files?: string[]) {
+  const names = (files || []).map((file) => String(file).split(/[\\/]/).pop() || '')
+  for (const name of names) {
+    const match = /^socioeconomics(?:_china)?_(ssp[1-5]|core)\.xml$/i.exec(name)
+    if (match) {
+      const code = match[1].toUpperCase()
+      if (code === 'CORE') return '参考基准'
+      return `${code} ${SSP_NAMES[code] || ''}`.trim()
+    }
   }
-  const status = run.status || ''
-  if (['running', 'queued', 'dry-run', 'cancelled', 'interrupted'].includes(status)) {
-    return null
-  }
-  const target = String(run.target_status ?? '').toLowerCase()
-  const outcome = String(run.target_outcome ?? '').toLowerCase()
-  const findPath = run.find_path ?? run.inputs?.find_path
-  if (['0', 'unmet', 'not_achieved'].includes(target) || outcome === 'not_achieved') {
-    return { label: '目标未达成', color: 'orange', diagnostic: true }
-  }
-  if (
-    target === 'failed' ||
-    (Boolean(run.target_error) && !['1', 'confirmed', 'achieved', 'target_met', 'target_achieved'].includes(target))
-  ) {
-    return { label: '目标搜索失败', color: 'red', diagnostic: true }
-  }
-  if (
-    findPath === false ||
-    ['no_target', 'not_required', 'not_requested', 'not_applicable'].includes(target) ||
-    outcome === 'not_applicable'
-  ) {
-    return { label: '无目标', color: 'default', diagnostic: false }
-  }
-  if (
-    (['1', 'confirmed', 'achieved', 'target_met', 'target_achieved'].includes(target) || outcome === 'achieved') &&
-    !run.target_error &&
-    status === 'success'
-  ) {
-    return { label: '目标已确认', color: 'green', diagnostic: false }
-  }
-  if (target === 'unknown' || outcome === 'unknown' || (findPath == null && !target)) {
-    return { label: '目标未知（历史记录）', color: 'default', diagnostic: false }
-  }
-  return { label: '目标未确认', color: 'gold', diagnostic: status !== 'success' }
+  return files?.length ? names.join('、') : '自定义 / 默认组件'
 }
+
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+function parseDate(value?: string | null) {
+  if (!value) return null
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function formatWhen(value?: string) {
+  const date = parseDate(value)
+  if (!date) return ''
+  return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+}
+
+function formatClock(value?: string) {
+  const date = parseDate(value)
+  return date ? `${pad2(date.getHours())}:${pad2(date.getMinutes())}` : ''
+}
+
+function relativeTime(value?: string) {
+  const date = parseDate(value)
+  if (!date) return ''
+  const diff = Date.now() - date.getTime()
+  if (diff < 0) return ''
+  const minute = 60 * 1000
+  if (diff < minute) return '刚刚'
+  if (diff < 60 * minute) return `${Math.floor(diff / minute)} 分钟前`
+  if (diff < 24 * 60 * minute) return `${Math.floor(diff / (60 * minute))} 小时前`
+  return formatWhen(value)
+}
+
+function formatDuration(seconds?: number | null) {
+  const value = Number(seconds)
+  if (seconds == null || !Number.isFinite(value)) return '—'
+  const total = Math.max(0, Math.round(value))
+  if (total >= 3600) return `${Math.floor(total / 3600)} 时 ${Math.floor((total % 3600) / 60)} 分`
+  if (total >= 60) return `${Math.round(total / 60)} 分钟`
+  return `${total} 秒`
+}
+
+function elapsedSeconds(run: RunInfo) {
+  const started = parseDate((run as any).model_started_at || run.created_at)
+  if (!started) return undefined
+  return Math.max(0, Math.floor((Date.now() - started.getTime()) / 1000))
+}
+
+function preflightBasis(report?: PreflightReport | null) {
+  if (!report) return ''
+  const source = report.source
+  const kind =
+    source?.kind === 'build' || source?.kind === 'stale-build'
+      ? `XML 构建${source.build_id ? ` ${source.build_id}` : ''}${source.stale ? '（已过期）' : ''}`
+      : source?.kind === 'baseline'
+        ? '基线 XML'
+        : source?.kind === 'draft'
+          ? '编辑预览'
+          : source?.kind === 'rebuild-preview'
+            ? '强制重建预览'
+            : '本次运行配置'
+  const when = relativeTime(report.checked_at)
+  return `${kind}${source?.message ? ` · ${source.message}` : ''}${when ? ` · ${when}` : ''}`
+}
+
+function failureNote(run: RunInfo) {
+  const raw = String(run.error || run.result_note || '').trim()
+  if (!raw) return ''
+  const first = raw.split(/[。\n]/)[0].trim()
+  return first.length > 64 ? `${first.slice(0, 64)}…` : first
+}
+
+function runModeLabel(run: RunInfo) {
+  if (run.status === 'dry-run') return '仅检查配置'
+  if (run.validation_only) return '快速验证'
+  return '完整运行'
+}
+
+function renderLogLine(line: string, index: number) {
+  const match = /^\[?(\d{2}:\d{2}:\d{2})\]?\s*(.*)$/.exec(line)
+  const active = /开始求解|正在求解/.test(line)
+  return (
+    <div key={index} className={`gs-runs__log-line${active ? ' gs-runs__log-line--active' : ''}`}>
+      {match ? (
+        <>
+          <span className="gs-runs__log-time">{match[1]}</span>
+          {'　'}
+          {match[2]}
+        </>
+      ) : (
+        line
+      )}
+    </div>
+  )
+}
+
+/** 停止年下拉选项（GCAM-China 模型期，设计稿为下拉框） */
+const STOP_YEAR_OPTIONS = [2100, 2090, 2080, 2070, 2060, 2050, 2040, 2035, 2030, 2025].map((y) => ({
+  value: y,
+  label: String(y),
+}))
 
 export default function Runs() {
   const nav = useNavigate()
   const { activeId, active, profiles } = useProfiles()
+  const { pendingChanges } = useWorkflowStatus()
   const [form] = Form.useForm()
   const [jobs, setJobs] = useState<Job[]>([])
   const [runs, setRuns] = useState<RunInfo[]>([])
@@ -150,6 +198,9 @@ export default function Runs() {
   const [starting, setStarting] = useState(false)
   const [preview, setPreview] = useState<{ id: string; inputs: RunInputs } | null>(null)
   const [previewError, setPreviewError] = useState('')
+  const [liveTail, setLiveTail] = useState<string[]>([])
+  const [histScope, setHistScope] = useState<'current' | 'all'>('current')
+  const [histPage, setHistPage] = useState(1)
   const inputs = preview?.id === activeId ? preview.inputs : null
   const label = Form.useWatch('scenario_name', form)
   const rebuildRequested = Form.useWatch('rebuild', form)
@@ -237,6 +288,10 @@ export default function Runs() {
     return () => clearInterval(t)
   }, [])
 
+  useEffect(() => {
+    setHistPage(1)
+  }, [histScope, activeId])
+
   const start = async () => {
     if (!activeId || !inputs) return message.warning('请先选择情景（Profile）')
     const v = await form.validateFields()
@@ -314,6 +369,10 @@ export default function Runs() {
       setDrawer(true)
       load()
     } catch (e: any) {
+      if (e.response?.data?.code === 'busy') {
+        message.warning(e.response?.data?.detail || '系统正忙，请稍后再试')
+        return
+      }
       const detail = e.response?.data?.detail || '提交失败'
       message.error(detail)
       if (e.response?.status === 409) {
@@ -347,6 +406,7 @@ export default function Runs() {
     }
     setBatchBusy(true)
     let queued = 0
+    let busyCount = 0
     const failures: string[] = []
     try {
       for (const id of ids) {
@@ -362,6 +422,11 @@ export default function Runs() {
           })
           queued += 1
         } catch (e: any) {
+          if (e.response?.data?.code === 'busy') {
+            busyCount += 1
+            message.warning(e.response?.data?.detail || '系统正忙，请稍后再试')
+            continue
+          }
           failures.push(`${profileNameMap.get(id) || id}：${e.response?.data?.detail || '提交失败'}`)
         }
       }
@@ -371,7 +436,7 @@ export default function Runs() {
       if (failures.length) {
         message.error(failures.join('；'))
       }
-      if (queued || !failures.length) setBatchOpen(false)
+      if (queued || (!failures.length && !busyCount)) setBatchOpen(false)
       load()
     } finally {
       setBatchBusy(false)
@@ -379,15 +444,92 @@ export default function Runs() {
   }
 
   const cancel = async (id: string) => {
-    await apiPost(`/api/jobs/${id}/cancel`)
-    message.info('已请求取消')
-    load()
+    try {
+      await apiPost(`/api/jobs/${id}/cancel`)
+      message.info('已请求取消')
+      load()
+    } catch (e: any) {
+      if (e.response?.data?.code === 'busy') {
+        message.warning(e.response?.data?.detail || '系统正忙，请稍后再试')
+        return
+      }
+      message.error(e.response?.data?.detail || '取消失败')
+    }
   }
 
   const showJob = (job: Job) => {
     setActiveJob(job.id)
     setDrawerJobStatus(job.status)
     setDrawer(true)
+  }
+
+  const liveRun =
+    runs.find((run) => run.status === 'running') || runs.find((run) => run.status === 'queued')
+  const liveJob = liveRun
+    ? jobs.find(
+        (job) =>
+          job.kind === 'run' &&
+          (job as any).profile_id === liveRun.profile_id &&
+          (job.status === 'running' || job.status === 'queued'),
+      )
+    : undefined
+  const liveInfo = periodInfo(liveRun)
+  const liveFindPath = liveRun ? (liveRun.find_path ?? liveRun.inputs?.find_path) : undefined
+  const liveStopYear = liveRun?.stop_year ?? liveRun?.calculated_through
+  const liveName = liveRun ? profileNameMap.get(liveRun.profile_id) || liveRun.scenario_name || liveRun.profile_id : ''
+  const liveRunName = liveRun?.scenario_name || liveRun?.run_id || ''
+  const liveJobId = liveJob?.id
+
+  const jobsRef = useRef<Job[]>([])
+  jobsRef.current = jobs
+
+  useEffect(() => {
+    setLiveTail([])
+    if (!liveJobId) return
+    const job = jobsRef.current.find((item) => item.id === liveJobId)
+    const after = Math.max(-1, Number((job as any)?.log_count ?? 0) - 4)
+    const source = new EventSource(`/api/jobs/${liveJobId}/events?after=${after}`)
+    let tail: string[] = []
+    let timer: number | undefined
+    const flush = () => {
+      timer = undefined
+      setLiveTail(tail.slice(-3))
+    }
+    source.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data)
+        if (typeof data.line === 'string' && data.line) {
+          tail = [...tail, data.line].slice(-3)
+          if (timer == null) timer = window.setTimeout(flush, 250)
+        }
+      } catch {}
+    }
+    source.addEventListener('done', () => source.close())
+    return () => {
+      if (timer != null) window.clearTimeout(timer)
+      source.close()
+    }
+  }, [liveJobId])
+
+  const confirmCancelLive = () => {
+    if (!liveJob) return
+    Modal.confirm({
+      title: '取消这次运行？',
+      content: '会终止当前的 GCAM 求解进程，已生成的文件会保留。',
+      okText: '取消运行',
+      okButtonProps: { danger: true },
+      cancelText: '继续运行',
+      onOk: () => cancel(liveJob.id),
+    })
+  }
+
+  const openRunLog = (run: RunInfo) => {
+    const job = jobs.find((item) => item.result?.run_id === run.run_id)
+    if (job) {
+      showJob(job)
+      return
+    }
+    message.info('这次运行的日志已不在当前任务队列中')
   }
 
   const activeJobObj = jobs.find((j) => j.id === activeJob)
@@ -401,19 +543,100 @@ export default function Runs() {
   const primaryBtnLabel =
     runMode === 'full' ? '开始完整运行' : runMode === 'fast' ? '开始快速验证' : '仅检查配置'
 
+  const queueJobs = useMemo(
+    () =>
+      jobs
+        .filter((job) => job.status === 'running' || job.status === 'queued')
+        .slice()
+        .sort((a, b) => {
+          const rank = (job: Job) => (job.status === 'running' ? 0 : 1)
+          if (rank(a) !== rank(b)) return rank(a) - rank(b)
+          return String((a as any).created_at || '').localeCompare(String((b as any).created_at || ''))
+        }),
+    [jobs],
+  )
+
+  const scopedRuns =
+    histScope === 'current' ? runs.filter((run) => run.profile_id === activeId) : runs
+  const histPageCount = Math.max(1, Math.ceil(scopedRuns.length / 10))
+  const histCurrent = Math.min(histPage, histPageCount)
+  const pageRuns = scopedRuns.slice((histCurrent - 1) * 10, histCurrent * 10)
+
+  const report = inputs?.preflight || null
+  const pfErrors = report?.errors || []
+  const pfWarnings = report?.warnings || []
+  const pfBlocking = !!report?.blocking
+  const pfReminders = pfBlocking ? [] : [...pfErrors, ...pfWarnings]
+
+  const inputsBlocking = !!inputs?.preflight?.blocking
+  const startDisabled =
+    !inputs || (runMode !== 'dry' && inputsBlocking && !rebuildRequested)
+  const blockReason = !inputs
+    ? '正在读取运行输入…'
+    : runMode !== 'dry' && inputsBlocking && !rebuildRequested
+      ? '输入预检未通过，请先修复问题或改用「仅检查配置」'
+      : ''
+  const footHint =
+    blockReason ||
+    (runMode === 'dry'
+      ? '只生成配置，不调用求解器，也不会替换对照基准。'
+      : queueJobs.some((job) => job.status === 'running')
+        ? '当前有任务在运行，本次会排在它之后自动开始。'
+        : queueJobs.length
+          ? '当前有任务在排队，本次会排在它们之后自动开始。'
+          : '队列串行执行，避免多个 GCAM 进程同时占满内存。')
+
+  const modes: { id: RunMode; title: string; badge?: string; desc: string; disabled: boolean }[] = [
+    {
+      id: 'full',
+      title: '完整运行',
+      badge: '推荐',
+      desc: '全时段求解至 2100，生成正式结果数据库。',
+      disabled: false,
+    },
+    {
+      id: 'fast',
+      title: '快速验证',
+      desc: inputs?.find_path
+        ? '标准精度试跑至 2025。已开启气候目标搜索，不能快速验证。'
+        : '标准精度试跑至 2025，适合快速排查新政策或参数是否报错。',
+      disabled: !!inputs?.find_path,
+    },
+    {
+      id: 'dry',
+      title: '仅检查配置',
+      desc: '不求解，只生成本次实际启用的配置供核对。',
+      disabled: false,
+    },
+  ]
+
   return (
-    <div>
+    <div className="gs-page">
       <StepHeader
         step={3}
         title="检查与运行"
-        description="核对当前情景与相比上次运行的全部改动，选择运行模式并跟踪 GCAM 求解进度。"
+        description="核对改动、选择运行方式；正在运行的任务在这里看进度和日志。"
+        extra={
+          <button
+            type="button"
+            className="gs-runs__headbtn"
+            onClick={() => {
+              setBatchChecks({})
+              setBatchDryRun(false)
+              batchForm.resetFields()
+              setBatchOpen(true)
+            }}
+          >
+            <UnorderedListOutlined style={{ fontSize: 16 }} />
+            多情景批量排队
+          </button>
+        }
       />
 
       {!activeId && (
         <Alert
           type="warning"
           showIcon
-          style={{ marginBottom: 16 }}
           message="请先在侧栏顶部选择情景，或到情景库新建一个"
           action={
             <Button type="primary" size="small" onClick={() => nav('/profiles')}>
@@ -423,355 +646,568 @@ export default function Runs() {
         />
       )}
 
-      {/* 卡片 1：运行前核对 */}
-      <Card
-        title={`1. 运行前核对 · ${active?.name || '未选择情景'}`}
-        style={{ marginBottom: 16 }}
-        extra={
-          <Space>
-            <Button size="small" onClick={() => nav('/scenario')}>
-              修改情景设定
-            </Button>
-            <Button size="small" onClick={() => nav('/parameters')}>
-              调整参数
-            </Button>
-          </Space>
-        }
-      >
-        {previewError && (
-          <Alert
-            type="error"
-            showIcon
-            style={{ marginBottom: 12 }}
-            message={previewError}
-            action={
-              <Button size="small" onClick={() => nav('/scenario')}>
-                前往情景设定
-              </Button>
-            }
-          />
-        )}
-        {inputs && (
-          <Descriptions size="small" bordered column={{ xs: 1, sm: 2 }} style={{ marginBottom: 12 }}>
-            <Descriptions.Item label="当前 Profile">{active?.name || activeId}</Descriptions.Item>
-            <Descriptions.Item label="场景名">{inputs.scenario_name || '—'}</Descriptions.Item>
-            <Descriptions.Item label="社会经济输入" span={2}>
-              {inputs.socioeconomics.join('、') || '自定义 / 默认组件'}
-            </Descriptions.Item>
-            <Descriptions.Item label="已启用政策组件" span={2}>
-              <Space wrap size={4}>
-                {inputs.policies.length ? (
-                  inputs.policies.map((p) => (
-                    <Tag color="blue" key={p}>
-                      {p}
-                    </Tag>
-                  ))
-                ) : (
-                  <Text type="secondary">无（纯基准情景）</Text>
-                )}
-                {!!inputs.commented_policies.length && (
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    （已注释：{inputs.commented_policies.join('、')}）
-                  </Text>
-                )}
-              </Space>
-            </Descriptions.Item>
-            <Descriptions.Item label="目标搜索状态" span={2}>
-              {inputs.find_path ? (
-                <Tag color="purple">已开启全时段目标搜索 · {inputs.target_file || '未指定目标文件'}</Tag>
-              ) : (
-                <Tag>未开启（按预设政策运行）</Tag>
-              )}
-            </Descriptions.Item>
-          </Descriptions>
-        )}
-        {inputs?.preflight && (
-          <div style={{ marginBottom: 12 }}>
-            <PreflightPanel report={inputs.preflight} />
-          </div>
-        )}
-        {activeId && (
-          <InputChanges key={activeId} pid={activeId} defaultExpanded={true} title="运行前差异核对（相比上次运行）" />
-        )}
-      </Card>
-
-      {/* 卡片 2：运行模式与启动 */}
-      <Card title="2. 运行模式与启动" style={{ marginBottom: 16 }}>
-        <div className="run-mode-grid">
-          <div
-            role="radio"
-            aria-checked={runMode === 'full'}
-            tabIndex={0}
-            className={`run-mode-card${runMode === 'full' ? ' active' : ''}`}
-            onClick={() => setRunMode('full')}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                setRunMode('full')
-              }
-            }}
-          >
-            <Space style={{ marginBottom: 6 }}>
-              <PlayCircleOutlined style={{ color: '#1668dc' }} />
-              <Text strong>1. 完整运行（推荐）</Text>
-            </Space>
-            <div className="muted">求解全部模型时段并生成 BaseX 结果数据库，用于正式分析与跨情景对比。</div>
-          </div>
-
-          <div
-            role="radio"
-            aria-checked={runMode === 'fast'}
-            aria-disabled={!!inputs?.find_path}
-            tabIndex={inputs?.find_path ? -1 : 0}
-            className={`run-mode-card${runMode === 'fast' ? ' active' : ''}${inputs?.find_path ? ' disabled' : ''}`}
-            onClick={() => {
-              if (!inputs?.find_path) setRunMode('fast')
-            }}
-            onKeyDown={(e) => {
-              if (!inputs?.find_path && (e.key === 'Enter' || e.key === ' ')) {
-                e.preventDefault()
-                setRunMode('fast')
-              }
-            }}
-          >
-            <Space style={{ marginBottom: 6 }}>
-              <ThunderboltOutlined style={{ color: inputs?.find_path ? '#94a3b8' : '#d97706' }} />
-              <Text strong>2. 快速验证（至 2025）</Text>
-            </Space>
-            <div className="muted">
-              {inputs?.find_path
-                ? '已启用目标搜索，需按完整时段求解'
-                : '标准精度求解至 2025 年或更早，适合快速排查新政策或参数是否报错。'}
+      {liveRun && (
+        <section className="gs-card gs-card--lg gs-runs__live" aria-labelledby="runs-live-title">
+          <div className="gs-runs__live-top">
+            <div className="gs-runs__live-main">
+              <span className="gs-runs__pill">
+                <span className="gs-runs__pill-dot" />
+                {liveRun.status === 'queued' ? '排队中' : '正在运行'}
+              </span>
+              <h2 id="runs-live-title" className="gs-runs__live-name">
+                {liveName}
+              </h2>
+              <span className="gs-runs__live-sub">
+                <span className="gs-mono">{liveRunName}</span> ·{' '}
+                {liveRun.validation_only ? '快速验证' : '完整运行'}至 {liveStopYear ?? '—'} ·{' '}
+                {liveFindPath ? '已开启' : '未开启'}气候目标搜索
+              </span>
+            </div>
+            <div className="gs-runs__live-side">
+              <div className="gs-runs__stat">
+                <span className="gs-runs__stat-label">已用时间</span>
+                <span className="gs-runs__stat-value gs-num">
+                  {liveRun.status === 'queued' ? '—' : formatDuration(elapsedSeconds(liveRun))}
+                </span>
+              </div>
+              <div className="gs-runs__stat">
+                <span className="gs-runs__stat-label">求解进度</span>
+                <span className="gs-runs__stat-value gs-num">
+                  {liveInfo.total != null ? (
+                    <>
+                      {liveInfo.completed ?? 0}
+                      <span className="gs-runs__stat-sub"> / {liveInfo.total} 期</span>
+                    </>
+                  ) : (
+                    <span className="gs-runs__stat-sub">—</span>
+                  )}
+                </span>
+              </div>
+              <div className="gs-runs__live-actions">
+                <button
+                  type="button"
+                  className="gs-runs__hbtn"
+                  disabled={!liveJob}
+                  onClick={() => {
+                    if (liveJob) showJob(liveJob)
+                  }}
+                >
+                  <CodeOutlined />
+                  完整日志
+                </button>
+                <button
+                  type="button"
+                  className="gs-runs__hbtn gs-runs__hbtn--danger"
+                  disabled={!liveJob}
+                  onClick={confirmCancelLive}
+                >
+                  取消运行
+                </button>
+              </div>
             </div>
           </div>
 
-          <div
-            role="radio"
-            aria-checked={runMode === 'dry'}
-            tabIndex={0}
-            className={`run-mode-card${runMode === 'dry' ? ' active' : ''}`}
-            onClick={() => setRunMode('dry')}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                setRunMode('dry')
+          <PeriodProgress
+            size="lg"
+            completed={liveInfo.completed}
+            total={liveInfo.total}
+            currentYear={liveInfo.currentYear}
+            years={liveInfo.years}
+            progress={liveJob?.progress}
+          />
+
+          <div className="gs-runs__live-bottom">
+            <div className="gs-runs__legend">
+              <span>
+                <span className="gs-runs__swatch gs-runs__swatch--ok" />
+                已收敛
+              </span>
+              <span>
+                <span className="gs-runs__swatch gs-runs__swatch--run" />
+                正在求解
+              </span>
+              <span>
+                <span className="gs-runs__swatch" />
+                待求解
+              </span>
+            </div>
+            {liveTail.length > 0 && (
+              <div className="gs-runs__log" aria-label="最新日志">
+                {liveTail.map((line, index) => renderLogLine(line, index))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      <div className="gs-runs__cols">
+        <section className="gs-card gs-card--lg gs-runs__launch" aria-labelledby="runs-launch-title">
+          <div className="gs-runs__launch-head">
+            <h2 id="runs-launch-title" className="gs-runs__launch-title">
+              启动新运行 · {active?.name || '未选择情景'}
+            </h2>
+            <p className="gs-runs__launch-desc">以下是本次实际会用到的输入。</p>
+          </div>
+
+          {previewError && (
+            <Alert
+              type="error"
+              showIcon
+              message={previewError}
+              action={
+                <Button size="small" onClick={() => nav('/scenario')}>
+                  前往情景设定
+                </Button>
               }
-            }}
+            />
+          )}
+
+          <dl className="gs-runs__dl">
+            <div className="gs-runs__dl-cell">
+              <dt className="gs-runs__dl-dt">社会经济路线</dt>
+              <dd className="gs-runs__dl-dd">{inputs ? socioLabel(inputs.socioeconomics) : '—'}</dd>
+            </div>
+            <div className="gs-runs__dl-cell">
+              <dt className="gs-runs__dl-dt">政策与约束</dt>
+              <dd className="gs-runs__dl-dd">{inputs ? `${inputs.policies.length} 项启用` : '—'}</dd>
+            </div>
+            <div className="gs-runs__dl-cell">
+              <dt className="gs-runs__dl-dt">气候目标搜索</dt>
+              <dd className="gs-runs__dl-dd">
+                {!inputs ? (
+                  '—'
+                ) : inputs.find_path ? (
+                  <>
+                    已开启 · <span className="gs-mono">{inputs.target_file || '未指定目标文件'}</span>
+                  </>
+                ) : (
+                  '未开启'
+                )}
+              </dd>
+            </div>
+            <div className="gs-runs__dl-cell">
+              <dt className="gs-runs__dl-dt">相比上次运行</dt>
+              <dd className={`gs-runs__dl-dd${pendingChanges > 0 ? ' gs-runs__dl-dd--warn' : ''}`}>
+                {pendingChanges} 项改动
+              </dd>
+            </div>
+          </dl>
+
+          <fieldset className="gs-runs__modes-fieldset">
+            <legend className="gs-runs__modes-legend">运行方式</legend>
+            <div className="gs-runs__modes">
+              {modes.map((mode) => {
+                const selected = runMode === mode.id
+                return (
+                  <button
+                    type="button"
+                    key={mode.id}
+                    aria-pressed={selected}
+                    disabled={mode.disabled}
+                    className={`gs-runs__mode${selected ? ' gs-runs__mode--on' : ''}`}
+                    onClick={() => {
+                      if (!mode.disabled) setRunMode(mode.id)
+                    }}
+                  >
+                    <span className="gs-runs__radio" aria-hidden="true" />
+                    <span className="gs-runs__mode-body">
+                      <span className="gs-runs__mode-title-row">
+                        <span className="gs-runs__mode-title">{mode.title}</span>
+                        {mode.badge && <span className="gs-runs__mode-badge">{mode.badge}</span>}
+                      </span>
+                      <span className="gs-runs__mode-desc">{mode.desc}</span>
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </fieldset>
+
+          {warning && (
+            <div className="gs-alert-warn" role="status">
+              <WarningOutlined className="gs-alert-warn__icon" aria-hidden="true" />
+              <span className="gs-alert-warn__body">{warning}</span>
+            </div>
+          )}
+
+          <Form form={form} layout="vertical" initialValues={{ rebuild: false }} className="gs-runs__form">
+            <div className="gs-runs__fields">
+              <Form.Item
+                name="scenario_name"
+                label="结果名称"
+                className="gs-runs__field gs-runs__field--name"
+              >
+                <Input
+                  className="gs-input-mono"
+                  style={{ height: 40, borderRadius: 10 }}
+                  placeholder={inputs?.scenario_name || '使用情景中的场景名'}
+                />
+              </Form.Item>
+              <Form.Item
+                name="stop_year"
+                label="停止年"
+                className="gs-runs__field gs-runs__field--year"
+              >
+                <Select
+                  allowClear
+                  options={STOP_YEAR_OPTIONS}
+                  style={{ width: '100%', height: 40 }}
+                  disabled={runMode !== 'full' || !!inputs?.find_path}
+                  placeholder={
+                    inputs?.find_path
+                      ? '目标搜索按完整时段'
+                      : runMode === 'fast'
+                        ? '固定至 2025'
+                        : inputs?.stop_year && inputs.stop_year !== '-1'
+                          ? `配置：${inputs.stop_year}`
+                          : '模型末年'
+                  }
+                />
+              </Form.Item>
+              <div className="gs-runs__rebuild">
+                <Form.Item name="rebuild" valuePropName="checked" noStyle>
+                  <Checkbox>强制重建 XML</Checkbox>
+                </Form.Item>
+                <Tooltip
+                  overlayStyle={{ maxWidth: 320 }}
+                  title={
+                    <div className="gs-runs__tip">
+                      <strong>强制重建 XML</strong>
+                      <p>
+                        不复用之前生成好的输入文件，先用 gcamdata 按当前 CSV 数据重新生成全部
+                        XML，再开始求解。
+                      </p>
+                      <p className="gs-runs__tip-sub">
+                        适合：手动改过 gcamdata 源数据，或怀疑上次生成的文件不完整、已过期。
+                      </p>
+                      <p className="gs-runs__tip-sub">
+                        平时不用勾：改了参数会自动重建。勾选后耗时明显更长；运行前检查会在重建完成后再做严格检查。
+                      </p>
+                    </div>
+                  }
+                >
+                  <button type="button" className="gs-runs__help" aria-label="强制重建 XML 是什么">
+                    <QuestionCircleOutlined />
+                  </button>
+                </Tooltip>
+              </div>
+            </div>
+          </Form>
+
+          <div
+            className={`gs-runs__pf${pfBlocking ? ' gs-runs__pf--err' : ''}${!report ? ' gs-runs__pf--muted' : ''}${report && !pfBlocking && !pfReminders.length ? ' gs-runs__pf--ok' : ''}`}
+            aria-labelledby="runs-preflight-title"
           >
-            <Space style={{ marginBottom: 6 }}>
-              <ToolOutlined style={{ color: '#475569' }} />
-              <Text strong>3. 仅检查配置（不求解）</Text>
-            </Space>
-            <div className="muted">仅准备配置与重建必要 XML，不启动 gcam.exe 求解，用于验证路径与文件完整性。</div>
+            <div className="gs-runs__pf-head">
+              <span id="runs-preflight-title" className="gs-runs__pf-title">
+                {!report ? (
+                  '运行前检查读取中…'
+                ) : pfBlocking ? (
+                  <>
+                    <WarningOutlined className="gs-runs__pf-warn-icon" aria-hidden="true" />
+                    运行前检查发现 {pfErrors.length} 个必须处理的问题
+                  </>
+                ) : (
+                  <>
+                    <CheckOutlined className="gs-runs__pf-check" aria-hidden="true" />
+                    运行前检查通过
+                    {pfReminders.length > 0 && (
+                      <>
+                        {' · '}
+                        <span className="gs-runs__pf-remind">{pfReminders.length} 条提醒</span>
+                      </>
+                    )}
+                  </>
+                )}
+              </span>
+              {report && <span className="gs-runs__pf-basis">依据：{preflightBasis(report)}</span>}
+            </div>
+
+            {pfBlocking ? (
+              <div className="gs-runs__pf-errors" role="alert">
+                {pfErrors.map((issue, index) => (
+                  <div key={`${issue.code}-${index}`}>
+                    <p className="gs-runs__pf-err-text">{issue.message}</p>
+                    {(issue.detail || (issue as PreflightReport['errors'][number] & { hint?: string }).hint) && (
+                      <p className="gs-runs__pf-err-hint">
+                        {issue.detail || (issue as PreflightReport['errors'][number] & { hint?: string }).hint}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : pfReminders.length > 0 ? (
+              <ul className="gs-runs__pf-list">
+                {pfReminders.map((issue, index) => (
+                  <li key={`${issue.code}-${index}`}>
+                    <span className="gs-runs__pf-dot" aria-hidden="true" />
+                    <span>{issue.message}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+
+            <span className="gs-runs__pf-note">
+              有「必须处理」的问题时，开始按钮会变灰并写明原因；「仅检查配置」始终可用。
+            </span>
+          </div>
+
+          <div className="gs-runs__foot">
+            <span className="gs-runs__hint">
+              <InfoCircleOutlined aria-hidden="true" />
+              {footHint}
+            </span>
+            <Button
+              type="primary"
+              className="gs-runs__cta"
+              icon={<CaretRightFilled />}
+              disabled={startDisabled}
+              loading={starting}
+              onClick={start}
+              title={blockReason || undefined}
+            >
+              {primaryBtnLabel}
+            </Button>
+          </div>
+        </section>
+
+        <aside className="gs-runs__side" aria-label="改动与队列">
+          {activeId && (
+            <InputChanges
+              key={activeId}
+              pid={activeId}
+              variant="aside"
+              footer={
+                <button
+                  type="button"
+                  className="gs-linkbtn gs-runs__changes-link"
+                  onClick={() => nav('/scenario')}
+                >
+                  回到情景设定修改
+                </button>
+              }
+            />
+          )}
+
+          <section className="gs-card gs-side-card" aria-labelledby="runs-queue-title">
+            <h2 id="runs-queue-title" className="gs-side-title">
+              任务队列
+            </h2>
+            {queueJobs.length ? (
+              <ol className="gs-runs__queue">
+                {queueJobs.map((job, index) => {
+                  const running = job.status === 'running'
+                  const title =
+                    job.kind === 'run' && (job as any).profile_id
+                      ? profileNameMap.get((job as any).profile_id) || job.title
+                      : job.title
+                  return (
+                    <li key={job.id} className={`gs-runs__qitem${running ? ' gs-runs__qitem--run' : ''}`}>
+                      <span className="gs-runs__qnum gs-num">{index + 1}</span>
+                      <span className="gs-runs__qmain">
+                        <span className="gs-runs__qtitle">{title}</span>
+                        <span className="gs-runs__qsub">
+                          {running
+                            ? `运行中 · ${formatClock((job as any).started_at || (job as any).created_at)} 开始`
+                            : '排队中'}
+                        </span>
+                      </span>
+                      {!running && (
+                        <button
+                          type="button"
+                          className="gs-linkbtn gs-runs__qremove"
+                          onClick={() => cancel(job.id)}
+                        >
+                          移出
+                        </button>
+                      )}
+                    </li>
+                  )
+                })}
+              </ol>
+            ) : (
+              <p className="gs-runs__empty">队列是空的</p>
+            )}
+          </section>
+        </aside>
+      </div>
+
+      <section className="gs-card gs-card--lg gs-runs__hist" aria-labelledby="runs-hist-title">
+        <div className="gs-runs__hist-head">
+          <h2 id="runs-hist-title" className="gs-runs__hist-title">
+            运行历史
+          </h2>
+          <div className="gs-runs__seg" role="group" aria-label="筛选运行历史">
+            <button
+              type="button"
+              aria-pressed={histScope === 'current'}
+              className={`gs-runs__segbtn${histScope === 'current' ? ' gs-runs__segbtn--on' : ''}`}
+              onClick={() => setHistScope('current')}
+            >
+              当前情景
+            </button>
+            <button
+              type="button"
+              aria-pressed={histScope === 'all'}
+              className={`gs-runs__segbtn${histScope === 'all' ? ' gs-runs__segbtn--on' : ''}`}
+              onClick={() => setHistScope('all')}
+            >
+              全部情景
+            </button>
           </div>
         </div>
+        <p className="gs-runs__hist-desc">
+          「目标」看气候目标是否确认达成；「用途」决定结果能否写进结论。模型算完但目标没达成的运行也能做诊断查询，只是会一路带着「仅供诊断」标记，包括 AI 智能体报告。
+        </p>
 
-        {warning && <Alert type="warning" showIcon message={warning} style={{ marginBottom: 12 }} />}
+        {pageRuns.length ? (
+          <div className="gs-tbl-wrap">
+            <table className="gs-tbl">
+              <thead>
+                <tr>
+                  <th scope="col">结果名称</th>
+                  <th scope="col">方式</th>
+                  <th scope="col">运行</th>
+                  <th scope="col">目标</th>
+                  <th scope="col">用途</th>
+                  <th scope="col">求解至</th>
+                  <th scope="col">耗时</th>
+                  <th scope="col">开始时间</th>
+                  <th scope="col">
+                    <span className="gs-sr">操作</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {pageRuns.map((run) => {
+                  const view = describeRunStatus(run)
+                  const note = run.status === 'failed' || run.status === 'error' ? failureNote(run) : ''
+                  const canQuery = run.results_available ?? run.status === 'success'
+                  const isDryRun = run.status === 'dry-run'
+                  const solvedTo = run.calculated_through ?? run.stop_year
+                  return (
+                    <tr key={run.run_id}>
+                      <td>
+                        <span className="gs-mono">{run.scenario_name || run.run_id}</span>
+                      </td>
+                      <td>{runModeLabel(run)}</td>
+                      <td>
+                        <span
+                          className={
+                            view.run.tone === 'err'
+                              ? 'gs-tone--err gs-runs__cell-text'
+                              : view.run.tone === 'run'
+                                ? 'gs-tone--run gs-runs__cell-text'
+                                : view.run.tone === 'muted'
+                                  ? 'gs-tone--muted gs-runs__cell-text'
+                                  : 'gs-runs__cell-text'
+                          }
+                        >
+                          {view.run.label}
+                          {note ? ` · ${note}` : ''}
+                        </span>
+                      </td>
+                      <td>
+                        {view.target ? (
+                          <span className={`gs-status ${toneClass(view.target.tone)}`}>
+                            <span className="gs-status__dot" />
+                            {view.target.label}
+                          </span>
+                        ) : (
+                          <span className="gs-tbl__muted">—</span>
+                        )}
+                      </td>
+                      <td>
+                        {view.use ? (
+                          view.use.key === 'diagnostic' ? (
+                            <Tooltip
+                              title={
+                                run.result_note ||
+                                run.target_error ||
+                                '模型已算完，但政策目标搜索未达标，结果仅供诊断'
+                              }
+                            >
+                              <span className={`gs-chip gs-chip--${view.use.tone}`}>{view.use.label}</span>
+                            </Tooltip>
+                          ) : (
+                            <span className={`gs-chip gs-chip--${view.use.tone}`}>{view.use.label}</span>
+                          )
+                        ) : (
+                          <span className="gs-tbl__muted">—</span>
+                        )}
+                      </td>
+                      <td className="gs-num">
+                        {solvedTo != null ? (
+                          solvedTo
+                        ) : (
+                          <span className="gs-tbl__muted">—</span>
+                        )}
+                      </td>
+                      <td className="gs-num">{formatDuration(run.elapsed_sec)}</td>
+                      <td className="gs-num gs-runs__when">{formatWhen(run.created_at) || '—'}</td>
+                      <td>
+                        <span className="gs-runs__ops">
+                          {isDryRun ? (
+                            <button type="button" className="gs-linkbtn" onClick={() => openRunLog(run)}>
+                              检查报告
+                            </button>
+                          ) : (
+                            <>
+                              {canQuery && (
+                                <button
+                                  type="button"
+                                  className="gs-linkbtn"
+                                  onClick={() => nav(`/results?runId=${encodeURIComponent(run.run_id)}`)}
+                                >
+                                  {view.use?.key === 'diagnostic' ? '诊断查询' : '查看结果'}
+                                </button>
+                              )}
+                              {canQuery && <span className="gs-runs__sep">|</span>}
+                              <button
+                                type="button"
+                                className="gs-linkbtn gs-runs__link-muted"
+                                onClick={() => openRunLog(run)}
+                              >
+                                日志
+                              </button>
+                            </>
+                          )}
+                        </span>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="gs-runs__empty">尚无运行记录</p>
+        )}
 
-        <Form form={form} layout="inline" initialValues={{ rebuild: false }}>
-          <Form.Item name="scenario_name" label="结果名称">
-            <Input style={{ width: 220 }} placeholder={inputs?.scenario_name || '使用情景中的场景名'} />
-          </Form.Item>
-          <Form.Item name="stop_year" label="停止年">
-            <InputNumber
-              min={2021}
-              max={2100}
-              disabled={runMode !== 'full' || !!inputs?.find_path}
-              placeholder={
-                inputs?.find_path
-                  ? '目标搜索按完整时段'
-                  : runMode === 'fast'
-                    ? '固定至 2025'
-                    : inputs?.stop_year && inputs.stop_year !== '-1'
-                      ? `配置：${inputs.stop_year}`
-                      : '模型末年'
-              }
-              style={{ width: 165 }}
-            />
-          </Form.Item>
-          <Form.Item name="rebuild" label="强制重建 XML" valuePropName="checked">
-            <Switch />
-          </Form.Item>
-          <Form.Item>
-            <Space wrap>
-              <Button
-                type="primary"
-                icon={<PlayCircleOutlined />}
-                disabled={
-                  !inputs ||
-                  (runMode !== 'dry' && !!inputs.preflight?.blocking && !rebuildRequested)
-                }
-                loading={starting}
-                onClick={start}
-                title={
-                  inputs?.preflight?.blocking && runMode !== 'dry' && !rebuildRequested
-                    ? '输入预检未通过，请先修复问题或改用「仅检查配置」'
-                    : undefined
-                }
-              >
-                {primaryBtnLabel}
-              </Button>
-              <Button
-                icon={<UnorderedListOutlined />}
-                onClick={() => {
-                  setBatchChecks({})
-                  setBatchDryRun(false)
-                  batchForm.resetFields()
-                  setBatchOpen(true)
-                }}
-              >
-                多情景批量排队
-              </Button>
-            </Space>
-          </Form.Item>
-        </Form>
-        <div className="muted" style={{ marginTop: 8 }}>
-          修改 CSV 后会自动触发 R 重建派生 XML；队列串行执行，避免多个 GCAM 进程同时占满内存。
-        </div>
-      </Card>
-
-      {/* 卡片 3：任务队列 */}
-      <Card
-        title="3. 任务队列"
-        extra={
-          <Button size="small" icon={<ReloadOutlined />} onClick={load}>
-            刷新
-          </Button>
-        }
-        style={{ marginBottom: 16 }}
-      >
-        <Table
-          size="small"
-          rowKey="id"
-          dataSource={jobs}
-          pagination={{ pageSize: 8 }}
-          locale={{ emptyText: '当前没有后台任务' }}
-          columns={[
-            { title: '任务', dataIndex: 'title' },
-            {
-              title: '类型',
-              dataIndex: 'kind',
-              width: 100,
-              render: (v) => <Tag>{JOB_KIND[v] || v}</Tag>,
-            },
-            {
-              title: '状态',
-              dataIndex: 'status',
-              width: 110,
-              render: (v) => {
-                const st = JOB_STATUS[v] || { label: v, color: 'default' }
-                return <Tag color={st.color}>{st.label}</Tag>
-              },
-            },
-            { title: '日志行数', dataIndex: 'log_count', width: 90 },
-            {
-              title: '操作',
-              width: 180,
-              render: (_, r) => (
-                <Space>
-                  <Button size="small" onClick={() => showJob(r)}>
-                    查看日志
-                  </Button>
-                  {['queued', 'running'].includes(r.status) && (
-                    <Button size="small" danger icon={<StopOutlined />} onClick={() => cancel(r.id)}>
-                      取消
-                    </Button>
-                  )}
-                </Space>
-              ),
-            },
-          ]}
-        />
-      </Card>
-
-      {/* 卡片 4：运行历史 */}
-      <Card title="4. 运行历史">
-        <Table
-          size="small"
-          rowKey="run_id"
-          dataSource={runs}
-          pagination={{ pageSize: 10 }}
-          locale={{ emptyText: '尚无运行记录' }}
-          columns={[
-            { title: 'Run ID', dataIndex: 'run_id', width: 185 },
-            {
-              title: '所属情景',
-              dataIndex: 'profile_id',
-              render: (pid) => profileNameMap.get(pid) || pid,
-            },
-            { title: '场景', dataIndex: 'scenario_name' },
-            {
-              title: '状态',
-              dataIndex: 'status',
-              render: (v, r) => {
-                const st = RUN_STATUS[v || ''] || { label: v || '未知', color: 'default' }
-                const targetInfo = describeTargetStatus(r)
-                return (
-                  <Space direction="vertical" size={0}>
-                    <Space size={4} wrap>
-                      <Tag color={st.color}>{st.label}</Tag>
-                      {targetInfo && <Tag color={targetInfo.color}>{targetInfo.label}</Tag>}
-                    </Space>
-                    {r.input_errors?.map((w) => (
-                      <Text type="danger" key={w} style={{ fontSize: 11 }}>
-                        {w}
-                      </Text>
-                    ))}
-                    {r.input_warnings?.map((w) => (
-                      <Text type="warning" key={w} style={{ fontSize: 11 }}>
-                        {w}
-                      </Text>
-                    ))}
-                    {r.result_note && r.status !== 'success' && (
-                      <Text type="warning" style={{ fontSize: 11 }}>
-                        {r.result_note}
-                      </Text>
-                    )}
-                    {r.error && (
-                      <Text type="danger" style={{ fontSize: 11 }}>
-                        {r.error}
-                      </Text>
-                    )}
-                  </Space>
-                )
-              },
-            },
-            { title: '阶段', dataIndex: 'stage', render: (v: string) => stageNames[v] || '—' },
-            { title: '耗时', dataIndex: 'elapsed_sec', render: (v) => (v ? `${Math.round(v)} s` : '-') },
-            {
-              title: '创建时间',
-              dataIndex: 'created_at',
-              render: (v) => (v ? String(v).replace('T', ' ').slice(0, 19) : '-'),
-            },
-            {
-              title: '操作',
-              width: 190,
-              render: (_, r) => {
-                const canAnalyze = r.results_available ?? r.status === 'success'
-                const targetInfo = describeTargetStatus(r)
-                return canAnalyze ? (
-                  <Space size={6} wrap>
-                    <Button
-                      type="primary"
-                      size="small"
-                      onClick={() => nav(`/results?runId=${encodeURIComponent(r.run_id)}`)}
-                    >
-                      分析结果 →
-                    </Button>
-                    {r.status !== 'success' && (
-                      <Tooltip title={r.result_note || r.target_error || '模型已算完，但政策目标搜索未达标，结果仅供诊断'}>
-                        <Tag color="orange">{targetInfo?.label === '目标搜索失败' ? '仅供诊断 · 搜索失败' : '仅供诊断'}</Tag>
-                      </Tooltip>
-                    )}
-                  </Space>
-                ) : (
-                  <Text type="secondary">—</Text>
-                )
-              },
-            },
-          ]}
-        />
-      </Card>
+        {histPageCount > 1 && (
+          <div className="gs-runs__pager">
+            <button
+              type="button"
+              className="gs-btn-default gs-runs__pagebtn"
+              disabled={histCurrent <= 1}
+              onClick={() => setHistPage(histCurrent - 1)}
+            >
+              上一页
+            </button>
+            <span className="gs-runs__pagetext gs-num">
+              第 {histCurrent} / {histPageCount} 页
+            </span>
+            <button
+              type="button"
+              className="gs-btn-default gs-runs__pagebtn"
+              disabled={histCurrent >= histPageCount}
+              onClick={() => setHistPage(histCurrent + 1)}
+            >
+              下一页
+            </button>
+          </div>
+        )}
+      </section>
 
       <Modal
         title="多情景批量排队（串行运行）"
@@ -801,7 +1237,7 @@ export default function Runs() {
           <Form.Item label="运行方式">
             <Space>
               <Switch checked={batchDryRun} onChange={setBatchDryRun} />
-              <Text>{batchDryRun ? '仅检查配置（不启动 R/GCAM）' : '正式运行（预检不通过的情景会被拦截）'}</Text>
+              <span>{batchDryRun ? '仅检查配置（不启动 R/GCAM）' : '正式运行（预检不通过的情景会被拦截）'}</span>
             </Space>
           </Form.Item>
         </Form>
@@ -821,14 +1257,59 @@ export default function Runs() {
                 title: '输入预检',
                 render: (_, row) => {
                   const item = batchChecks[row.id]
-                  if (!item) return <Tag>预检中…</Tag>
-                  if (item.error) return <Text type="danger">{item.error}</Text>
+                  if (!item)
+                    return (
+                      <span className="gs-status gs-status--muted">
+                        <span className="gs-status__dot" />
+                        预检中…
+                      </span>
+                    )
+                  if (item.error) {
+                    return (
+                      <span className="gs-status gs-status--err">
+                        <span className="gs-status__dot" />
+                        {item.error}
+                      </span>
+                    )
+                  }
                   const report = item.inputs?.preflight
-                  if (!report) return <Tag>无预检结果</Tag>
-                  if (report.blocking) return <Tag color="red">有 {report.error_count || report.errors.length} 个错误</Tag>
-                  if (report.errors?.length) return <Tag color="orange">有 {report.errors.length} 个待确认问题</Tag>
-                  if (report.warnings?.length) return <Tag color="gold">{report.warnings.length} 条提示</Tag>
-                  return <Tag color="green">通过</Tag>
+                  if (!report)
+                    return (
+                      <span className="gs-status gs-status--muted">
+                        <span className="gs-status__dot" />
+                        无预检结果
+                      </span>
+                    )
+                  if (report.blocking) {
+                    return (
+                      <span className="gs-status gs-status--err">
+                        <span className="gs-status__dot" />
+                        有 {report.error_count || report.errors.length} 个错误
+                      </span>
+                    )
+                  }
+                  if (report.errors?.length) {
+                    return (
+                      <span className="gs-status gs-status--warn">
+                        <span className="gs-status__dot" />
+                        有 {report.errors.length} 个待确认问题
+                      </span>
+                    )
+                  }
+                  if (report.warnings?.length) {
+                    return (
+                      <span className="gs-status gs-status--warn">
+                        <span className="gs-status__dot" />
+                        {report.warnings.length} 条提示
+                      </span>
+                    )
+                  }
+                  return (
+                    <span className="gs-status gs-status--ok">
+                      <span className="gs-status__dot" />
+                      通过
+                    </span>
+                  )
                 },
               },
               {
@@ -836,18 +1317,26 @@ export default function Runs() {
                 render: (_, row) => {
                   const item = batchChecks[row.id]
                   const report = item?.inputs?.preflight
-                  if (!report) return <Text type="secondary">—</Text>
+                  if (!report) return <span className="gs-tbl__muted">—</span>
                   const messages = [...(report.errors || []), ...(report.warnings || [])].map((i) => i.message)
-                  if (!messages.length) return <Text type="secondary">—</Text>
+                  if (!messages.length) return <span className="gs-tbl__muted">—</span>
                   return (
-                    <Space direction="vertical" size={2}>
+                    <div>
                       {messages.slice(0, 3).map((text, index) => (
-                        <Text key={index} type={index < (report.errors?.length || 0) ? 'danger' : 'warning'} style={{ fontSize: 12 }}>
+                        <div
+                          key={index}
+                          className={index < (report.errors?.length || 0) ? 'gs-tone--err' : 'gs-tone--warn'}
+                          style={{ fontSize: 12 }}
+                        >
                           {text}
-                        </Text>
+                        </div>
                       ))}
-                      {messages.length > 3 && <Text type="secondary" style={{ fontSize: 12 }}>还有 {messages.length - 3} 条…</Text>}
-                    </Space>
+                      {messages.length > 3 && (
+                        <div className="gs-tbl__muted" style={{ fontSize: 12 }}>
+                          还有 {messages.length - 3} 条…
+                        </div>
+                      )}
+                    </div>
                   )
                 },
               },

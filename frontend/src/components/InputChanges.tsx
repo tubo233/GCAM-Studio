@@ -196,11 +196,14 @@ export default function InputChanges({
   defaultExpanded = false,
   title = '相比上次运行',
   variant = 'default',
+  footer,
 }: {
   pid: string
   defaultExpanded?: boolean
   title?: string
   variant?: 'default' | 'aside'
+  /** aside 卡片底部内容；不传时显示默认说明文字 */
+  footer?: React.ReactNode
 }) {
   const version = useInputVersion()
   const [data, setData] = useState<Report>()
@@ -337,7 +340,7 @@ export default function InputChanges({
           </div>
         )}
 
-        <span className="gs-change__foot">运行前会在「检查与运行」再核对一次。</span>
+        {footer ?? <span className="gs-change__foot">运行前会在「检查与运行」再核对一次。</span>}
       </section>
     )
   }
