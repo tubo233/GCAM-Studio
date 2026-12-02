@@ -72,7 +72,7 @@ export function StepHeader({
   step?: number
   eyebrow?: string
   title: string
-  description: string
+  description?: string
   tags?: React.ReactNode
   extra?: React.ReactNode
 }) {
@@ -90,7 +90,7 @@ export function StepHeader({
           <h1 className="step-header-title">{title}</h1>
           {tags}
         </div>
-        <p className="step-header-desc">{description}</p>
+        {description && <p className="step-header-desc">{description}</p>}
       </div>
       {extra && <Space wrap>{extra}</Space>}
     </div>
