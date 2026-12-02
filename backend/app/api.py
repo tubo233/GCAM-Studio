@@ -856,7 +856,14 @@ def api_builds(pid: str) -> dict[str, Any]:
 
 @app.post("/api/profiles/{pid}/build")
 def api_start_build(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    _require_profile(pid)
+    from .storage_api import require_no_maintenance
+
+    require_no_maintenance()
+    try:
+        _require_profile(pid)
+    except Exception:
+        require_no_maintenance()
+        raise
 
     def fn(job: jobs.Job) -> Any:
         job.log(f"开始生成 XML：{pid}")
@@ -869,37 +876,44 @@ def api_start_build(pid: str, body: dict[str, Any] = Body(default={})) -> dict[s
 
 @app.post("/api/profiles/{pid}/run")
 def api_start_run(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    _require_profile(pid)
-    for key in ("stop_year", "stop_period", "max_parallelism"):
-        if body.get(key) is not None and (isinstance(body[key], bool) or not isinstance(body[key], int)):
-            raise HTTPException(400, f"{key} 必须是整数。")
-    if body.get("stop_year") is not None and not 1975 <= body["stop_year"] <= 2100:
-        raise HTTPException(400, "停止年必须在 1975–2100 之间。")
+    from .storage_api import require_no_maintenance
 
-    raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
-    if body.get("config_revision") and body["config_revision"] != scenario_config.revision(raw):
-        if not body.get("dry_run"):
-            raise HTTPException(409, "主配置在预检后已更新，请重新检查后再提交正式运行。")
-    build = None
-    build_id = body.get("build_id")
-    if build_id:
-        for candidate in _list_builds(pid):
-            if candidate.get("build_id") == build_id:
-                build = candidate
-                break
-        if build is None:
-            raise HTTPException(400, f"找不到指定的 XML 构建：{build_id}。")
+    require_no_maintenance()
+    try:
+        _require_profile(pid)
+        for key in ("stop_year", "stop_period", "max_parallelism"):
+            if body.get(key) is not None and (isinstance(body[key], bool) or not isinstance(body[key], int)):
+                raise HTTPException(400, f"{key} 必须是整数。")
+        if body.get("stop_year") is not None and not 1975 <= body["stop_year"] <= 2100:
+            raise HTTPException(400, "停止年必须在 1975–2100 之间。")
 
-    report = preflight.check_profile(
-        pid, build=build, fast_mode=bool(body.get("fast_mode")), rebuild=bool(body.get("rebuild")),
-    )
-    if not body.get("dry_run") and report.get("blocking"):
-        coverage = report.get("provincial_coverage") or {}
-        if coverage.get("blocking"):
-            raise HTTPException(
-                400, detail=provincial_integration.blocking_detail(coverage, "运行"),
-            )
-        raise HTTPException(400, preflight.block_message(report))
+        raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
+        if body.get("config_revision") and body["config_revision"] != scenario_config.revision(raw):
+            if not body.get("dry_run"):
+                raise HTTPException(409, "主配置在预检后已更新，请重新检查后再提交正式运行。")
+        build = None
+        build_id = body.get("build_id")
+        if build_id:
+            for candidate in _list_builds(pid):
+                if candidate.get("build_id") == build_id:
+                    build = candidate
+                    break
+            if build is None:
+                raise HTTPException(400, f"找不到指定的 XML 构建：{build_id}。")
+
+        report = preflight.check_profile(
+            pid, build=build, fast_mode=bool(body.get("fast_mode")), rebuild=bool(body.get("rebuild")),
+        )
+        if not body.get("dry_run") and report.get("blocking"):
+            coverage = report.get("provincial_coverage") or {}
+            if coverage.get("blocking"):
+                raise HTTPException(
+                    400, detail=provincial_integration.blocking_detail(coverage, "运行"),
+                )
+            raise HTTPException(400, preflight.block_message(report))
+    except Exception:
+        require_no_maintenance()
+        raise
 
     def fn(job: jobs.Job) -> Any:
         job.check_cancelled()
@@ -1055,23 +1069,30 @@ def api_run_results(run_id: str) -> dict[str, Any]:
 
 @app.post("/api/runs/{run_id}/query")
 def api_run_query(run_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    try:
-        run = gcam_run.find_run(run_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, str(exc))
-    query_ids = body.get("query_ids") or []
-    name = body.get("name") or "查询结果"
-    db_path = Path(run["db"]) if run.get("db") else None
-    has_db = db_path is not None and db_path.is_dir() and any(db_path.glob("*.basex"))
-    if not has_db:
-        raise HTTPException(400, "该运行没有有效数据库。")
-    # A run may have failed in the policy target search after the model body
-    # already solved every period. Those results are sound and queryable; the
-    # run is flagged as diagnostic and not meeting the climate target.
-    if run.get("status") != "success" and not gcam_run.results_usable(run):
-        raise HTTPException(400, "该运行尚未成功完成，或没有有效数据库。")
+    from .storage_api import require_no_maintenance
 
-    scope_info = _run_scope_payload(run)
+    require_no_maintenance()
+    try:
+        try:
+            run = gcam_run.find_run(run_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+        query_ids = body.get("query_ids") or []
+        name = body.get("name") or "查询结果"
+        db_path = Path(run["db"]) if run.get("db") else None
+        has_db = db_path is not None and db_path.is_dir() and any(db_path.glob("*.basex"))
+        if not has_db:
+            raise HTTPException(400, "该运行没有有效数据库。")
+        # A run may have failed in the policy target search after the model body
+        # already solved every period. Those results are sound and queryable; the
+        # run is flagged as diagnostic and not meeting the climate target.
+        if run.get("status") != "success" and not gcam_run.results_usable(run):
+            raise HTTPException(400, "该运行尚未成功完成，或没有有效数据库。")
+
+        scope_info = _run_scope_payload(run)
+    except Exception:
+        require_no_maintenance()
+        raise
 
     def fn(job: jobs.Job) -> Any:
         job.check_cancelled()
@@ -1798,3 +1819,8 @@ def agent_export(request: Request, body: Any = Body(...)) -> FileResponse:
         media_type=media_type,
         filename=filename,
     )
+
+
+from .storage_api import register_storage_routes
+
+register_storage_routes(app, _require_local)
