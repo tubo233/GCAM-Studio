@@ -1427,11 +1427,27 @@ def _require_chat_console(request: Request) -> None:
             raise HTTPException(403, "请从本机 Studio 页面使用 AI 智能体。")
 
 
+from .services import local_secrets as _local_secrets
+from .services.diagnostic_export import register_routes as _register_secret_diagnostic_routes
+
+
 @app.get("/api/chat/status")
 def chat_status(request: Request) -> dict[str, Any]:
     _require_chat_console(request)
-    return _ok({"configured": chat_svc.configured(), "model": SETTINGS.llm_model,
-                "api_key_configured": bool(llm_api_key())})
+    key_info = _local_secrets.llm_key_status()
+    return _ok({
+        "configured": chat_svc.configured(),
+        "model": SETTINGS.llm_model,
+        "api_key_configured": key_info["state"] == "set",
+        "key": key_info,
+    })
+
+
+_register_secret_diagnostic_routes(
+    app,
+    require_local=_require_local,
+    require_chat_console=_require_chat_console,
+)
 
 
 @app.post("/api/chat/models")

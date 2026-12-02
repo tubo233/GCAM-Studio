@@ -5,8 +5,9 @@ Design notes
 * Two-phase LLM call: a non-streaming decision phase that may call read-only
   data tools, followed by buffered draft generation and server validation.
   Only the final validated answer is sent over SSE.
-* The LLM key is read from the environment (``GCAM_STUDIO_LLM_API_KEY``) and
-  is never persisted to settings.json or returned by the API.
+* The LLM key is read from DPAPI local secret storage first, falling back to
+  ``GCAM_STUDIO_LLM_API_KEY`` only when no saved secret exists, and is never
+  persisted to settings.json or returned by the API.
 * All data access is read-only. This module never edits CSV/XML and never
   triggers a model run.
 """
@@ -26,12 +27,12 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from ..config import PATHS, SETTINGS, chat_template_file, llm_api_key
+from ..config import PATHS, SETTINGS, chat_template_file
 from ..db import db_path, get_row, list_rows
 from . import agent_assets
 from . import catalog as catalog_svc
 from . import csv_engine
-from . import gcam_run, profiles, queries
+from . import gcam_run, local_secrets, profiles, queries
 from .agent_metrics import calculate_metric, describe_metric
 from .agent_reports import APPENDIX_TITLE, _DIRECTIONS, _TARGET_CLAIM, create_report
 
@@ -884,47 +885,101 @@ def valid_base_url(base: str) -> bool:
         return False
 
 
+_BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
+_HEADER_SECRET_RE = re.compile(
+    r"(?i)\b(authorization|x-api-key|api[-_]?key|proxy-authorization)\s*[:=]\s*[^\s,;\"']+"
+)
+_TOKEN_PREFIX_RE = re.compile(r"\b(?:sk|pk|rk|ak)-[A-Za-z0-9_-]{6,}")
+_URL_USERINFO_RE = re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@")
+_URL_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:key|api_key|apikey|token|secret|password|auth)=)[^&\s#\"']+",
+    re.I,
+)
+
+
+def _active_llm_key() -> str:
+    return local_secrets.get_llm_key()
+
+
+def _redact_secret_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Scrub known API keys, proxy credentials, Bearer headers, and query tokens from text."""
+    out = str(text or "")
+    candidates: list[str] = []
+    for candidate in extra_secrets:
+        if isinstance(candidate, str) and len(candidate.strip()) >= 4:
+            candidates.append(candidate.strip())
+    for getter in (local_secrets.get_llm_key, local_secrets.get_proxy_secret):
+        try:
+            val = getter()
+        except Exception:
+            val = None
+        if isinstance(val, str) and len(val.strip()) >= 4:
+            candidates.append(val.strip())
+    for secret in sorted(set(candidates), key=len, reverse=True):
+        out = out.replace(secret, "***")
+    out = _BEARER_RE.sub(lambda m: f"{m.group(1)} ***", out)
+    out = _HEADER_SECRET_RE.sub(lambda m: f"{m.group(1)}: ***", out)
+    out = _TOKEN_PREFIX_RE.sub("***", out)
+    out = _URL_USERINFO_RE.sub(r"\1***:***@", out)
+    out = _URL_QUERY_SECRET_RE.sub(r"\1***", out)
+    return out
+
+
 def configured() -> bool:
-    return bool(valid_base_url(SETTINGS.llm_base_url.strip()) and SETTINGS.llm_model.strip() and llm_api_key())
+    return bool(valid_base_url(SETTINGS.llm_base_url.strip()) and SETTINGS.llm_model.strip() and _active_llm_key())
 
 
-def _llm_error_detail(resp: httpx.Response) -> str:
-    """Turn a provider error response into a message the user can act on.
+def _safe_test_http_error(resp: httpx.Response, *, api_key: str = "") -> str:
+    """Return a sanitized user-facing error for /api/chat/test without leaking provider body secrets."""
+    code = resp.status_code
+    if code in (401, 403):
+        msg = f"模型服务拒绝凭据（HTTP {code}），请检查所保存的 API Key 或环境变量 GCAM_STUDIO_LLM_API_KEY。"
+    elif code == 429:
+        msg = "模型服务请求过于频繁（HTTP 429），请稍后重试。"
+    elif code >= 500:
+        msg = f"模型服务暂时不可用（HTTP {code}），请稍后重试。"
+    elif code == 404:
+        msg = "大模型接口返回 HTTP 404，请检查接口地址是否为 OpenAI 兼容的 /v1 路径。"
+    elif code == 400:
+        hint_token = ""
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            raw_msg = ""
+            if isinstance(err, dict):
+                raw_msg = str(err.get("message") or err.get("code") or err.get("type") or "")
+            elif isinstance(err, str):
+                raw_msg = err
+            low = raw_msg.lower()
+            if "unknown model" in low:
+                hint_token = "unknown model"
+            elif "model_not_found" in low or "model not found" in low or "does not exist" in low:
+                hint_token = "model not found"
+            elif "invalid model" in low:
+                hint_token = "invalid model"
+        if hint_token:
+            msg = f"大模型接口返回 HTTP 400（{hint_token}）。请检查模型名是否与该 Key 实际支持的模型一致。"
+        else:
+            msg = "大模型接口返回 HTTP 400，请检查模型名是否与该 Key 实际支持的模型一致。"
+    else:
+        msg = f"大模型接口返回 HTTP {code}，请检查服务与模型配置。"
+    return _redact_secret_text(msg, (api_key,))
 
-    Providers answer OpenAI-compatible routes with ``{"error": {"message": ...}}``
-    and that message usually names the actual cause (wrong model name, bad key,
-    unsupported parameter). Showing only the status code hides the one detail
-    the user needs, so surface it and keep the wording specific.
-    """
-    detail = ""
-    try:
-        payload = resp.json()
-    except ValueError:
-        payload = None
-    if isinstance(payload, dict):
-        err = payload.get("error")
-        if isinstance(err, dict):
-            detail = str(err.get("message") or err.get("type") or "").strip()
-        elif isinstance(err, str):
-            detail = err.strip()
-        if not detail:
-            detail = str(payload.get("message") or "").strip()
-    if not detail:
-        detail = (resp.text or "").strip()[:300]
-    if not detail:
-        return f"大模型接口返回 HTTP {resp.status_code}，请检查服务与模型配置。"
-    return f"大模型接口返回 HTTP {resp.status_code}：{detail}"
 
-
-def _llm_error_hint(resp: httpx.Response) -> str:
-    """Extra, concrete advice for the most common misconfigurations."""
-    if resp.status_code in (401, 403):
-        return "请检查 API Key（启动进程需能读到环境变量 GCAM_STUDIO_LLM_API_KEY）。"
-    if resp.status_code == 404:
-        return "请检查接口地址是否为 OpenAI 兼容的 /v1 路径。"
-    if resp.status_code == 400:
-        return "请检查模型名是否与该 Key 实际支持的模型一致。"
-    return "请检查服务与模型配置。"
+def _safe_stream_http_error(status_code: int) -> str:
+    """Return a fixed Chinese status error for streaming without inspecting provider error bodies."""
+    if status_code in (401, 403):
+        return "模型服务拒绝凭据，请检查所保存的 API Key 或环境变量。"
+    if status_code == 404:
+        return "模型服务接口地址无效（HTTP 404），请检查是否为 OpenAI 兼容的 /v1 路径。"
+    if status_code == 429:
+        return "模型服务请求过于频繁（HTTP 429），请稍后重试。"
+    if status_code >= 500:
+        return f"模型服务暂时不可用（HTTP {status_code}），请稍后重试。"
+    return f"模型服务返回错误（HTTP {status_code}），请检查服务与模型配置。"
 
 
 def _parse_openai_models_payload(raw_bytes: bytes) -> list[dict[str, str]]:
@@ -1017,7 +1072,10 @@ async def _fetch_models_with_client(client: Any, base: str, api_key: str) -> lis
 async def list_models() -> dict[str, Any]:
     """Fetch available models using the saved base URL and active API key."""
     base = normalize_base_url(SETTINGS.llm_base_url)
-    api_key = llm_api_key()
+    key_status = local_secrets.llm_key_status()
+    if valid_base_url(base) and key_status["state"] == "unreadable":
+        raise ModelListError(400, "llm_config", "已保存的 Key 无法读取，请重新填写。")
+    api_key = _active_llm_key()
     if not valid_base_url(base) or not api_key:
         raise ModelListError(400, "llm_config", "请先保存有效的接口地址和 Key。")
     timeout = httpx.Timeout(_MODELS_READ_TIMEOUT, connect=_MODELS_CONNECT_TIMEOUT)
@@ -1049,9 +1107,12 @@ async def test_connection() -> dict[str, Any]:
     model = SETTINGS.llm_model.strip()
     if not model:
         return {"ok": False, "stage": "config", "message": "请填写模型名。"}
-    api_key = llm_api_key()
+    key_status = local_secrets.llm_key_status()
+    if key_status["state"] == "unreadable":
+        return {"ok": False, "stage": "config", "message": "已保存的 Key 无法读取，请重新填写。"}
+    api_key = _active_llm_key()
     if not api_key:
-        return {"ok": False, "stage": "config", "message": "未读到 API Key。请为启动进程设置环境变量 GCAM_STUDIO_LLM_API_KEY 后重开启动窗口。"}
+        return {"ok": False, "stage": "config", "message": "未设置 API Key，请在页面保存 Key 或配置环境变量 GCAM_STUDIO_LLM_API_KEY。"}
 
     headers = {"Authorization": f"Bearer {api_key}"}
     available: list[str] = []
@@ -1076,13 +1137,13 @@ async def test_connection() -> dict[str, Any]:
                     "stream": False,
                 },
             )
-        except httpx.HTTPError:
+        except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError):
             return {"ok": False, "stage": "connect", "message": "无法连接大模型服务，请检查地址、网络及代理设置。"}
         if resp.status_code >= 400:
             return {
                 "ok": False,
                 "stage": "model",
-                "message": f"{_llm_error_detail(resp)} {_llm_error_hint(resp)}",
+                "message": _safe_test_http_error(resp, api_key=api_key),
                 "available_models": available,
             }
 
@@ -1681,7 +1742,10 @@ async def stream_answer(
     Events: status, delta, artifacts, done, error.
     """
     if not configured():
-        yield "error", {"message": "请先配置 AI 智能体的服务地址、模型和 API Key。"}
+        if local_secrets.llm_key_status()["state"] == "unreadable":
+            yield "error", {"message": "已保存的 Key 无法读取，请重新填写。"}
+        else:
+            yield "error", {"message": "请先配置 AI 智能体的服务地址、模型和 API Key。"}
         return
     if not isinstance(question, str) or not question.strip():
         yield "error", {"message": "请输入有效的问题。"}
@@ -1713,7 +1777,8 @@ async def stream_answer(
     temperature = SETTINGS.llm_temperature
     max_rounds = SETTINGS.llm_max_tool_rounds
     max_rows = SETTINGS.llm_max_rows
-    headers = {"Authorization": f"Bearer {llm_api_key()}"}
+    active_key = _active_llm_key()
+    headers = {"Authorization": f"Bearer {active_key}"}
 
     scope_note = (
         f"\n当前服务端信任范围：数据口径={basis_value}；"
@@ -1755,11 +1820,11 @@ async def stream_answer(
                         "stream": False,
                     },
                 )
-            except httpx.HTTPError:
+            except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError):
                 yield "error", {"message": "无法连接大模型服务，请检查地址、网络及服务状态。"}
                 return
             if resp.status_code >= 400:
-                yield "error", {"message": f"{_llm_error_detail(resp)} {_llm_error_hint(resp)}"}
+                yield "error", {"message": _safe_stream_http_error(resp.status_code)}
                 return
             try:
                 choice = resp.json()["choices"][0]
@@ -1921,7 +1986,7 @@ async def stream_answer(
                 },
             ) as resp:
                 if resp.status_code >= 400:
-                    yield "error", {"message": f"{_llm_error_detail(resp)} {_llm_error_hint(resp)}"}
+                    yield "error", {"message": _safe_stream_http_error(resp.status_code)}
                     return
                 draft_parts: list[str] = []
                 async for line in resp.aiter_lines():
@@ -1938,7 +2003,7 @@ async def stream_answer(
                         continue
                     if text:
                         draft_parts.append(text)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError):
             yield "error", {"message": "生成回答时连接中断，请重试。"}
             return
 
@@ -1959,7 +2024,7 @@ async def stream_answer(
                 require_target=effective_require_target,
             )
         except ValueError as exc:
-            yield "error", {"message": str(exc)}
+            yield "error", {"message": _redact_secret_text(str(exc), (active_key,))}
             return
 
         if is_discovery:
