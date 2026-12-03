@@ -136,3 +136,11 @@ npm run build:web
 ## 发布后续更新
 
 修改源码后先运行 `npm run build:web`。这个命令会生成 `distribution/web.zip` 和校验清单，把这两个文件和源码一起提交到 GitHub `main`。使用新版源码启动器的电脑会在下次正常启动时自动更新。最后运行 `npm run package:source` 生成覆盖包，包里自动记录当前提交号。`distribution/web.zip` 只包含网页资源，不包含 exe。
+
+## 离线界面快照
+
+想对比各版本做了多少界面工作，可以用无头 Edge 把网页版每一页抓成一个自包含的离线 HTML：先按上面启动网页版，再运行 `node tools/ui-snapshot.mjs --base http://localhost:5174 --version 0.3.0 --label "说明"`。默认输出到 `../GCAM-Studio-UI重设计/离线界面/GCAM-Studio-UI-v<版本>.html`，文件里含本机情景名，所以放在仓库外面。
+
+历史版本用 `node tools/ui-snapshot-backfill.mjs`（可加 `--only v0.1.4` 只跑一个）：它会检出对应提交、借用本机 `node_modules` 起临时 dev server 再抓取，一个版本一次，跑完自动清理。
+
+生成的文件双击即可离线查看，不需要服务器和网络，顶部条可以切换页面。
