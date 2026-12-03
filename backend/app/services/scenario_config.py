@@ -27,6 +27,7 @@ class Finding:
     message: str
     hint: str = ""
     components: list[str] = field(default_factory=list)
+    fixes: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -35,6 +36,7 @@ class Finding:
             "message": self.message,
             "hint": self.hint,
             "components": self.components,
+            "fixes": self.fixes,
         }
 
 
@@ -210,11 +212,13 @@ def validate_inputs(tree, info, *, fast_mode: bool):
     return report["warning_messages"]
 
 
-def preflight(tree, info, *, fast_mode: bool) -> list[Finding]:
+def preflight(tree, info, *, fast_mode: bool, editor_profile_id: str | None = None) -> list[Finding]:
     """Expose the configuration-only check in the /preflight findings format."""
     from . import preflight as unified_preflight
 
-    report = unified_preflight.evaluate_tree(tree, info, fast_mode=fast_mode)
+    report = unified_preflight.evaluate_tree(
+        tree, info, fast_mode=fast_mode, editor_profile_id=editor_profile_id,
+    )
     return preflight_findings(report)
 
 
@@ -233,6 +237,7 @@ def preflight_findings(report: dict) -> list[Finding]:
             ("请启用与目标文件配套的区域碳市场组件，或关闭「全球气候目标搜索」。"
              if issue["code"] == "carbon_price_missing" else issue.get("detail", "")),
             [issue["file"]] if issue.get("file") else [],
+            list(issue.get("fixes") or []),
         )
         for issue in report["issues"]
     ]

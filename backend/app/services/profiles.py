@@ -214,6 +214,19 @@ def source_path(kind: str, rel: str) -> Path:
     raise ValueError(f"Unknown kind: {kind}")
 
 
+def xml_editor_location(path: str) -> tuple[str, str] | None:
+    """Translate a model-relative path to the XML editor's kind and relative path."""
+    norm = str(path or "").replace("\\", "/").removeprefix("./")
+    for prefix, kind in (
+        ("input/gcamdata/xml/", "xml"),
+        ("input/policy/", "policy"),
+        ("input/extra/", "extra"),
+    ):
+        if norm.startswith(prefix):
+            return kind, norm[len(prefix):]
+    return None
+
+
 def resolve_file(profile_id: str, kind: str, rel: str) -> tuple[Path, bool]:
     """Return (path, is_overlay). Prefer the profile overlay if present."""
     ov = overlay_path(profile_id, kind, rel)

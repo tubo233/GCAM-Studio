@@ -186,7 +186,7 @@ def apply_edits(source, changes, dest):
     return len(remaining)
 
 
-def effective_file(pid, key, source, overrides, directory=None, warnings=None):
+def effective_file(pid, key, source, overrides, directory=None, warnings=None, warning_context=None):
     changes = overrides.get(key)
     if not changes or not source.is_file():
         return source
@@ -202,12 +202,16 @@ def effective_file(pid, key, source, overrides, directory=None, warnings=None):
     if not dest.is_file() or not marker.is_file():
         missing = apply_edits(source, changes, dest)
         scenario_config.write_config(marker, str(missing).encode("ascii"))
-    if warnings is not None:
+    if warnings is not None or warning_context is not None:
         missing = int(marker.read_text("ascii"))
         if missing:
-            warnings.append(
+            message = (
                 f"{source.name} 有 {missing} 项指定值已找不到对应参数。本次使用其余可匹配的指定值，可在统一参数表中清除此文件指定值。"
             )
+            if warnings is not None:
+                warnings.append(message)
+            if warning_context is not None:
+                warning_context.append({"message": message, "source": key})
     return dest
 
 

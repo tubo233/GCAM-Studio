@@ -592,6 +592,7 @@ async def api_file_import(
 @app.get("/api/xml/content")
 def api_xml_content(profile_id: str, kind: str, path: str, run_input: bool = False) -> dict[str, Any]:
     _require_profile(profile_id)
+    kind, path = profiles.xml_editor_location(path) or (kind, path)
     p, is_overlay = profiles.resolve_file(profile_id, kind, path)
     source = "Profile 覆盖" if is_overlay else "模型文件"
     if run_input and kind == "xml" and not is_overlay:
@@ -616,7 +617,9 @@ def api_xml_save(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         etree.fromstring(body["text"].encode("utf-8"))
     except etree.XMLSyntaxError as exc:
         raise HTTPException(400, f"XML 格式有误，未保存：{exc}") from exc
-    ov = profiles.overlay_path(pid, body["kind"], body["path"])
+    path = body.get("path", "")
+    kind, path = profiles.xml_editor_location(path) or (body.get("kind", ""), path)
+    ov = profiles.overlay_path(pid, kind, path)
     ov.parent.mkdir(parents=True, exist_ok=True)
     scenario_config.write_config(ov, body["text"].encode("utf-8"))
     return _ok({"valid": True, "error": "", "path": str(ov)})
@@ -845,10 +848,11 @@ def api_preflight(pid: str) -> dict[str, Any]:
     tree = scenario_config.parse_config(raw)
     info = scenario_config.summary(tree)
     try:
-        findings = scenario_config.preflight(tree, info, fast_mode=False)
+        findings = scenario_config.preflight(tree, info, fast_mode=False, editor_profile_id=pid)
     except RuntimeError as exc:
         return _ok({"findings": [{"level": "blocker", "code": "missing_input",
-                                   "message": str(exc), "hint": "", "components": []}],
+                                   "message": str(exc), "hint": "", "components": [],
+                                   "fixes": []}],
                     "inputs": info})
     return _ok({"findings": [f.as_dict() for f in findings], "inputs": info})
 
