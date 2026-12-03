@@ -85,12 +85,17 @@ def generate_config(profile_id: str, build: dict[str, Any], run_dir: Path,
         stop_period = -1
     overrides = parameter_editor.edits(profile_id)
     if captured_inputs is not None:
-        captured_inputs.update(config=parameter_editor.config_values(root), order=[parameter_editor.file_key(n.text) for n in root.findall('ScenarioComponents/Value') if n.text], files={}, warnings=[])
-    def component(text, record=True):
+        captured_inputs.update(config=parameter_editor.config_values(root), order=[parameter_editor.file_key(n.text) for n in root.findall('ScenarioComponents/Value') if n.text], files={}, warnings=[], path_context={})
+    def component(text, record=True, component_name=""):
         path = Path(_resolve_component(text, build_xml, profile_id))
         key = parameter_editor.file_key(text)
-        resolved = parameter_editor.effective_file(profile_id, key, path, overrides, run_dir / 'inputs', warnings=captured_inputs['warnings'] if captured_inputs is not None else None)
-        if captured_inputs is not None and record: captured_inputs['files'][key] = resolved
+        resolved = parameter_editor.effective_file(profile_id, key, path, overrides, run_dir / 'inputs', warning_context=captured_inputs['warnings'] if captured_inputs is not None else None)
+        if captured_inputs is not None:
+            if record:
+                captured_inputs['files'][key] = resolved
+            captured_inputs['path_context'][str(resolved).casefold()] = {
+                "file": key, "config": text, "component": component_name,
+            }
         return str(alias_path(resolved))
 
     for value in root.findall("./Files/Value"):
@@ -98,7 +103,7 @@ def generate_config(profile_id: str, build: dict[str, Any], run_dir: Path,
         if name in FILE_KEYS:
             if name == "xmlInputFileName":
                 raw_modeltime = value.text or "../input/gcamdata/xml/modeltime.xml"
-                value.text = component(raw_modeltime)
+                value.text = component(raw_modeltime, component_name="")
                 if captured_inputs is not None:
                     captured_inputs["modeltime_path"] = captured_inputs["files"].get(
                         parameter_editor.file_key(raw_modeltime)
@@ -106,10 +111,10 @@ def generate_config(profile_id: str, build: dict[str, Any], run_dir: Path,
             else:
                 value.text = str(alias_path(run_dir / FILE_KEYS[name]))
         elif name in ("policy-target-file", "GHGInputFileName") and value.text:
-            value.text = component(value.text, record=name != "policy-target-file" or scenario_config.summary(root)["find_path"])
+            value.text = component(value.text, record=name != "policy-target-file" or scenario_config.summary(root)["find_path"], component_name="")
     for value in root.findall("./ScenarioComponents/Value"):
         if value.text:
-            value.text = component(value.text)
+            value.text = component(value.text, component_name=value.get("name", ""))
     _set_value(root, "Strings", "scenarioName", scenario_name or root.findtext("./Strings/Value[@name='scenarioName']") or "Reference")
     _set_value(root, "Ints", "stop-year", stop_year)
     _set_value(root, "Ints", "stop-period", -1 if stop_year is not None and stop_period is None else stop_period)
@@ -605,6 +610,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             extra_warnings=captured_inputs["warnings"],
             profile_id=profile_id,
             include_provincial=True,
+            path_context=captured_inputs.get("path_context"),
         )
         meta["preflight"] = final_preflight
         meta["input_errors"] = list(final_preflight.get("error_messages") or [])

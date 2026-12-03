@@ -22,6 +22,7 @@ from typing import Any
 
 from lxml import etree
 
+from .. import config as app_config
 from ..config import PATHS
 from . import parameter_editor, profiles, provincial_integration, r_build, scenario_config
 
@@ -78,9 +79,181 @@ def _issue(severity: str, code: str, message: str, *, detail: str = "",
         "detail": detail,
         "file": file,
         "certainty": certainty,
+        "fixes": [],
     }
     item.update(extra)
+    if not isinstance(item.get("fixes"), list):
+        item["fixes"] = []
     return item
+
+
+def _fix(label: str, view: str, **params: Any) -> dict[str, Any]:
+    """One navigation target shown next to a preflight issue."""
+    return {
+        "label": label,
+        "view": view,
+        "params": {
+            key: str(value)
+            for key, value in params.items()
+            if value not in (None, "")
+        },
+    }
+
+
+def _policy_scenario_fixes(market: str) -> list[dict[str, Any]]:
+    fixes: list[dict[str, Any]] = []
+    market = (market or "").strip()
+    if market:
+        fixes.append(_fix("去连接碳市场", "policy", market=market))
+    fixes.append(_fix("关闭目标搜索", "scenario", focus="find-path"))
+    return fixes
+
+
+def _relative_to(path: Path, base: Path) -> str:
+    try:
+        return path.relative_to(base.resolve()).as_posix()
+    except (OSError, ValueError):
+        return ""
+
+
+def _xml_editor_path(path: Path, path_context: dict[str, Any] | None, *,
+                     profile_id: str | None) -> str:
+    """Return a navigation path only when the editor opens the checked file."""
+    reference = str(path)
+    # The context supplies a logical name for aliased or materialized paths.
+    # Also try deriving the name from the checked file itself.
+    candidates = dict.fromkeys((
+        _model_root_relative_path(reference, path_context),
+        _model_root_relative_path(reference),
+    ))
+    for candidate in candidates:
+        location = profiles.xml_editor_location(candidate)
+        if location is None:
+            continue
+        try:
+            if profile_id is None:
+                editor_file = profiles.source_path(*location)
+            else:
+                editor_file, _ = profiles.resolve_file(profile_id, *location)
+            if editor_file.is_file() and path.samefile(editor_file):
+                return candidate
+        except (OSError, ValueError):
+            continue
+    return ""
+
+
+def _model_root_relative_path(path_text: str, path_context: dict[str, Any] | None = None) -> str:
+    """Return a model-root-relative reference for the configuration view.
+
+    This is intentionally broader than :func:`_xml_editor_path`: a main
+    configuration may reference any ``input/*`` file, even one the generic XML
+    editor cannot open.
+    """
+    raw = (path_text or "").strip()
+    if not raw:
+        return ""
+    entry = _context_for_path(raw, path_context)
+    if entry and entry.get("file"):
+        raw = str(entry["file"])
+    norm = raw.replace("\\", "/").removeprefix("./")
+    path = Path(raw)
+    if path.is_absolute() or path.drive or ":" in norm:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+    else:
+        if norm.startswith("input/") and ".." not in Path(norm).parts:
+            return norm
+        try:
+            resolved = (PATHS.exe_dir / norm).resolve()
+        except OSError:
+            return ""
+
+    for base, prefix in (
+        (PATHS.baseline_xml, "input/gcamdata/xml"),
+        (PATHS.policy_dir, "input/policy"),
+        (PATHS.extra_dir, "input/extra"),
+    ):
+        rel = _relative_to(resolved, base)
+        if rel:
+            return f"{prefix}/{rel}"
+
+    rel = _relative_to(resolved, PATHS.root)
+    if rel and rel.startswith("input/"):
+        return rel
+
+    alias = app_config.MODEL_ALIAS
+    try:
+        if alias.drive and resolved.drive.casefold() == alias.drive.casefold():
+            alias_rel = resolved.relative_to(alias).as_posix()
+            if alias_rel.startswith("input/"):
+                return alias_rel
+    except (OSError, ValueError):
+        pass
+
+    data_rel = _relative_to(resolved, PATHS.data)
+    if data_rel:
+        parts = data_rel.split("/")
+        if len(parts) >= 5 and parts[0] == "profiles" and parts[2] == "overlay":
+            prefix = {
+                "xml": "input/gcamdata/xml",
+                "policy": "input/policy",
+                "extra": "input/extra",
+                "gcamdata": "input/gcamdata",
+            }.get(parts[3])
+            if prefix:
+                return f"{prefix}/{'/'.join(parts[4:])}"
+        if len(parts) >= 6 and parts[0] == "profiles" and parts[2] == "parameter-cache":
+            prefix = {"xml": "input/gcamdata/xml", "policy": "input/policy"}.get(parts[4])
+            if prefix:
+                return f"{prefix}/{'/'.join(parts[5:])}"
+    return ""
+
+
+def _context_for_path(path_text: str, path_context: dict[str, Any] | None) -> dict[str, Any]:
+    if not path_context:
+        return {}
+    candidates = [str(path_text or ""), str(Path(str(path_text or "")))]
+    try:
+        candidates.append(str(Path(str(path_text or "")).resolve()))
+    except OSError:
+        pass
+    for candidate in candidates:
+        entry = path_context.get(candidate.casefold())
+        if entry:
+            return entry
+    return {}
+
+
+def _config_file_value(value: str) -> str:
+    """Keep the configuration's own reference, never a host absolute path."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    norm = raw.replace("\\", "/")
+    path = Path(raw)
+    if path.is_absolute() or path.drive or ":" in norm:
+        rel = _model_root_relative_path(raw)
+        return f"../{rel}" if rel else ""
+    if norm.startswith("/") or any(part == ".." for part in Path(norm).parts):
+        try:
+            resolved = (PATHS.exe_dir / norm).resolve()
+        except OSError:
+            return ""
+        if not resolved.is_relative_to(PATHS.root.resolve()):
+            return ""
+    return norm
+
+
+def _config_reference_for_path(path_text: str, path_context: dict[str, Any] | None = None) -> str:
+    entry = _context_for_path(path_text, path_context)
+    if entry:
+        value = _config_file_value(str(entry.get("config") or ""))
+        if value:
+            return value
+    rel = _model_root_relative_path(path_text, path_context)
+    return f"../{rel}" if rel else ""
 
 
 def _contains_target(data: mmap.mmap, target: str) -> bool:
@@ -391,15 +564,26 @@ def _scan_target_file(path_text: str, size: int, mtime_ns: int, target: str) -> 
     return _scan_target_file_general(path_text, size, target)
 
 
-def _resolve_active_inputs(profile_id: str, root, xml_dir: Path) -> tuple[Any, list[str]]:
+def _resolve_active_inputs(profile_id: str, root, xml_dir: Path) -> tuple[Any, list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Rewrite the preview tree to the same overlay/edit files a run will use."""
     from .gcam_run import _resolve_component
 
     tree = copy.deepcopy(root)
     overrides = parameter_editor.edits(profile_id)
-    warnings: list[str] = []
+    warnings: list[dict[str, Any]] = []
+    path_context: dict[str, dict[str, Any]] = {}
 
-    def resolve(node) -> None:
+    def remember(original: str, source: Path, effective: Path, component: str) -> None:
+        key = parameter_editor.file_key(original)
+        entry = {"file": key, "config": original, "component": component}
+        for path in (effective, source):
+            try:
+                path_context[str(path).casefold()] = entry
+                path_context[str(path.resolve()).casefold()] = entry
+            except OSError:
+                path_context[str(path).casefold()] = entry
+
+    def resolve(node, component: str) -> None:
         text = (node.text or "").strip()
         if not text:
             return
@@ -407,20 +591,31 @@ def _resolve_active_inputs(profile_id: str, root, xml_dir: Path) -> tuple[Any, l
             key = parameter_editor.file_key(text)
             source = Path(_resolve_component(text, xml_dir, profile_id))
             effective = parameter_editor.effective_file(
-                profile_id, key, source, overrides, warnings=warnings,
+                profile_id, key, source, overrides, warning_context=warnings,
             )
             node.text = str(effective)
+            remember(text, source, effective, component)
         except (OSError, ValueError):
             # Leave the original value; evaluate_tree will report it as a
-            # missing/invalid input together with the other problems.
+            # missing/invalid input together with the other problems.  Keep
+            # the original reference so its fix target remains navigable.
+            try:
+                fallback = Path(text) if Path(text).is_absolute() else (PATHS.exe_dir / text).resolve()
+                path_context[str(fallback).casefold()] = {
+                    "file": parameter_editor.file_key(text),
+                    "config": text,
+                    "component": component,
+                }
+            except (OSError, ValueError):
+                pass
             return
 
     for node in tree.findall("./ScenarioComponents/Value"):
-        resolve(node)
+        resolve(node, node.get("name", ""))
     for node in tree.findall("./Files/Value"):
         if node.get("name") in INPUT_FILE_NAMES:
-            resolve(node)
-    return tree, warnings
+            resolve(node, "")
+    return tree, warnings, path_context
 
 
 def _preview_source_label(has_data_overlay: bool) -> str:
@@ -508,8 +703,9 @@ def _rebuild_source(profile_id: str, source: dict[str, Any]) -> dict[str, Any]:
 
 
 def _cache_key(profile_id: str, tree, source: dict[str, Any], resolved_paths: list[Path],
-               extra_warnings: list[str], fast_mode: bool, intent: dict[str, Any] | None = None,
-               include_provincial: bool = False) -> str:
+               extra_warnings: list[Any], fast_mode: bool, intent: dict[str, Any] | None = None,
+               include_provincial: bool = False,
+               path_context: dict[str, dict[str, Any]] | None = None) -> str:
     stats: list[list[Any]] = []
     for path in resolved_paths:
         try:
@@ -531,6 +727,7 @@ def _cache_key(profile_id: str, tree, source: dict[str, Any], resolved_paths: li
             "files": stats,
             "edits": hashlib.sha256(edits).hexdigest(),
             "extra": extra_warnings,
+            "paths": path_context or {},
             "fast": fast_mode,
             "provincial": intent or {},
             "include_provincial": include_provincial,
@@ -584,7 +781,9 @@ def _candidate_files(components: list[tuple[str, Path]], target: Path | None) ->
 
 
 def _check_target_consumption(tree, info, components: list[tuple[str, Path]],
-                              target: Path | None, report_issues: list[dict[str, Any]]) -> dict[str, Any]:
+                              target: Path | None, report_issues: list[dict[str, Any]],
+                              path_context: dict[str, Any] | None = None, *,
+                              editor_profile_id: str | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {
         "status": "not_required",
         "target": "",
@@ -608,6 +807,7 @@ def _check_target_consumption(tree, info, components: list[tuple[str, Path]],
         report_issues.append(_issue(
             "error", "target_file_missing",
             "已启用政策目标搜索（find-path），但没有指定政策目标文件。请在情景编辑中选择目标文件。",
+            fixes=[_fix("去选择政策目标文件", "scenario", focus="target-file")],
         ))
         return result
     target = target or _as_path(target_text)
@@ -616,6 +816,7 @@ def _check_target_consumption(tree, info, components: list[tuple[str, Path]],
             "error", "target_file_missing",
             f"找不到政策目标文件：{target}。请检查当前 Profile 的模型配置。",
             file=str(target),
+            fixes=[_fix("去检查政策目标文件", "scenario", focus="target-file")],
         ))
         return result
 
@@ -624,15 +825,25 @@ def _check_target_consumption(tree, info, components: list[tuple[str, Path]],
     try:
         runner = scenario_config.read_xml(target).getroot()
     except ValueError as exc:
+        fixes = [_fix("去检查政策目标文件", "scenario", focus="target-file")]
+        xml_file = _xml_editor_path(target, path_context, profile_id=editor_profile_id)
+        if xml_file:
+            fixes.append(_fix("去查看 XML 源码", "xml", file=xml_file))
         report_issues.append(_issue(
             "error", "target_file_invalid", f"政策目标文件无法解析：{exc}", file=str(target),
+            fixes=fixes,
         ))
         return result
     if runner.tag != "policy-target-runner":
+        fixes = [_fix("去检查政策目标文件", "scenario", focus="target-file")]
+        xml_file = _xml_editor_path(target, path_context, profile_id=editor_profile_id)
+        if xml_file:
+            fixes.append(_fix("去查看 XML 源码", "xml", file=xml_file))
         report_issues.append(_issue(
             "warning", "target_root_unexpected",
             f"{target.name} 的根节点不是标准的 policy-target-runner，请核对目标文件。",
             file=str(target),
+            fixes=fixes,
         ))
     market = (runner.findtext("tax-name") or runner.get("tax-name") or "CO2").strip() or "CO2"
     result["target"] = market
@@ -688,6 +899,7 @@ def _check_target_consumption(tree, info, components: list[tuple[str, Path]],
             "为避免误拦合法自定义配置，本次不阻止运行；请核对这些写法是否真的形成了区域排放/价格连接。"
             f"发现位置：{detail}",
             detail=detail, certainty="uncertain",
+            fixes=_policy_scenario_fixes(market),
         ))
         return result
 
@@ -715,6 +927,7 @@ def _check_target_consumption(tree, info, components: list[tuple[str, Path]],
         detail=detail or "未发现任何该市场的引用",
         certainty="definite",
         target=market,
+        fixes=_policy_scenario_fixes(market),
     ))
     return result
 
@@ -774,12 +987,15 @@ def _provincial_coverage(tree, info: dict[str, Any], target_market: str, *,
 
 def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str, Any] | None = None,
                   provisional: bool = False, fast_mode: bool = False,
-                  extra_warnings: list[str] | None = None,
+                  extra_warnings: list[Any] | None = None,
                   profile_id: str | None = None,
                   provincial_intent: dict[str, Any] | None = None,
-                  include_provincial: bool = False) -> dict[str, Any]:
+                  include_provincial: bool = False,
+                  path_context: dict[str, dict[str, Any]] | None = None,
+                  editor_profile_id: str | None = None) -> dict[str, Any]:
     """Return a structured report for an already-resolved configuration tree."""
     info = info or scenario_config.summary(tree)
+    editor_profile_id = editor_profile_id or profile_id
     if provincial_intent is None and profile_id:
         try:
             provincial_intent = provincial_integration.get_intent(profile_id)
@@ -821,26 +1037,53 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
             if label == "policy-target-file" and info.get("find_path"):
                 continue
             shown = label or "模型输入"
+            entry = _context_for_path(str(path), path_context)
+            component = str(entry.get("component") or "")
+            if not component and label not in INPUT_FILE_NAMES:
+                component = label
+            params: dict[str, str] = {}
+            if component:
+                params["component"] = component
+            config_file = _config_reference_for_path(str(path), path_context)
+            if config_file:
+                params["file"] = config_file
             issues.append(_issue(
                 "error", "input_file_missing",
                 f"找不到启用的模型输入（{shown}）：{path}。请核对当前 Profile 的配置。",
                 file=str(path),
+                fixes=[_fix("去检查配置组件", "config", **params)] if params else [],
             ))
             continue
         if label != "policy-target-file" and "policy" in [part.casefold() for part in path.parts] and path.suffix.casefold() == ".xml":
             try:
                 policy_root = scenario_config.read_xml(path).getroot()
             except ValueError as exc:
+                fixes = []
+                xml_file = _xml_editor_path(path, path_context, profile_id=editor_profile_id)
+                if xml_file:
+                    fixes.append(_fix("去查看 XML 源码", "xml", file=xml_file))
+                config_file = _config_reference_for_path(str(path), path_context)
+                if config_file:
+                    fixes.append(_fix("去检查配置文件与关联", "config", file=config_file))
                 issues.append(_issue(
                     "warning", "policy_xml_invalid", str(exc), file=str(path),
                     certainty="uncertain",
+                    fixes=fixes,
                 ))
             else:
                 if policy_root.tag != "scenario":
+                    fixes = []
+                    xml_file = _xml_editor_path(path, path_context, profile_id=editor_profile_id)
+                    if xml_file:
+                        fixes.append(_fix("去查看 XML 源码", "xml", file=xml_file))
+                    config_file = _config_reference_for_path(str(path), path_context)
+                    if config_file:
+                        fixes.append(_fix("去检查配置文件与关联", "config", file=config_file))
                     issues.append(_issue(
                         "warning", "policy_root_unexpected",
                         f"{path.name} 的根节点不是 scenario。请核对文件用途。",
                         file=str(path),
+                        fixes=fixes,
                     ))
 
     target_path = None
@@ -848,7 +1091,10 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
         target_text = tree.findtext("./Files/Value[@name='policy-target-file']", "").strip()
         if target_text:
             target_path = _as_path(target_text)
-        consumption = _check_target_consumption(tree, info, components, target_path, issues)
+        consumption = _check_target_consumption(
+            tree, info, components, target_path, issues, path_context,
+            editor_profile_id=editor_profile_id,
+        )
     else:
         consumption = {
             "status": "not_required", "target": "", "target_kind": "",
@@ -869,10 +1115,12 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
             issues.append(_issue(
                 "warning", "find_path_full_horizon",
                 f"目标搜索按模型完整时段运行至 {end_year or '模型末年'}。短期试跑可关闭政策目标搜索。",
+                fixes=[_fix("去调整停止年", "scenario", focus="stop-year")],
             ))
 
+    target_market = str(consumption.get("target", "") or "").strip()
     coverage = _provincial_coverage(
-        tree, info, str(consumption.get("target", "") or ""),
+        tree, info, target_market,
         profile_id=profile_id, intent=provincial_intent,
         include_provincial=include_provincial,
     )
@@ -891,11 +1139,19 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
                 "仅提醒，不强制 31 省全部连接；请在“政策覆盖范围”面板检查已确认、预期、缺失与未知地区。"
                 "该检查默认不在每次刷新时运行，避免拖慢界面。",
                 certainty="uncertain",
+                fixes=(
+                    [_fix("去检查碳市场覆盖", "policy", market=target_market)]
+                    if target_market else []
+                ),
             ))
         else:
             issue = provincial_integration.coverage_issue(coverage)
             if issue:
-                issues.append(_issue(**issue))
+                issue_fixes = (
+                    [_fix("去检查碳市场覆盖", "policy", market=target_market)]
+                    if target_market else []
+                )
+                issues.append(_issue(**issue, fixes=issue_fixes))
             elif coverage.get("reason") == "assessment_error":
                 issues.append(_issue(
                     "warning", "provincial_coverage_assessment_error",
@@ -905,7 +1161,22 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
                 ))
 
     for warning in extra_warnings or []:
-        issues.append(_issue("warning", "parameter_edit_unmatched", warning))
+        if isinstance(warning, dict):
+            message = str(warning.get("message") or "")
+            parameter_source = str(warning.get("source") or "").strip()
+            query = str(warning.get("query") or "").strip()
+            navigable = (
+                bool(parameter_source)
+                and not Path(parameter_source).is_absolute()
+                and ":" not in parameter_source
+            )
+            fixes = (
+                [_fix("去修改参数", "parameter", source=parameter_source, query=query)]
+                if navigable else []
+            )
+            issues.append(_issue("warning", "parameter_edit_unmatched", message, fixes=fixes))
+        else:
+            issues.append(_issue("warning", "parameter_edit_unmatched", str(warning)))
 
     if provisional:
         issues.append(_issue(
@@ -946,7 +1217,7 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
 
 
 def resolve_active_tree(profile_id: str, *, build: dict[str, Any] | None = None,
-                        draft=None, rebuild: bool = False) -> tuple[Any, dict[str, Any], list[str]]:
+                        draft=None, rebuild: bool = False) -> tuple[Any, dict[str, Any], list[Any]]:
     """Resolve a config tree to the exact overlays/effective files a check uses.
 
     Kept as a small public helper for the provincial preview/apply endpoints so
@@ -962,7 +1233,7 @@ def resolve_active_tree(profile_id: str, *, build: dict[str, Any] | None = None,
     if draft is not None:
         source = dict(source, kind="draft", preview_of=source["kind"])
     xml_dir = Path(source["xml_dir"]) if source["xml_dir"] else PATHS.baseline_xml
-    resolved, extra_warnings = _resolve_active_inputs(profile_id, root, xml_dir)
+    resolved, extra_warnings, _path_context = _resolve_active_inputs(profile_id, root, xml_dir)
     return resolved, source, extra_warnings
 
 
@@ -981,7 +1252,7 @@ def check_profile(profile_id: str, *, build: dict[str, Any] | None = None,
     if draft is not None:
         source = dict(source, kind="draft", preview_of=source["kind"])
     xml_dir = Path(source["xml_dir"]) if source["xml_dir"] else PATHS.baseline_xml
-    resolved, extra_warnings = _resolve_active_inputs(profile_id, root, xml_dir)
+    resolved, extra_warnings, path_context = _resolve_active_inputs(profile_id, root, xml_dir)
     info = scenario_config.summary(resolved)
 
     resolved_paths: list[Path] = []
@@ -993,7 +1264,7 @@ def check_profile(profile_id: str, *, build: dict[str, Any] | None = None,
             resolved_paths.append(Path(node.text.strip()))
     key = _cache_key(
         profile_id, resolved, source, resolved_paths, extra_warnings, fast_mode,
-        intent=intent, include_provincial=include_provincial,
+        intent=intent, include_provincial=include_provincial, path_context=path_context,
     )
     cached = _cache_get(key)
     if cached is not None:
@@ -1004,6 +1275,7 @@ def check_profile(profile_id: str, *, build: dict[str, Any] | None = None,
         resolved, info, source=source, provisional=bool(source.get("provisional")),
         fast_mode=fast_mode, extra_warnings=extra_warnings, profile_id=profile_id,
         provincial_intent=intent, include_provincial=include_provincial,
+        path_context=path_context,
     )
     report["revision"] = revision
     _cache_put(key, report)
@@ -1018,8 +1290,9 @@ def block_message(report: dict[str, Any], prefix: str = "运行前检查未通�
 
 
 def evaluate_config_file(path: str | Path, *, profile_id: str | None = None,
-                         fast_mode: bool = False, extra_warnings: list[str] | None = None,
-                         source: dict[str, Any] | None = None) -> dict[str, Any]:
+                         fast_mode: bool = False, extra_warnings: list[Any] | None = None,
+                         source: dict[str, Any] | None = None,
+                         path_context: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Check the exact generated configuration used to launch GCAM."""
     tree = etree.parse(str(path), etree.XMLParser(resolve_entities=False, no_network=True))
     tree_source = source or {
@@ -1034,4 +1307,5 @@ def evaluate_config_file(path: str | Path, *, profile_id: str | None = None,
             intent = None
     return evaluate_tree(tree, None, source=tree_source, fast_mode=fast_mode,
                          extra_warnings=extra_warnings, profile_id=profile_id,
-                         provincial_intent=intent, include_provincial=True)
+                         provincial_intent=intent, include_provincial=True,
+                         path_context=path_context)
