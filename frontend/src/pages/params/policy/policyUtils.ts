@@ -12,7 +12,8 @@ export const GROUP_ORDER: { label: string; types: string[] }[] = [
   { label: '联动政策', types: ['linked_ghg'] },
   { label: '省级政策', types: ['provincial'] },
   { label: '可再生配额', types: ['renewable_standard'] },
-  { label: '其他', types: ['other'] },
+  // 负排放预算是对负排放量的预算约束，不属于上面任何一组（B5-polish）
+  { label: '其他', types: ['other', 'negative_emissions_budget'] },
 ]
 
 const TYPE_LABEL: Record<string, string> = {
@@ -26,6 +27,7 @@ const TYPE_LABEL: Record<string, string> = {
   linked_ghg: '联动政策',
   provincial: '省级政策',
   renewable_standard: '可再生配额',
+  negative_emissions_budget: '负排放预算',
   other: '其他',
 }
 
@@ -183,6 +185,7 @@ export function guessType(path: string): string {
   if (/net[_-]?zero|netzero/.test(name)) return 'net_zero'
   if (/forcing/.test(name)) return 'forcing_target'
   if (/linked|linkage/.test(name)) return 'linked_ghg'
+  if (/negative[_-]?emiss/.test(name)) return 'negative_emissions_budget'
   if (/renew|rps|portfolio|standard/.test(name)) return 'renewable_standard'
   if (/carbon[_-]?tax|tax|co2[_-]?price|price/.test(name)) return 'carbon_tax'
   if (/cap|budget|constraint|emission/.test(name)) return 'emission_cap'
