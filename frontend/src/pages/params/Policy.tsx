@@ -14,6 +14,8 @@ import ProvinceGrid, { ProvinceConclusion } from './policy/ProvinceGrid'
 import { PROVINCES, buildProvinceStates } from './policy/provinces'
 import {
   GROUP_ORDER,
+  coverageHeading,
+  displayUnit,
   errorText,
   fallbackPolicy,
   inGroup,
@@ -454,7 +456,9 @@ export default function Policy({ pid }: { pid: string }) {
   }
 
   // 单位只以后端为准：后端给 null（依据不足）就不显示，前端不猜。
-  const seriesUnits = Array.from(new Set((series || []).map((market) => market.unit).filter(Boolean)))
+  const seriesUnits = Array.from(
+    new Set((series || []).map((market) => (market.unit ? displayUnit(market.unit) : '')).filter(Boolean)),
+  )
   // 碳市场还在读（第一次打开要检查全部组件）
   const marketsPending = marketsLoading && !markets.length && !marketsMissing
   const showChart = !legacy && !seriesMissing && !!series && series.length > 0
@@ -716,7 +720,7 @@ export default function Policy({ pid }: { pid: string }) {
 
                 {selected.markets.length > 0 && !marketsMissing && markets.length > 0 ? (
                   <div className="gs-policy__block gs-policy__cov">
-                    <strong className="gs-policy__sub">哪些省真的用到了这个碳价</strong>
+                    <strong className="gs-policy__sub">{coverageHeading(selected.type)}</strong>
                     <ProvinceGrid states={declaredStates} />
                     <span className="gs-policy__cov-foot">
                       <ProvinceConclusion states={declaredStates} />
@@ -727,7 +731,7 @@ export default function Policy({ pid }: { pid: string }) {
                   </div>
                 ) : selected.markets.length > 0 && marketsPending ? (
                   <div className="gs-policy__block gs-policy__cov">
-                    <strong className="gs-policy__sub">哪些省真的用到了这个碳价</strong>
+                    <strong className="gs-policy__sub">{coverageHeading(selected.type)}</strong>
                     <p className="gs-policy__note">正在检查各省连接情况…</p>
                   </div>
                 ) : null}

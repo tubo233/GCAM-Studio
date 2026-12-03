@@ -36,6 +36,30 @@ const KNOWN_TYPES = new Set(
   GROUP_ORDER.filter((g) => g.label !== '其他').flatMap((g) => g.types),
 )
 
+/**
+ * 本身是碳价、或求解时产生碳价的政策类型：省级覆盖检查沿用设计稿的「哪些省真的用到了这个碳价」。
+ * 其余类型（负排放预算、可再生配额、省级政策、其他）的市场不一定是碳价，改用「哪些省连接了这个市场」。
+ */
+const CARBON_PRICE_TYPES = new Set([
+  'carbon_tax',
+  'emission_cap',
+  'net_zero',
+  'target_finder',
+  'uct',
+  'ffict',
+  'forcing_target',
+  'linked_ghg',
+])
+
+export function coverageHeading(type: string): string {
+  return CARBON_PRICE_TYPES.has(type) ? '哪些省真的用到了这个碳价' : '哪些省连接了这个市场'
+}
+
+/** 单位的显示写法：只把 MTC 写成 MtC（同一单位，和 CCS 面板一致）；其余单位照原样显示，不猜。 */
+export function displayUnit(unit: string): string {
+  return unit === 'MTC' ? 'MtC' : unit
+}
+
 export function typeLabelOf(item: PolicyItem): string {
   const label = (item.type_label || '').trim()
   return label || TYPE_LABEL[item.type] || '其他'
