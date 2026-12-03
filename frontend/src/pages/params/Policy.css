@@ -29,6 +29,15 @@
   gap: 10px;
 }
 
+/* 碳市场还在读取时，碳市场页签里的占位（政策列表已先显示） */
+.gs-policy__pending {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 4px 0;
+}
+
 /* ---------- §5.1 顶部状态条 ---------- */
 .gs-policy__status {
   display: grid;

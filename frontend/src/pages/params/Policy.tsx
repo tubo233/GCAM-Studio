@@ -16,6 +16,7 @@ import {
   GROUP_ORDER,
   errorText,
   fallbackPolicy,
+  fallbackSeriesUnit,
   inGroup,
   isMissingEndpoint,
   kindLabel,
@@ -58,6 +59,8 @@ export default function Policy({ pid }: { pid: string }) {
   const [findPathInfo, setFindPathInfo] = useState<FindPathInfo | null>(null)
   const [markets, setMarkets] = useState<MarketItem[]>([])
   const [marketsMissing, setMarketsMissing] = useState(false)
+  // 碳市场接口第一次要扫描全部组件，可能比政策列表慢很多：政策先出，市场后到
+  const [marketsLoading, setMarketsLoading] = useState(false)
   const [legacy, setLegacy] = useState(false)
   const [loading, setLoading] = useState(!!pid)
   const [busyKey, setBusyKey] = useState('')
@@ -139,27 +142,36 @@ export default function Policy({ pid }: { pid: string }) {
           nextItems = (files || []).map((file) => fallbackPolicy(file, enabledPaths))
         }
 
-        let nextMarkets: MarketItem[] = []
-        let marketsUnavailable = fallbackMode
-        if (!fallbackMode) {
-          try {
-            const res = await apiGet<{ items?: MarketItem[] }>(`/api/profiles/${pid}/markets`)
-            nextMarkets = res?.items || []
-          } catch (error: any) {
-            if (!isMissingEndpoint(error)) throw error
-            marketsUnavailable = true
-          }
-        }
-
         if (loadId.current !== request) return
-        // 按分组顺序排好，组内按文件名（字母序），默认选中第一份
+        // 按分组顺序排好，组内按文件名（字母序）
         const orderIndex = (item: PolicyItem) => GROUP_ORDER.findIndex((group) => inGroup(item, group.label))
         nextItems.sort((a, b) => orderIndex(a) - orderIndex(b) || a.path.localeCompare(b.path))
         setLegacy(fallbackMode)
-        setMarketsMissing(marketsUnavailable)
         setItems(nextItems)
         setFindPathInfo(nextFindPath)
-        setMarkets(nextMarkets)
+        setLoading(false)
+
+        // 政策列表先显示；碳市场单独读取，读完再补上（换情景时先清掉上一个情景的市场）
+        if (fallbackMode) {
+          setMarkets([])
+          setMarketsMissing(true)
+          setMarketsLoading(false)
+          return
+        }
+        if (!silent) setMarkets([])
+        setMarketsMissing(false)
+        setMarketsLoading(true)
+        try {
+          const res = await apiGet<{ items?: MarketItem[] }>(`/api/profiles/${pid}/markets`)
+          if (loadId.current !== request) return
+          setMarkets(res?.items || [])
+        } catch (error: any) {
+          if (loadId.current !== request) return
+          if (isMissingEndpoint(error)) setMarketsMissing(true)
+          else reportError(error, '读取碳市场失败')
+        } finally {
+          if (loadId.current === request) setMarketsLoading(false)
+        }
       } catch (error: any) {
         if (loadId.current === request) reportError(error, '读取政策与碳市场失败')
       } finally {
@@ -179,8 +191,11 @@ export default function Policy({ pid }: { pid: string }) {
       setSelectedPath('')
       return
     }
+    // 默认选中：按列表顺序第一份「已启用且有年度路径」的政策（设计稿默认选中已启用的碳税），
+    // 没有就退回第一份
+    const preferred = items.find((item) => item.enabled && item.years.length > 0) || items[0]
     setSelectedPath((current) =>
-      current && items.some((item) => item.path === current) ? current : items[0].path,
+      current && items.some((item) => item.path === current) ? current : preferred.path,
     )
   }, [items])
 
@@ -439,7 +454,23 @@ export default function Policy({ pid }: { pid: string }) {
     )
   }
 
-  const seriesUnits = Array.from(new Set((series || []).map((market) => market.unit).filter(Boolean)))
+  // 后端没给单位时，CO2 碳税 / 排放上限按 GCAM 固定单位补上；其他情况不猜
+  const gasOfMarket = (name: string) => {
+    const declared = selected?.markets || []
+    const hit = declared.find((market) => market.name === name)
+    if (hit?.gas) return hit.gas
+    const gases = Array.from(new Set(declared.map((market) => market.gas).filter(Boolean)))
+    return gases.length === 1 ? gases[0] : ''
+  }
+  const seriesUnits = Array.from(
+    new Set(
+      (series || [])
+        .map((market) => market.unit || fallbackSeriesUnit(market.kind, gasOfMarket(market.name)))
+        .filter(Boolean),
+    ),
+  )
+  // 碳市场还在读（第一次打开要检查全部组件）
+  const marketsPending = marketsLoading && !markets.length && !marketsMissing
   const showChart = !legacy && !seriesMissing && !!series && series.length > 0
   const chartMissing = legacy || seriesMissing
   const declaredStates = buildProvinceStates(
@@ -463,8 +494,14 @@ export default function Policy({ pid }: { pid: string }) {
         <div className="gs-policy__stat">
           <span className="gs-policy__stat-label">碳 / 排放市场</span>
           <span className="gs-policy__stat-value gs-num">
-            {marketsMissing ? '—' : markets.length}{' '}
-            {!marketsMissing && unlinkedMarkets > 0 ? (
+            {marketsPending ? (
+              <span className="gs-policy__stat-unit">读取中…</span>
+            ) : marketsMissing ? (
+              '—'
+            ) : (
+              markets.length
+            )}{' '}
+            {!marketsMissing && !marketsPending && unlinkedMarkets > 0 ? (
               <span className="gs-policy__stat-alert">· {unlinkedMarkets} 个未连接</span>
             ) : null}
           </span>
@@ -702,11 +739,23 @@ export default function Policy({ pid }: { pid: string }) {
                       </button>
                     </span>
                   </div>
+                ) : selected.markets.length > 0 && marketsPending ? (
+                  <div className="gs-policy__block gs-policy__cov">
+                    <strong className="gs-policy__sub">哪些省真的用到了这个碳价</strong>
+                    <p className="gs-policy__note">正在检查各省连接情况…</p>
+                  </div>
                 ) : null}
               </div>
             )
           ) : marketsMissing ? (
             <p className="gs-policy__note">{BACKEND_NOTE}</p>
+          ) : marketsPending ? (
+            <div className="gs-policy__pending">
+              <Spin size="small" />
+              <p className="gs-policy__note">
+                正在读取碳市场连接…第一次打开要检查全部模型组件，可能需要一点时间。
+              </p>
+            </div>
           ) : markets.length === 0 ? (
             <p className="gs-policy__note">当前生效配置里没有碳 / 排放市场。</p>
           ) : (
