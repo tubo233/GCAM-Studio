@@ -327,7 +327,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "list_output_templates",
             "description": (
-                "列出参考输出模版库：每个模版的名称、来源文件、章节结构、表格列，"
+                "列出参考输出模板库：每个模板的名称、来源文件、章节结构、表格列，"
                 "以及支持的方式（参考式=模仿结构风格；填充式=保留原表头写入数据）。"
                 "用户要求特定格式的报告时，先查这里。"
             ),
@@ -338,11 +338,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_output_template",
-            "description": "读取指定模版的完整结构与样式说明，用于按模版组织输出。",
+            "description": "读取指定模板的完整结构与样式说明，用于按模板组织输出。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "template_id": {"type": "string", "description": "模版 ID，来自 list_output_templates。"},
+                    "template_id": {"type": "string", "description": "模板 ID，来自 list_output_templates。"},
                 },
                 "required": ["template_id"],
             },
@@ -615,6 +615,9 @@ def _tool_preview_result(args: dict[str, Any]) -> dict[str, Any]:
         preview["rows"], hits = agent_assets.apply_corrections(
             preview.get("rows") or [],
             year_keys=tuple(c for c in preview.get("columns", []) if YEAR_RE.fullmatch(str(c))),
+            run_id=str(row["run_id"]),
+            result_id=result_id,
+            name=str(row.get("name") or result_id),
         )
         hits = [replace(hit, result_id=result_id, run_id=row["run_id"]) for hit in hits]
     return {**preview, **scope, "result_id": result_id, "name": row.get("name"),
@@ -730,7 +733,7 @@ def _tool_read_output_template(args: dict[str, Any]) -> dict[str, Any]:
     tpl_id = str(args.get("template_id") or "").strip()
     payload = agent_assets.load_template(tpl_id)
     if not payload:
-        return {"error": f"找不到模版：{tpl_id}"}
+        return {"error": f"找不到模板：{tpl_id}"}
     return {
         "id": payload.get("id"),
         "name": payload.get("name"),
@@ -770,8 +773,8 @@ TOOL_LABELS: dict[str, str] = {
     "compare_results": "对比多个结果",
     "list_corrections": "查看真实数据校正集",
     "preview_correction": "核对校正值",
-    "list_output_templates": "查看参考输出模版",
-    "read_output_template": "读取模版结构",
+    "list_output_templates": "查看参考输出模板",
+    "read_output_template": "读取模板结构",
 }
 
 
@@ -1650,9 +1653,9 @@ def _deterministic_discovery_answer(
         elif name == "list_output_templates":
             items = payload.get("templates") or []
             if not items:
-                sections.append("当前未上传任何参考输出模版。")
+                sections.append("当前未上传任何参考输出模板。")
             else:
-                lines = [f"共有 {len(items)} 个参考输出模版："]
+                lines = [f"共有 {len(items)} 个参考输出模板："]
                 for item in items[:15]:
                     lines.append(f"- {item.get('id')}: {item.get('name')}（{item.get('source_file')}）")
                 sections.append("\n".join(lines))
@@ -1660,7 +1663,7 @@ def _deterministic_discovery_answer(
             secs = "、".join(payload.get("sections") or []) or "无"
             cols = "、".join((payload.get("table_schema") or {}).get("columns") or []) or "无"
             sections.append(
-                f"模版「{payload.get('name')}」（{payload.get('id')}）：\n"
+                f"模板「{payload.get('name')}」（{payload.get('id')}）：\n"
                 f"- 章节：{secs}\n- 表格列：{cols}"
             )
     return "\n\n".join(sections) or "已完成数据目录检索，但未匹配到条目。"
@@ -1783,6 +1786,22 @@ def _build_provenance(
                     "result_file": item.get("result_file") or item.get("source_file"),
                     "section": item.get("section"),
                 }
+            extra_ids = item.get("source_result_ids")
+            extra_files = item.get("source_files")
+            if isinstance(extra_ids, list):
+                for index, extra_id in enumerate(extra_ids):
+                    if not isinstance(extra_id, str) or not extra_id or extra_id in results:
+                        continue
+                    results[extra_id] = {
+                        "result_id": extra_id,
+                        "run_id": rid,
+                        "result_file": (
+                            extra_files[index]
+                            if isinstance(extra_files, list) and index < len(extra_files)
+                            else item.get("source_file")
+                        ),
+                        "section": item.get("section"),
+                    }
         input_path = item.get("path")
         if isinstance(input_path, str) and input_path and input_path not in inputs:
             inputs[input_path] = {
@@ -1862,10 +1881,10 @@ async def stream_answer(
         return
     template_value = "" if template_id is None else template_id
     if not isinstance(template_value, str):
-        yield "error", {"message": "所选报告模版无效。"}
+        yield "error", {"message": "所选报告模板无效。"}
         return
     if template_value and agent_assets.load_template(template_value) is None:
-        yield "error", {"message": "所选报告模版不存在。"}
+        yield "error", {"message": "所选报告模板不存在。"}
         return
     if not isinstance(require_target, bool):
         yield "error", {"message": "目标范围参数无效。"}

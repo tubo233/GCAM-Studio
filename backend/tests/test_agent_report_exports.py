@@ -614,7 +614,7 @@ def test_excel_template_shell_fills_verified_values_and_blocks_formula_injection
         basis="raw",
         require_target=True,
     )
-    tpl_table = next(a for a in report["artifacts"] if a["title"].startswith("按模版填充"))
+    tpl_table = next(a for a in report["artifacts"] if a["title"].startswith("按模板填充"))
     assert tpl_table["columns"] == columns
     assert tpl_table["rows"][0]["数值"] == pytest.approx(38.0)
     assert tpl_table["rows"][0]["单位"] == UNIT

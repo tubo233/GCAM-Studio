@@ -1926,9 +1926,9 @@ async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> Str
     elif isinstance(raw_template_id, str):
         template_id = raw_template_id.strip()
     else:
-        raise HTTPException(400, "报告模版 ID 无效。")
+        raise HTTPException(400, "报告模板 ID 无效。")
     if template_id and agent_svc.load_template(template_id) is None:
-        raise HTTPException(400, "所选报告模版不存在。")
+        raise HTTPException(400, "所选报告模板不存在。")
 
     sig = inspect.signature(chat_svc.stream_answer)
     params = sig.parameters
@@ -2167,7 +2167,7 @@ async def agent_templates_upload(request: Request, file: UploadFile = File(...))
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
         logging.getLogger(__name__).exception("Could not parse the template file")
-        raise HTTPException(400, "解析模版文件失败。") from exc
+        raise HTTPException(400, "解析模板文件失败。") from exc
     return _ok({"id": payload["id"], "name": payload["name"], "modes": payload.get("modes", []),
                 "sections": payload.get("sections", [])[:12]})
 
@@ -2201,7 +2201,7 @@ def agent_correction_detail(request: Request, corr_id: str) -> dict[str, Any]:
     _require_agent_access(request)
     payload = agent_svc.load_correction(corr_id)
     if payload is None:
-        raise HTTPException(404, "校正集不存在。")
+        raise CodedHTTPException(404, "correction_not_found", "校正集不存在。")
     raw_rows = payload.get("rows")
     source = str(payload.get("source_file") or "")
     rows = []
@@ -2262,7 +2262,7 @@ def agent_template_detail(request: Request, tpl_id: str) -> dict[str, Any]:
     _require_agent_access(request)
     payload = agent_svc.load_template(tpl_id)
     if payload is None:
-        raise HTTPException(404, "模版不存在。")
+        raise CodedHTTPException(404, "template_not_found", "模板不存在。")
     text = _template_preview_text(payload)
     schema = payload.get("table_schema")
     columns = schema.get("columns") if isinstance(schema, dict) else []
@@ -2351,7 +2351,7 @@ def agent_export(request: Request, body: Any = Body(...)) -> Response:
     if not isinstance(fmt, str) or not fmt.strip():
         raise HTTPException(400, "缺少有效的导出格式。")
     if "template_id" in body and body["template_id"] is not None and not isinstance(body["template_id"], str):
-        raise HTTPException(400, "模版 ID 无效。")
+        raise HTTPException(400, "模板 ID 无效。")
     template_id = body.get("template_id") if body.get("template_id") is not None else ""
     try:
         content, filename, media_type = export_svc.export_report(report_id.strip(), fmt, template_id)

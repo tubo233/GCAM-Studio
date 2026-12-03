@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 
 from backend.app import config, db
-from backend.app.services import agent_assets, agent_metrics, agent_reports, profiles, queries
+from backend.app.services import (
+    agent_assets, agent_metrics, agent_reports, chat, profiles, queries,
+)
 
 
 def _init_studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -348,6 +350,14 @@ def test_calculate_metric_multi_result_and_profile_input_filters(tmp_path, monke
     assert len(diff["operands"]) == 2
     assert diff["operands"][0]["result_id"] == "res-base"
     assert diff["operands"][1]["result_id"] == "res-pol"
+    report = agent_reports.create_report(question="两次运行的排放差值？", evidence=[{**diff, "id": "E01"}])
+    assert "对比：r-base vs r-pol" in report["answer"]
+    record = report["evidence"][0]
+    assert record["is_cross_run"] is True
+    assert record["cross_run_parts"] == ["r-base", "r-pol"]
+    appendix = next(a for a in report["artifacts"] if a["title"] == agent_reports.APPENDIX_TITLE)
+    fields = {row["字段"]: row["内容"] for row in appendix["rows"]}
+    assert json.loads(fields["cross_run_parts"]) == ["r-base", "r-pol"]
 
     # require_target=True rejects comparing a baseline run with an achieved run.
     blocked = agent_metrics.calculate_metric({
@@ -502,6 +512,318 @@ def test_guards_double_count_non_additive_units_zero_base_and_missing_data(tmp_p
 
 
 # --------------------------------------------------------------------------- raw vs corrected & provenance
+def _seed_archive_pair(
+    data: Path,
+    *,
+    run_id: str,
+    old_csv: str,
+    new_csv: str,
+    profile_id: str = "prof-1",
+) -> None:
+    """Two archives of the same query; the newer one must be authoritative."""
+    _seed_result(
+        data, profile_id=profile_id, run_id=run_id, result_id="res-old",
+        status="success", find_path=False, csv_text=old_csv,
+        extra_manifest={"created_at": "2026-01-01T00:00:00+00:00"},
+    )
+    _seed_result(
+        data, profile_id=profile_id, run_id=run_id, result_id="res-new",
+        status="success", find_path=False, csv_text=new_csv,
+        extra_manifest={"created_at": "2026-02-01T00:00:00+00:00"},
+    )
+    (
+        data / "profiles" / profile_id / "runs" / run_id / "results" / "selected_queries.xml"
+    ).write_text(
+        "<queries><aQuery><query title='same query'/></aQuery></queries>",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(("axis", "other_level", "member"), [
+    ("region", "province", "四川"),
+    ("sector", "subsector", "Power"),
+])
+def test_corrected_metric_does_not_substitute_an_archive_at_another_level(
+    tmp_path, monkeypatch, axis, other_level, member,
+):
+    data = _init_studio(tmp_path, monkeypatch)
+    _seed_archive_pair(
+        data, run_id="grain-run",
+        old_csv=f"CO2 emissions\nscenario,{axis},Units,2030\nSSP3,{member},MtC,60\n",
+        new_csv=f"CO2 emissions\nscenario,{other_level},Units,2030\nSSP3,{member},MtC,55\n",
+    )
+
+    def calculate(result_id, level):
+        return agent_metrics.calculate_metric({
+            "result_id": result_id, "section": "CO2 emissions", "operation": "value",
+            "year": 2030, "filters": {level: member}, "basis": "corrected",
+        })
+
+    uncorrected = calculate("res-old", axis)
+    assert uncorrected["ok"] is True, uncorrected
+    assert uncorrected["value"] == uncorrected["original_value"] == 60
+    assert uncorrected["result_id"] == "res-old"
+    assert uncorrected["source_file"] == "results/res-old.csv"
+    assert uncorrected["correction_hits"] == []
+
+    unpinned = agent_assets.add_correction(
+        "历史数据", "historical.csv",
+        f"metric,{axis},year,value,unit\nCO2 emissions,{member},2030,70,MtC\n".encode(),
+    )
+    for result_id, level in [("res-old", axis), ("res-new", other_level)]:
+        ambiguous = calculate(result_id, level)
+        assert ambiguous["ok"] is False
+        assert ambiguous["error_code"] == f"{axis}_level_ambiguous"
+    agent_assets.toggle_correction(unpinned["id"], False)
+
+    agent_assets.add_correction(
+        "指定层级", "explicit.csv",
+        f"metric,{axis},{axis}_level,year,value,unit\nCO2 emissions,{member},{axis},2030,70,MtC\n".encode(),
+    )
+    corrected = calculate("res-old", axis)
+    assert corrected["ok"] is True, corrected
+    assert corrected["value"] == 70
+    assert corrected["original_value"] == 60
+    hit, = corrected["correction_hits"]
+    assert hit[f"{axis}_level"] == axis
+    assert hit["archive_result_id"] == "res-old"
+    other = calculate("res-new", other_level)
+    assert other["ok"] is True, other
+    assert other["value"] == other["original_value"] == 55
+    assert other["correction_hits"] == []
+
+
+@pytest.mark.parametrize(("scenario", "unit"), [("SSP2", "MtC"), ("SSP3", "MtCO2")])
+def test_archive_resolution_preserves_scenario_and_unit(tmp_path, monkeypatch, scenario, unit):
+    data = _init_studio(tmp_path, monkeypatch)
+    _seed_archive_pair(
+        data, run_id="grain-run",
+        old_csv="CO2 emissions\nscenario,region,Units,2030\nSSP3,四川,MtC,60\n",
+        new_csv=f"CO2 emissions\nscenario,region,Units,2030\n{scenario},四川,{unit},55\n",
+    )
+    result = agent_metrics.calculate_metric({
+        "result_id": "res-old", "section": "CO2 emissions", "operation": "value",
+        "year": 2030, "filters": {"region": "四川", "scenario": "SSP3", "unit": "MtC"},
+        "basis": "corrected",
+    })
+    assert result["ok"] is True, result
+    assert result["value"] == 60
+    assert result["result_id"] == "res-old"
+
+
+def test_calculate_reports_the_selected_archive_as_its_real_source(tmp_path, monkeypatch):
+    data = _init_studio(tmp_path, monkeypatch)
+    old_csv = (
+        "CO2 emissions by region\n"
+        "scenario,region,Units,2020,2030\n"
+        "SSP3RCP45,四川,MtC,50,60\n"
+        "\n"
+        "CO2 prices\n"
+        "scenario,region,Units,2030\n"
+        "SSP3RCP45,四川,1990$/tC,10\n"
+    )
+    new_csv = (
+        "CO2 emissions by region\n"
+        "scenario,region,Units,2020,2030\n"
+        "SSP3RCP45,四川,MtC,40,55\n"
+        "\n"
+        "CO2 prices\n"
+        "scenario,region,Units,2030\n"
+        "SSP3RCP45,四川,1990$/tC,20\n"
+    )
+    _seed_archive_pair(data, run_id="archive-run", old_csv=old_csv, new_csv=new_csv)
+    _add_csv_correction(
+        "archive-correction",
+        "metric,region,sector,year,value,unit\n"
+        "CO2 emissions by region,四川,,2030,45,MtC\n",
+    )
+
+    corrected = agent_metrics.calculate_metric({
+        "result_id": "res-old", "section": "CO2 emissions by region",
+        "operation": "value", "year": 2030, "region": "四川", "basis": "corrected",
+    })
+    assert corrected["ok"] is True
+    assert corrected["value"] == pytest.approx(45.0)
+    assert corrected["original_value"] == pytest.approx(55.0)
+    assert corrected["result_id"] == "res-new"
+    assert corrected["source_file"] == "results/res-new.csv"
+    assert corrected["result_file"] == "results/res-new.csv"
+    assert corrected["source_result_ids"] == ["res-new"]
+    assert corrected["source_files"] == ["results/res-new.csv"]
+    assert corrected["requested_result_id"] == "res-old"
+    assert corrected["requested_source_file"] == "results/res-old.csv"
+    operand = corrected["operands"][0]
+    assert operand["result_id"] == "res-new"
+    assert operand["source_file"] == "results/res-new.csv"
+    assert operand["source_result_ids"] == ["res-new"]
+    assert operand["source_files"] == ["results/res-new.csv"]
+    assert operand["requested_result_id"] == "res-old"
+    assert operand["requested_source_file"] == "results/res-old.csv"
+    hit = corrected["correction_hits"][0]
+    assert hit["result_id"] == "res-old"
+    assert hit["archive_result_id"] == "res-new"
+    assert hit["archive_file"] == "results/res-new.csv"
+    assert hit["original_value"] == pytest.approx(55.0)
+
+    # The newest original also wins when no correction row matches at all.
+    unresolved = agent_metrics.calculate_metric({
+        "result_id": "res-old", "section": "CO2 prices", "operation": "value",
+        "year": 2030, "region": "四川", "basis": "corrected",
+    })
+    assert unresolved["value"] == pytest.approx(20.0)
+    assert unresolved["correction_hits"] == []
+    assert unresolved["result_id"] == "res-new"
+    assert unresolved["source_file"] == "results/res-new.csv"
+    assert unresolved["requested_result_id"] == "res-old"
+    assert unresolved["operands"][0]["result_id"] == "res-new"
+    assert unresolved["operands"][0]["source_file"] == "results/res-new.csv"
+
+    # Explicit raw keeps the requested archive as the source.
+    raw = agent_metrics.calculate_metric({
+        "result_id": "res-old", "section": "CO2 emissions by region",
+        "operation": "value", "year": 2030, "region": "四川", "basis": "raw",
+    })
+    assert raw["value"] == pytest.approx(60.0)
+    assert raw["result_id"] == "res-old"
+    assert raw["source_file"] == "results/res-old.csv"
+    assert raw["requested_result_id"] == "res-old"
+    assert raw["requested_source_file"] == "results/res-old.csv"
+
+    # Evidence and the report appendix freeze the same actual source.
+    report = agent_reports.create_report(
+        question="2030 年四川排放？",
+        draft="排放为 {{E01.value}}。",
+        evidence=[{**corrected, "id": "E01", "label": "四川排放"}],
+        basis="corrected",
+    )
+    record = report["evidence"][0]
+    assert record["result_id"] == "res-new"
+    assert record["source_file"] == "results/res-new.csv"
+    assert record["requested_result_id"] == "res-old"
+    assert record["requested_source_file"] == "results/res-old.csv"
+    assert "result_ids" not in record
+    assert record["operands"][0]["result_id"] == "res-new"
+    assert record["operands"][0]["source_file"] == "results/res-new.csv"
+    assert record["source_files"] == ["results/res-new.csv"]
+    links = {link["id"]: link for link in record["source_links"]}
+    assert links["res-new"]["role"] == "actual_source"
+    assert links["res-new"]["url"] == "/api/results/res-new/preview"
+    assert links["res-old"]["role"] == "requested_result"
+    assert links["res-old"]["url"] == "/api/results/res-old/preview"
+    assert "请求档" in links["res-old"]["label"]
+    assert record["is_cross_run"] is False
+    appendix = next(
+        artifact for artifact in report["artifacts"]
+        if artifact["title"] == agent_reports.APPENDIX_TITLE
+    )
+    operand_rows = [
+        row["内容"] for row in appendix["rows"]
+        if row["字段"].startswith("operand_")
+    ]
+    assert any('"result_id": "res-new"' in text for text in operand_rows)
+    assert any('"source_file": "results/res-new.csv"' in text for text in operand_rows)
+
+
+def test_multi_source_aggregation_lists_each_actual_archive(tmp_path, monkeypatch):
+    data = _init_studio(tmp_path, monkeypatch)
+    old_csv = (
+        "CO2 emissions by region\n"
+        "scenario,region,Units,2030\n"
+        "SSP3RCP45,四川,MtC,50\n"
+        "SSP3RCP45,重庆,MtC,30\n"
+    )
+    new_csv = (
+        "CO2 emissions by region\n"
+        "scenario,region,Units,2030\n"
+        "SSP3RCP45,四川,MtC,40\n"
+    )
+    _seed_archive_pair(data, run_id="one-run", old_csv=old_csv, new_csv=new_csv)
+
+    summed = agent_metrics.calculate_metric({
+        "result_id": "res-old", "section": "CO2 emissions by region",
+        "operation": "sum", "year": 2030,
+        "filters": {"region": ["四川", "重庆"]},
+        "basis": "corrected",
+    })
+    assert summed["ok"] is True, summed
+    assert summed["value"] == pytest.approx(70.0)
+    assert summed["result_id"] is None
+    assert summed["source_file"] is None
+    assert summed["result_file"] is None
+    assert summed["source_result_ids"] == ["res-new", "res-old"]
+    assert summed["source_files"] == ["results/res-new.csv", "results/res-old.csv"]
+    assert summed["requested_result_id"] == "res-old"
+    operand = summed["operands"][0]
+    assert operand["result_id"] is None
+    assert operand["source_file"] is None
+    assert operand["source_result_ids"] == ["res-new", "res-old"]
+    assert operand["source_files"] == ["results/res-new.csv", "results/res-old.csv"]
+    assert operand["requested_result_id"] == "res-old"
+
+    report = agent_reports.create_report(
+        question="2030 年四川与重庆排放合计？",
+        draft="跨运行对比结果为 {{E01.value}}。",
+        evidence=[{**summed, "id": "E01", "label": "四川与重庆排放合计"}],
+        basis="corrected",
+    )
+    record = report["evidence"][0]
+    assert record["result_id"] is None
+    assert record["result_ids"] == ["res-new", "res-old"]
+    assert record["source_file"] is None
+    assert record["source_files"] == ["results/res-new.csv", "results/res-old.csv"]
+    assert record["requested_source_file"] == "results/res-old.csv"
+    assert record["is_cross_run"] is False
+    assert record["cross_run_parts"] == []
+    details = agent_reports._record_scope_details(record)
+    assert details["run_ids"] == ["one-run"]
+    assert report["answer_source"] == "deterministic"
+    assert "合计" in report["answer"] and "运行：one-run" in report["answer"]
+    assert "70.0 MtC [E01]" in report["answer"]
+    assert "跨运行" not in report["answer"] and "对比：" not in report["answer"]
+    links = {link["id"]: link for link in record["source_links"]}
+    assert links["res-new"]["role"] == links["res-old"]["role"] == "actual_source"
+    assert links["res-old"]["also_requested"] is True
+    assert "亦为请求档" in links["res-old"]["label"]
+    appendix = next(a for a in report["artifacts"] if a["title"] == agent_reports.APPENDIX_TITLE)
+    fields = {row["字段"]: row["内容"] for row in appendix["rows"]}
+    assert fields["run_id"] == "one-run"
+    assert fields["operation"] == "sum"
+    assert json.loads(fields["source_files"]) == ["results/res-new.csv", "results/res-old.csv"]
+    assert fields["requested_source_file"] == "results/res-old.csv"
+    assert json.loads(fields["cross_run_parts"]) == []
+    assert agent_reports.load_evidence(report["report_id"], "E01") == record
+
+    provenance = chat._build_provenance(
+        report=report,
+        answer_source="deterministic",
+        explicit_require_target=False,
+        artifacts=[],
+        tool_trace=[],
+        correction_hits=[],
+    )
+    provenance_results = {item["result_id"]: item for item in provenance["results"]}
+    assert set(provenance_results) == {"res-new", "res-old"}
+    assert provenance_results["res-new"]["result_file"] == "results/res-new.csv"
+    assert provenance_results["res-old"]["result_file"] == "results/res-old.csv"
+
+
+def test_saved_legacy_report_evidence_is_read_unchanged(tmp_path, monkeypatch):
+    _init_studio(tmp_path, monkeypatch)
+    report_id = "1" * 32
+    evidence = {
+        "id": "E01", "result_id": "res-1",
+        "source_links": [{"id": "res-1", "label": "res-1", "url": "/api/results/res-1/preview"}],
+    }
+    legacy = {"version": 1, "report_id": report_id, "answer": "原报告", "evidence": [evidence]}
+    path = agent_reports._directory() / f"{report_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved = json.dumps(legacy, ensure_ascii=False).encode()
+    path.write_bytes(saved)
+    assert agent_reports.load_report(report_id) == legacy
+    assert agent_reports.load_evidence(report_id, "E01") == evidence
+    assert path.read_bytes() == saved
+
+
 def test_raw_vs_corrected_strict_unit_region_level_sector_and_provenance(tmp_path, monkeypatch):
     data = _init_studio(tmp_path, monkeypatch)
     _, csv_path = _seed_result(

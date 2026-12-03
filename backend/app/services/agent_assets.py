@@ -23,12 +23,14 @@ import logging
 import math
 import re
 import shutil
+import sqlite3
 import threading
 import unicodedata
 import uuid
 import zipfile
+from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -278,8 +280,10 @@ def _rows_from_table(header: list[str], body: list[list[Any]]) -> tuple[list[dic
     """Turn a wide sheet into normalised long-form correction rows."""
     columns = [str(c or "").strip() for c in header]
     mapping = _detect_columns(columns)
-    region_cols = _axis_columns(columns, COLUMN_ALIASES["region"])
-    sector_cols = _axis_columns(columns, COLUMN_ALIASES["sector"])
+    level_columns = {_norm_key(col): col for col in columns if _norm_key(col) in {"regionlevel", "sectorlevel"}}
+    member_columns = [col for col in columns if col not in level_columns.values()]
+    region_cols = _axis_columns(member_columns, COLUMN_ALIASES["region"])
+    sector_cols = _axis_columns(member_columns, COLUMN_ALIASES["sector"])
     notes: list[str] = []
     missing = [f for f in ("metric", "year", "value") if f not in mapping]
     year_cols = [c for c in columns if YEAR_RE.fullmatch(c.strip())]
@@ -309,8 +313,20 @@ def _rows_from_table(header: list[str], body: list[list[Any]]) -> tuple[list[dic
         if region_scope is None or sector_scope is None:
             skipped_ambiguous += 1
             continue
-        region = region_scope[0]
-        sector = sector_scope[0]
+        region, _, region_column = region_scope
+        sector, _, sector_column = sector_scope
+        # Generic member headers are also used by older uploads. Specific
+        # axis headers or explicit level columns pin the correction's grain.
+        levels = {}
+        for axis, member_column, keys in (
+            ("region", region_column, _REGION_KEYS), ("sector", sector_column, _SECTOR_KEYS),
+        ):
+            level = _norm_metric(record.get(level_columns.get(f"{axis}level", "")))
+            column_level = _norm_key(member_column)
+            if not level and column_level in keys and column_level != axis:
+                level = column_level
+            if level:
+                levels[f"{axis}_level"] = level
         unit = _norm_unit(record.get(mapping["unit"], "")) if "unit" in mapping else ""
         note = str(record.get(mapping["note"], "") or "").strip() if "note" in mapping else ""
         value_raw = record.get(mapping["value"]) if "value" in mapping else None
@@ -323,7 +339,7 @@ def _rows_from_table(header: list[str], body: list[list[Any]]) -> tuple[list[dic
                     continue
                 rows.append({
                     "metric": metric_text, "region": region, "sector": sector,
-                    "year": year, "value": value, "unit": unit, "note": note,
+                    "year": year, "value": value, "unit": unit, "note": note, **levels,
                 })
                 if len(rows) >= MAX_ROWS:
                     notes.append(f"条目超过 {MAX_ROWS} 条，已截断")
@@ -338,7 +354,7 @@ def _rows_from_table(header: list[str], body: list[list[Any]]) -> tuple[list[dic
             continue
         rows.append({
             "metric": metric_text, "region": region, "sector": sector,
-            "year": year, "value": value, "unit": unit, "note": note,
+            "year": year, "value": value, "unit": unit, "note": note, **levels,
         })
         if len(rows) >= MAX_ROWS:
             notes.append(f"条目超过 {MAX_ROWS} 条，已截断")
@@ -678,6 +694,16 @@ def _has_basex_db(run: dict[str, Any], run_dir: Path | None) -> tuple[bool, bool
     return bool(run.get("db") or run_dir is not None), False
 
 
+def has_results_database(run: dict[str, Any]) -> bool:
+    """Whether this run's own BaseX result database still exists on disk.
+
+    Uses the same run-directory validation and ``db``/``run_dir`` fallback as
+    :func:`run_scope`, so manifests written before ``db`` was recorded still
+    resolve.  A shared Studio archive index is deliberately not consulted.
+    """
+    return _has_basex_db(run, _safe_run_dir(run))[1]
+
+
 def _read_config_find_path(run_dir: Path | None) -> bool | None:
     if run_dir is None:
         return None
@@ -992,14 +1018,19 @@ class CorrectionHit:
     region_level: str = ""
     sector_level: str = ""
     scenario: str = ""
+    archive_result_id: str = ""
+    archive_result_name: str = ""
+    archive_file: str = ""
+    archive_created_at: str = ""
 
 
-def correction_identity(row: dict[str, Any]) -> tuple[str, str, str, str, int] | None:
-    """The exact source-cell key a correction row targets, or ``None``.
+CorrectionIdentity = tuple[str, str, str, str, int]
+AxisLevels = tuple[str, str]
+ArchiveGrain = tuple[str, str, str, str, int, str, str, str]
 
-    This is the single definition shared by the apply path and the read-only
-    preview so both agree on grain: metric, unit, region, sector and year.
-    """
+
+def correction_identity(row: dict[str, Any]) -> CorrectionIdentity | None:
+    """Matchable metric, unit, axis members and year before level selection."""
     year = _to_year(row.get("year"))
     value = _finite_number(row.get("value"))
     unit = _norm_unit(row.get("unit"))
@@ -1009,8 +1040,24 @@ def correction_identity(row: dict[str, Any]) -> tuple[str, str, str, str, int] |
     return (metric, unit, _norm_metric(row.get("region")), _norm_metric(row.get("sector")), year)
 
 
-def _index_corrections() -> dict[tuple[str, str, str, str, int], list[tuple[dict, dict]]]:
-    index: dict[tuple[str, str, str, str, int], list[tuple[dict, dict]]] = {}
+def correction_levels(row: dict[str, Any]) -> AxisLevels:
+    return _norm_metric(row.get("region_level")), _norm_metric(row.get("sector_level"))
+
+
+def levels_match(levels: AxisLevels, requested: AxisLevels) -> bool:
+    return all(not wanted or actual == wanted for actual, wanted in zip(levels, requested))
+
+
+def level_ambiguity(levels: set[AxisLevels]) -> str | None:
+    if len({region for region, _ in levels}) > 1:
+        return "region_level_ambiguous"
+    if len({sector for _, sector in levels}) > 1:
+        return "sector_level_ambiguous"
+    return None
+
+
+def _index_corrections() -> dict[CorrectionIdentity, list[tuple[dict, dict]]]:
+    index: dict[CorrectionIdentity, list[tuple[dict, dict]]] = {}
     for meta in _read_index("corrections"):
         if not meta.get("enabled", True):
             continue
@@ -1110,23 +1157,340 @@ def _source_cell_scope(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str 
     return scope, None
 
 
-def apply_corrections_long(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[CorrectionHit]]:
+# --------------------------------------------------------------------------- archived query identity
+# Several archived queries can contain the very same grain.  The archive name,
+# the archive id, the unit or a coincidentally equal number are not evidence
+# that two archives came from the same query.  Identity comes from the stored
+# query-set id, else from the canonical bytes of the ``selected_queries.xml``
+# written next to the result CSV.  Without either, the archive stays unique so
+# two unrelated queries are never silently merged.
+_QUERY_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
+_QUERY_DIGEST_LOCK = threading.Lock()
+_QUERY_DIGEST_LIMIT = 64
+_ARCHIVE_SQLITE_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError)
+
+
+def _query_definition_digest(path: Path) -> str:
+    """A canonical digest of one archived ``selected_queries.xml`` file."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    with _QUERY_DIGEST_LOCK:
+        cached = _QUERY_DIGEST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        from lxml import etree
+
+        root = etree.parse(
+            str(path), etree.XMLParser(resolve_entities=False, no_network=True),
+        ).getroot()
+        data = etree.tostring(root, method="c14n")
+    except Exception:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return ""
+    digest = hashlib.sha256(data).hexdigest()
+    with _QUERY_DIGEST_LOCK:
+        _QUERY_DIGEST_CACHE[key] = digest
+        while len(_QUERY_DIGEST_CACHE) > _QUERY_DIGEST_LIMIT:
+            _QUERY_DIGEST_CACHE.pop(next(iter(_QUERY_DIGEST_CACHE)))
+    return digest
+
+
+def archive_query_identity(row: dict[str, Any], path: Path | None) -> str:
+    """The stable identity of the query that produced one archived CSV."""
+    query_set_id = str(row.get("query_set_id") or "").strip()
+    if query_set_id:
+        return f"query_set:{query_set_id}"
+    if path is not None:
+        digest = _query_definition_digest(path.parent / "selected_queries.xml")
+        if digest:
+            return f"query:{digest}"
+    # Unknown identity is kept unique: never merge two archives by result id.
+    return f"archive:{row.get('id') or ''}"
+
+
+def _archive_timestamp(row: dict[str, Any], path: Path | None) -> float:
+    raw = row.get("created_at")
+    if raw:
+        try:
+            parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    if path is not None:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            pass
+    return 0.0
+
+
+def _archive_order(cell: dict[str, Any]) -> tuple[float, str]:
+    """Newest archive wins; the result id is only a deterministic tie-breaker."""
+    try:
+        stamp = float(cell.get("_archive_time") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        stamp = 0.0
+    return (stamp, str(cell.get("result_id") or ""))
+
+
+def _archive_grain_key(
+    cell: dict[str, Any],
+) -> ArchiveGrain | None:
+    scope, reason = _source_cell_scope(cell)
+    if scope is None or reason is not None:
+        return None
+    return _scope_identity(scope), _norm_metric(scope["scenario"]), correction_levels(scope)
+
+
+def _scope_identity(scope: dict[str, Any]) -> CorrectionIdentity:
+    return scope["metric"], scope["unit"], scope["region_norm"], scope["sector_norm"], scope["year"]
+
+
+def select_archive_cells(
+    cells: list[dict[str, Any]],
+) -> tuple[dict[ArchiveGrain, dict[str, Any]], dict[ArchiveGrain, str]]:
+    """Collapse archived cells for one run to one authoritative cell per grain.
+
+    * Cells from the same query are folded to the newest archive first.
+    * Distinct queries with exactly equal values count as one place.
+    * Distinct queries with different values are ambiguous (``multiple_results``).
+    * Duplicate rows at one grain inside a single archive cannot be resolved.
+    """
+    grouped: dict[ArchiveGrain, list[dict[str, Any]]] = defaultdict(list)
+    for cell in cells:
+        key = _archive_grain_key(cell)
+        if key is not None:
+            grouped[key].append(cell)
+
+    resolved: dict[ArchiveGrain, dict[str, Any]] = {}
+    ambiguous: dict[ArchiveGrain, str] = {}
+    for key, entries in grouped.items():
+        by_query: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for entry in entries:
+            by_query[str(entry.get("_archive_query_id") or "")].append(entry)
+        winners: list[dict[str, Any]] = []
+        duplicate_in_archive = False
+        for items in by_query.values():
+            ids = [str(item.get("result_id") or "") for item in items]
+            if len(set(ids)) < len(ids):
+                duplicate_in_archive = True
+            winners.append(max(items, key=_archive_order))
+        if duplicate_in_archive:
+            ambiguous[key] = "ambiguous_match"
+            continue
+        if len(winners) == 1:
+            resolved[key] = winners[0]
+            continue
+        values = [_finite_number(item.get("value")) for item in winners]
+        if len(set(values)) == 1:
+            resolved[key] = max(winners, key=_archive_order)
+        else:
+            ambiguous[key] = "multiple_results"
+    return resolved, ambiguous
+
+
+def result_rows_for_run(run_id: str) -> list[dict[str, Any]] | None:
+    """Rows for one run, or ``None`` when the result library is missing/unreadable."""
+    from ..db import db_path, list_rows
+
+    if not db_path().is_file():
+        return None
+    try:
+        return list_rows(
+            "SELECT * FROM results WHERE run_id = ? ORDER BY created_at, id",
+            (str(run_id or ""),),
+        )
+    except _ARCHIVE_SQLITE_ERRORS:
+        return None
+
+
+def load_run_archive_cells(
+    run: dict[str, Any], rows: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Read every registered result CSV for one run, read-only, with metadata.
+
+    This is the single archive reader shared by the preview and the live agent
+    correction path, so both see the same query identities and timestamps.
+    """
+    from . import queries
+
+    def parse(path: Path) -> list[dict[str, Any]]:
+        # Reuse the preview module's bounded path+mtime+size cache so the read
+        # path and the live correction path never parse the same CSV twice.
+        from .agent_previews import _parse_result
+
+        return _parse_result(path)
+
+    run_id = str(run.get("run_id") or "")
+    if rows is None:
+        rows = result_rows_for_run(run_id)
+        if rows is None:
+            return [], [], 0
+
+    run_dir: Path | None = None
+    try:
+        run_dir = Path(run["run_dir"]).resolve()
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        run_dir = None
+
+    cells: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+    usable = 0
+    for row in rows:
+        result_id = str(row.get("id") or "")
+        try:
+            path = result_file(row, run)
+            records = parse(path)
+            prepared = [
+                {
+                    **cell,
+                    "result_id": result_id,
+                    "run_id": run_id,
+                    "name": str(row.get("name") or result_id),
+                    "_archive_query_id": archive_query_identity(row, path),
+                    "_archive_time": _archive_timestamp(row, path),
+                    "_archive_file": (
+                        path.relative_to(run_dir).as_posix()
+                        if run_dir is not None else path.name
+                    ),
+                    "archive_created_at": str(row.get("created_at") or ""),
+                }
+                for cell in queries.result_cells(records)
+            ]
+            if not prepared:
+                raise ValueError("result file has no usable cells")
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            issues.append({
+                "result_id": result_id,
+                "code": "result_unavailable",
+                "detail": "结果文件缺失或无法解析。",
+            })
+            continue
+        usable += 1
+        cells.extend(prepared)
+    return cells, issues, usable
+
+
+def resolve_archive_cells(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Public wrapper: fold duplicate archived queries for one run."""
+    return _resolve_archive_values(rows)
+
+
+def _resolve_archive_values(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace result cells with the authoritative archive cell for their grain."""
+    run_ids = {
+        str(row.get("run_id") or "")
+        for row in rows
+        if str(row.get("run_id") or "")
+    }
+    if not run_ids:
+        return rows
+
+    from . import gcam_run
+
+    selections: dict[str, tuple[
+        dict[ArchiveGrain, dict[str, Any]], dict[ArchiveGrain, str], dict[CorrectionIdentity, set[AxisLevels]],
+    ]] = {}
+    for run_id in run_ids:
+        try:
+            run = gcam_run.find_run(run_id)
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+        cells, _issues, usable = load_run_archive_cells(run)
+        if usable:
+            resolved, ambiguous = select_archive_cells(cells)
+            levels_by_identity: dict[CorrectionIdentity, set[AxisLevels]] = defaultdict(set)
+            for grains in (resolved, ambiguous):
+                for identity, _, levels in grains:
+                    levels_by_identity[identity].add(levels)
+            selections[run_id] = resolved, ambiguous, levels_by_identity
+    if not selections:
+        return rows
+
+    prepared: list[dict[str, Any]] = []
+    for row in rows:
+        selection = selections.get(str(row.get("run_id") or ""))
+        if selection is None:
+            prepared.append(row)
+            continue
+        resolved, ambiguous, levels_by_identity = selection
+        key = _archive_grain_key(row)
+        if key is None:
+            prepared.append(row)
+            continue
+        # Filters may already have selected just one level. Keep the other
+        # viable levels in this run visible when deciding if a correction fits.
+        identity, _, _ = key
+        row = {**row, "_archive_levels": tuple(sorted(levels_by_identity.get(identity, ())))}
+        reason = ambiguous.get(key)
+        if reason is not None:
+            prepared.append({**row, "__archive_skip": True, "__archive_reason": reason})
+            continue
+        entry = resolved.get(key)
+        if entry is None:
+            prepared.append(row)
+            continue
+        prepared.append({
+            **row,
+            "value": entry.get("value"),
+            "_archive_result_id": entry.get("result_id"),
+            "_archive_result_name": entry.get("name"),
+            "_archive_file": entry.get("_archive_file"),
+            "archive_created_at": entry.get("archive_created_at"),
+        })
+    return prepared
+
+
+def apply_corrections_long(
+    rows: list[dict[str, Any]], *, resolve_archives: bool = True,
+) -> tuple[list[dict[str, Any]], list[CorrectionHit]]:
     """Correct source cells with exact section, unit, geography, sector and year."""
     candidates = _index_corrections()
     if not candidates:
         return rows, []
-    hits: list[CorrectionHit] = []
-    patched: list[dict[str, Any]] = []
-    for row in rows:
-        patched.append(row)
+    if resolve_archives:
+        rows = _resolve_archive_values(rows)
+    levels_by_target: dict[tuple[str, CorrectionIdentity], set[AxisLevels]] = defaultdict(set)
+    eligible: list[tuple[int, dict[str, Any], tuple[str, CorrectionIdentity]]] = []
+    for i, row in enumerate(rows):
         scope, reason = _source_cell_scope(row)
         if scope is None or reason is not None:
             continue
-        matches = candidates.get(
-            (scope["metric"], scope["unit"], scope["region_norm"], scope["sector_norm"], scope["year"]),
-            [],
-        )
-        if not matches:
+        identity = _scope_identity(scope)
+        if identity not in candidates:
+            continue
+        target = (str(row.get("run_id") or ""), identity)
+        levels_by_target[target].add(correction_levels(scope))
+        levels_by_target[target].update(row.get("_archive_levels", ()))
+        eligible.append((i, scope, target))
+
+    hits: list[CorrectionHit] = []
+    patched = list(rows)
+    for i, scope, target in eligible:
+        row = rows[i]
+        levels = correction_levels(scope)
+        matches = []
+        for meta, correction in candidates[target[1]]:
+            requested = correction_levels(correction)
+            if not levels_match(levels, requested):
+                continue
+            matching_levels = {level for level in levels_by_target[target] if levels_match(level, requested)}
+            reason = level_ambiguity(matching_levels)
+            if reason is not None:
+                axis = "region" if reason == "region_level_ambiguous" else "sector"
+                raise MetricAggregationError(
+                    reason, f"Specify {axis}_level for {scope['section']} ({scope[axis]}, {scope['year']}, {scope['unit']}).",
+                )
+            matches.append((meta, correction))
+        if not matches or row.get("__archive_skip"):
             continue
         if len(matches) > 1:
             raise MetricAggregationError(
@@ -1136,7 +1500,7 @@ def apply_corrections_long(rows: list[dict[str, Any]]) -> tuple[list[dict[str, A
             )
         meta, correction = matches[0]
         value = float(correction["value"])
-        patched[-1] = {**row, "value": value, "original_value": scope["original"]}
+        patched[i] = {**row, "value": value, "original_value": scope["original"]}
         hits.append(CorrectionHit(
             section=scope["section"],
             region=scope["region"],
@@ -1156,6 +1520,10 @@ def apply_corrections_long(rows: list[dict[str, Any]]) -> tuple[list[dict[str, A
             note=str(correction.get("note") or ""),
             result_id=str(row.get("result_id") or ""),
             run_id=str(row.get("run_id") or ""),
+            archive_result_id=str(row.get("_archive_result_id") or row.get("result_id") or ""),
+            archive_result_name=str(row.get("_archive_result_name") or row.get("name") or ""),
+            archive_file=str(row.get("_archive_file") or ""),
+            archive_created_at=str(row.get("archive_created_at") or ""),
         ))
     return patched, hits
 
@@ -1167,6 +1535,9 @@ def apply_corrections(
     region_keys: tuple[str, ...] = ("region", "province"),
     sector_keys: tuple[str, ...] = ("sector", "subsector", "fuel"),
     year_keys: tuple[str, ...] = (),
+    run_id: str = "",
+    result_id: str = "",
+    name: str = "",
 ) -> tuple[list[dict[str, Any]], list[CorrectionHit]]:
     """Overlay the same source-cell corrections on a preview without editing CSVs."""
     from .queries import result_cells
@@ -1184,7 +1555,10 @@ def apply_corrections(
                         elif str(val).strip() and _norm_metric(val) != _norm_metric(cell["dimensions"][canonical]):
                             # Preserve both values on a synthetic axis key so _axis_scope rejects ambiguity.
                             cell["dimensions"][alias_key] = val
-            cells.append({**cell, "row_index": index})
+            cells.append({
+                **cell, "row_index": index,
+                "run_id": run_id, "result_id": result_id, "name": name,
+            })
     corrected, hits = apply_corrections_long(cells)
     if not hits:
         return rows, hits
@@ -1305,7 +1679,7 @@ def parse_template_file(name: str, raw: bytes) -> dict[str, Any]:
         raise ValueError(f"暂不支持的文件格式：{suffix or name}")
     payload.setdefault("modes", ["reference"])
     if not payload.get("text_excerpt") and not payload.get("table_schema") and not payload.get("sections"):
-        raise ValueError("未能从模版文件中提取到结构信息。")
+        raise ValueError("未能从模板文件中提取到结构信息。")
     return payload
 
 
@@ -1504,7 +1878,7 @@ def templates_summary() -> str:
     templates = list_templates()
     if not templates:
         return ""
-    lines = ["可用的参考输出模版："]
+    lines = ["可用的参考输出模板："]
     for item in templates[:10]:
         modes = item.get("modes") or ["reference"]
         mode_text = "、".join("填充式（保留原表头写入数据）" if m == "fill" else "参考式（模仿结构与风格）" for m in modes)

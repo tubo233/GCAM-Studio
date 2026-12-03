@@ -79,7 +79,7 @@ def test_correction_detail_returns_rows_and_coverage(local):
 def test_correction_detail_missing_id_is_a_business_404(local):
     response = local.get("/api/agent/corrections/missing-correction")
     assert response.status_code == 404
-    assert response.json() == {"detail": "校正集不存在。"}
+    assert response.json() == {"detail": "校正集不存在。", "code": "correction_not_found"}
 
 
 def test_static_corrections_log_route_keeps_priority(local):
@@ -121,7 +121,7 @@ def test_template_detail_truncates_text_and_hides_paths(local):
 def test_template_detail_missing_id_is_a_business_404(local):
     response = local.get("/api/agent/templates/missing-template")
     assert response.status_code == 404
-    assert response.json() == {"detail": "模版不存在。"}
+    assert response.json() == {"detail": "模板不存在。", "code": "template_not_found"}
 
 
 def test_template_detail_builds_text_for_spreadsheet_templates(local, tmp_path):
@@ -151,6 +151,16 @@ def test_template_detail_builds_text_for_spreadsheet_templates(local, tmp_path):
     assert "year\tvalue" in data["text"]
     assert data["chars"] == len(data["text"])
     assert str(config.PATHS.data) not in response.text
+
+
+def test_template_summary_uses_official_wording(local):
+    local.post(
+        "/api/agent/templates",
+        files={"file": ("example.txt", "# 标题\n内容".encode("utf-8"), "text/plain")},
+    )
+    summary = agent_assets.templates_summary()
+    assert "模板" in summary
+    assert "模版" not in summary
 
 
 def test_new_read_endpoints_follow_the_b8_guard(local):

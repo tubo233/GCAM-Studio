@@ -816,7 +816,7 @@ def test_template_binding_export_and_prompt_isolation(studio, monkeypatch):
         resp = _export_report(client, done["report_id"], fmt, template_id=tpl_id)
         assert resp.status_code == 200, resp.text
         combined = "\n".join(_export_parts(fmt, resp.content).values())
-        assert "报告模版" in combined
+        assert "报告模板" in combined
         assert "acceptance" in combined
         _assert_provenance_present(
             combined,
