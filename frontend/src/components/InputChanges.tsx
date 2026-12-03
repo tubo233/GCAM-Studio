@@ -7,19 +7,17 @@ export const changed = () => window.dispatchEvent(new Event('scenario-input-save
 export const filename = (s: string) => s.split(/[\\/]/).pop() || s
 export const failure = (e: any) => e.response?.data?.detail || e.message || '读取失败'
 /**
- * 保存参数被拒绝时说明原因（琥珀提示，不算出错）：
- * - 403：后端区分「不是运行模型的电脑」和「浏览器来源不可信」，照后端原文显示；
- * - 409 带 code（如维护中 busy）：照后端原文；
- * - 409 不带 code：这个情景有任务在排队或运行。后端写「方案」，这里用界面上的「情景」。
- * 其他错误照原文显示。
+ * 保存参数被拒绝时说明原因（琥珀提示，不算出错），一律照后端原文显示：
+ * - 403：不是运行模型的电脑，或浏览器来源不可信；
+ * - 409：这个情景有任务在排队或运行，或环境维护中（code: busy）。
+ * 后端没给说明时才用下面的兜底文字。其他错误照原文显示。
  */
 export const notifySaveFailure = (e: any) => {
   const status = e?.response?.status
   const detail = e?.response?.data?.detail
   const text = typeof detail === 'string' ? detail.trim() : ''
   if (status === 403) message.warning(text || '只能在本机修改参数：请在运行模型的那台电脑上操作。')
-  else if (status === 409 && e?.response?.data?.code && text) message.warning(text)
-  else if (status === 409) message.warning('情景正在运行，暂不能修改：等排队或运行结束后再保存。')
+  else if (status === 409) message.warning(text || '情景正在运行，暂不能修改：等排队或运行结束后再保存。')
   else message.error(failure(e))
 }
 export const locationLabel = (r: any) =>
