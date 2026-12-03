@@ -170,6 +170,18 @@ export interface PreflightReport {
   checked_at?: string
 }
 
+/** 分期不收敛告警（后端 B9）：最近一次明确的单期求解失败。 */
+export interface SolverAlert {
+  code: string
+  severity: string
+  dispatch?: number | null
+  period?: number | null
+  year?: number | null
+  iterations?: number | null
+  consecutive_failed_periods?: number | null
+  message?: string | null
+}
+
 export interface RunInfo {
   input_warnings?: string[]
   input_errors?: string[]
@@ -208,6 +220,12 @@ export interface RunInfo {
   /** `period_years[period]` 是该期的公历年 */
   period_years?: number[]
   progress_updated_at?: string | null
+  /** 分期不收敛告警（B9）；后端未提供时为 null */
+  solver_alert?: SolverAlert | null
+  /** 提交时是否勾选「连续两期不收敛时自动停止」（B10）；老记录为 false */
+  stop_on_nonconvergence?: boolean
+  /** 退出原因（B10）；运行中与老记录为 null */
+  exit_reason?: string | null
 }
 
 export interface PreflightFinding {

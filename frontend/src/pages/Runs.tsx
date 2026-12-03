@@ -21,6 +21,7 @@ import {
   CheckCircleOutlined,
   CheckOutlined,
   CodeOutlined,
+  ExclamationCircleOutlined,
   InfoCircleOutlined,
   QuestionCircleOutlined,
   UnorderedListOutlined,
@@ -34,10 +35,17 @@ import { useProfiles } from '../context/ProfileContext'
 import { useWorkflowStatus } from '../context/WorkflowStatusContext'
 import LogConsole from '../components/LogConsole'
 import { StepHeader } from '../components/WorkflowChrome'
-import { describeRunStatus, toneClass } from '../utils/runStatus'
+import {
+  describeRunStatus,
+  exitReasonLabel,
+  solverAlertDetail,
+  solverAlertText,
+  toneClass,
+} from '../utils/runStatus'
 import { fixToPath, issueFixes, splitIssueMessage } from '../utils/fixTargets'
 import type { Job, PreflightFix, PreflightIssue, PreflightReport, RunInfo } from '../types'
 import '../components/PreflightPanel.css'
+import './RunsSolver.css'
 
 type RunMode = 'full' | 'fast' | 'dry'
 
@@ -270,6 +278,29 @@ const STOP_YEAR_OPTIONS = [2100, 2090, 2080, 2070, 2060, 2050, 2040, 2035, 2030,
   label: String(y),
 }))
 
+/** 「连续两期不收敛时自动停止」的说明按钮（单次运行与批量排队共用，B10）。 */
+function StopOnNonconvergenceHelp() {
+  return (
+    <Tooltip
+      overlayStyle={{ maxWidth: 320 }}
+      title={
+        <div className="gs-runs__tip">
+          <strong>连续两期不收敛时自动停止</strong>
+          <p>GCAM 某个计算期没有求解成功时，会带着这个问题继续往后算，后面的结果通常也不可信。</p>
+          <p className="gs-runs__tip-sub">
+            勾选后，同一次试算里连续两个计算期都没收敛，就自动停止这次运行，省下后面的时间。
+          </p>
+          <p className="gs-runs__tip-sub">不勾选也会在运行卡片上提示不收敛，只是不会自动停止。</p>
+        </div>
+      }
+    >
+      <button type="button" className="gs-runs__help" aria-label="连续两期不收敛时自动停止是什么">
+        <QuestionCircleOutlined />
+      </button>
+    </Tooltip>
+  )
+}
+
 export default function Runs() {
   const nav = useNavigate()
   const { activeId, active, profiles } = useProfiles()
@@ -449,6 +480,7 @@ export default function Runs() {
         stop_year: runMode === 'full' && !inputs.find_path ? v.stop_year || undefined : undefined,
         rebuild: !!v.rebuild,
         fast_mode: isFast,
+        stop_on_nonconvergence: isDry ? undefined : !!v.stop_on_nonconvergence,
       })
       if (isDry) setDryJobIds((prev) => ({ ...prev, [job.id]: true }))
       message.success(isDry ? '已加入仅检查队列（不会求解，将返回完整预检结果）' : '已加入运行队列')
@@ -507,6 +539,7 @@ export default function Runs() {
             config_revision: inputs.revision,
             stop_year: v.stop_year || undefined,
             dry_run: batchDryRun,
+            stop_on_nonconvergence: batchDryRun ? undefined : !!v.stop_on_nonconvergence,
           })
           queued += 1
         } catch (e: any) {
@@ -567,6 +600,7 @@ export default function Runs() {
   const liveName = liveRun ? profileNameMap.get(liveRun.profile_id) || liveRun.scenario_name || liveRun.profile_id : ''
   const liveRunName = liveRun?.scenario_name || liveRun?.run_id || ''
   const liveJobId = liveJob?.id
+  const liveAlert = liveRun?.solver_alert || null
 
   const jobsRef = useRef<Job[]>([])
   jobsRef.current = jobs
@@ -749,6 +783,7 @@ export default function Runs() {
                 <span className="gs-mono">{liveRunName}</span> ·{' '}
                 {liveRun.validation_only ? '快速验证' : '完整运行'}至 {liveStopYear ?? '—'} ·{' '}
                 {liveFindPath ? '已开启' : '未开启'}气候目标搜索
+                {liveRun.stop_on_nonconvergence ? ' · 不收敛自动停止' : ''}
               </span>
             </div>
             <div className="gs-runs__live-side">
@@ -794,6 +829,40 @@ export default function Runs() {
               </div>
             </div>
           </div>
+
+          {liveAlert && (
+            <div
+              className={`gs-runs__solver${liveAlert.severity === 'critical' ? ' gs-runs__solver--err' : ''}`}
+              role={liveAlert.severity === 'critical' ? 'alert' : 'status'}
+            >
+              {liveAlert.severity === 'critical' ? (
+                <WarningOutlined className="gs-runs__solver-icon" aria-hidden="true" />
+              ) : (
+                <ExclamationCircleOutlined className="gs-runs__solver-icon" aria-hidden="true" />
+              )}
+              <div className="gs-runs__solver-body">
+                <span className="gs-runs__solver-text">{solverAlertText(liveAlert)}</span>
+                {solverAlertDetail(liveAlert) && (
+                  <span className="gs-runs__solver-detail">{solverAlertDetail(liveAlert)}</span>
+                )}
+              </div>
+              {liveAlert.severity === 'critical' &&
+                (liveRun?.stop_on_nonconvergence ? (
+                  <span className="gs-runs__solver-note">
+                    已开启「连续两期不收敛时自动停止」，模型会自行停止这次运行。
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="gs-runs__solver-cancel"
+                    disabled={!liveJob}
+                    onClick={confirmCancelLive}
+                  >
+                    取消运行
+                  </button>
+                ))}
+            </div>
+          )}
 
           <PeriodProgress
             size="lg"
@@ -918,7 +987,12 @@ export default function Runs() {
             </div>
           )}
 
-          <Form form={form} layout="vertical" initialValues={{ rebuild: false }} className="gs-runs__form">
+          <Form
+            form={form}
+            layout="vertical"
+            initialValues={{ rebuild: false, stop_on_nonconvergence: false }}
+            className="gs-runs__form"
+          >
             <div className="gs-runs__fields">
               <Form.Item
                 name="scenario_name"
@@ -952,32 +1026,42 @@ export default function Runs() {
                   }
                 />
               </Form.Item>
-              <div className="gs-runs__rebuild">
-                <Form.Item name="rebuild" valuePropName="checked" noStyle>
-                  <Checkbox>强制重建 XML</Checkbox>
-                </Form.Item>
-                <Tooltip
-                  overlayStyle={{ maxWidth: 320 }}
-                  title={
-                    <div className="gs-runs__tip">
-                      <strong>强制重建 XML</strong>
-                      <p>
-                        不复用之前生成好的输入文件，先用 gcamdata 按当前 CSV 数据重新生成全部
-                        XML，再开始求解。
-                      </p>
-                      <p className="gs-runs__tip-sub">
-                        适合：手动改过 gcamdata 源数据，或怀疑上次生成的文件不完整、已过期。
-                      </p>
-                      <p className="gs-runs__tip-sub">
-                        平时不用勾：改了参数会自动重建。勾选后耗时明显更长；运行前检查会在重建完成后再做严格检查。
-                      </p>
-                    </div>
-                  }
-                >
-                  <button type="button" className="gs-runs__help" aria-label="强制重建 XML 是什么">
-                    <QuestionCircleOutlined />
-                  </button>
-                </Tooltip>
+              <div className="gs-runs__rebuild gs-runs__rebuild--stop">
+                <span className="gs-runs__opt">
+                  <Form.Item name="rebuild" valuePropName="checked" noStyle>
+                    <Checkbox>强制重建 XML</Checkbox>
+                  </Form.Item>
+                  <Tooltip
+                    overlayStyle={{ maxWidth: 320 }}
+                    title={
+                      <div className="gs-runs__tip">
+                        <strong>强制重建 XML</strong>
+                        <p>
+                          不复用之前生成好的输入文件，先用 gcamdata 按当前 CSV 数据重新生成全部
+                          XML，再开始求解。
+                        </p>
+                        <p className="gs-runs__tip-sub">
+                          适合：手动改过 gcamdata 源数据，或怀疑上次生成的文件不完整、已过期。
+                        </p>
+                        <p className="gs-runs__tip-sub">
+                          平时不用勾：改了参数会自动重建。勾选后耗时明显更长；运行前检查会在重建完成后再做严格检查。
+                        </p>
+                      </div>
+                    }
+                  >
+                    <button type="button" className="gs-runs__help" aria-label="强制重建 XML 是什么">
+                      <QuestionCircleOutlined />
+                    </button>
+                  </Tooltip>
+                </span>
+                {runMode !== 'dry' && (
+                  <span className="gs-runs__opt">
+                    <Form.Item name="stop_on_nonconvergence" valuePropName="checked" noStyle>
+                      <Checkbox>连续两期不收敛时自动停止</Checkbox>
+                    </Form.Item>
+                    <StopOnNonconvergenceHelp />
+                  </span>
+                )}
               </div>
             </div>
           </Form>
@@ -1184,7 +1268,18 @@ export default function Runs() {
               <tbody>
                 {pageRuns.map((run) => {
                   const view = describeRunStatus(run)
-                  const note = run.status === 'failed' || run.status === 'error' ? failureNote(run) : ''
+                  const failNote =
+                    run.status === 'failed' || run.status === 'error' ? failureNote(run) : ''
+                  // 「退出原因」（B10）只覆盖自动停止 / 进程异常 / 运行出错三种；
+                  // 其余（含 null、正常完成、用户取消）保持原来的失败原因文案。
+                  const exitLabel =
+                    run.exit_reason === 'nonconvergence_stop' ||
+                    run.exit_reason === 'process_exit' ||
+                    run.exit_reason === 'run_error'
+                      ? exitReasonLabel(run.exit_reason)
+                      : ''
+                  const note = exitLabel ? `${exitLabel}${failNote ? `：${failNote}` : ''}` : failNote
+                  const alert = run.solver_alert || null
                   const canQuery = run.results_available ?? run.status === 'success'
                   const isDryRun = run.status === 'dry-run'
                   const solvedTo = run.calculated_through ?? run.stop_year
@@ -1209,6 +1304,22 @@ export default function Runs() {
                           {view.run.label}
                           {note ? ` · ${note}` : ''}
                         </span>
+                        {alert && (
+                          <Tooltip
+                            title={
+                              <>
+                                <div>{solverAlertText(alert)}</div>
+                                {solverAlertDetail(alert) && <div>{solverAlertDetail(alert)}</div>}
+                              </>
+                            }
+                          >
+                            <span
+                              className={`gs-chip ${alert.severity === 'critical' ? 'gs-chip--err' : 'gs-chip--warn'} gs-runs__alert-chip`}
+                            >
+                              不收敛
+                            </span>
+                          </Tooltip>
+                        )}
                       </td>
                       <td>
                         {view.target ? (
@@ -1343,6 +1454,16 @@ export default function Runs() {
               <span>{batchDryRun ? '仅检查配置（不启动 R/GCAM）' : '正式运行（预检不通过的情景会被拦截）'}</span>
             </Space>
           </Form.Item>
+          {!batchDryRun && (
+            <Form.Item>
+              <span className="gs-runs__opt">
+                <Form.Item name="stop_on_nonconvergence" valuePropName="checked" noStyle>
+                  <Checkbox>连续两期不收敛时自动停止</Checkbox>
+                </Form.Item>
+                <StopOnNonconvergenceHelp />
+              </span>
+            </Form.Item>
+          )}
         </Form>
         {!!batchProfileIds?.length && (
           <Table

@@ -6,6 +6,8 @@
  *  - diagnostic（仅供诊断）<-> `pages/Results.tsx` 的 describeRun()
  */
 
+import type { SolverAlert } from '../types'
+
 export type Tone = 'ok' | 'run' | 'warn' | 'err' | 'muted'
 
 /** `RunInfo`（types.ts）与 Results 页的 ResultRun 都能直接传进来的宽松类型。 */
@@ -144,4 +146,50 @@ export function describeRunStatus(run: RunLike): RunStatusView {
 /** `'ok'` -> `'gs-status--ok'`；`'plain'` / 空值 -> `''` */
 export function toneClass(tone: string): string {
   return tone && tone !== 'plain' ? `gs-status--${tone}` : ''
+}
+
+/** 退出原因（后端 B10）-> 中文；未知或空值返回空串。 */
+export function exitReasonLabel(reason?: string | null): string {
+  switch (reason) {
+    case 'completed':
+      return '正常完成'
+    case 'user_cancelled':
+      return '已由用户取消'
+    case 'nonconvergence_stop':
+      return '连续两期不收敛，已自动停止'
+    case 'process_exit':
+      return '模型进程异常退出'
+    case 'run_error':
+      return '运行出错'
+    default:
+      return ''
+  }
+}
+
+/** 分期不收敛告警（后端 B9）的主文案：优先用后端 message，否则按期号拼。 */
+export function solverAlertText(alert?: SolverAlert | null): string {
+  if (!alert) return ''
+  const message = typeof alert.message === 'string' ? alert.message : ''
+  if (message.trim()) return message
+  const period = alert.period
+  const year = alert.year
+  let text: string
+  if (period == null) text = '有计算期未收敛'
+  else if (year == null) text = `第 ${period} 期未收敛`
+  else text = `第 ${period} 期（${year} 年）未收敛`
+  const streak = alert.consecutive_failed_periods
+  if (streak != null && Number(streak) >= 2) text += `，已连续 ${streak} 期`
+  return text
+}
+
+/** 告警下方的灰色细节行：只拼有值的字段。 */
+export function solverAlertDetail(alert?: SolverAlert | null): string {
+  if (!alert) return ''
+  const parts: string[] = []
+  if (alert.dispatch != null) parts.push(`第 ${alert.dispatch} 次试算`)
+  const iterations = Number(alert.iterations)
+  if (alert.iterations != null && Number.isFinite(iterations)) {
+    parts.push(`迭代 ${iterations.toLocaleString('en-US')} 次`)
+  }
+  return parts.join(' · ')
 }
