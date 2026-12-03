@@ -539,7 +539,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             "stop_period": stop_period, "fast_mode": fast_mode, "validation_only": fast_mode,
             "solver_precision": "standard", "model_root": str(PATHS.root), "failed_periods": [],
             "completed_periods": [], "period_years": [], "current_year": None, "progress_updated_at": None,
-            "calibration_warnings": [], "target_progress_warnings": []}
+            "calibration_warnings": [], "target_progress_warnings": [], "solver_alert": None}
     started = time.monotonic()
     tracker = run_progress.RunProgressTracker(run_dir, meta, save_fn=_save_manifest)
 
