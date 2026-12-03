@@ -1032,6 +1032,9 @@ def api_start_run(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str
                 raise HTTPException(400, f"{key} 必须是整数。")
         if body.get("stop_year") is not None and not 1975 <= body["stop_year"] <= 2100:
             raise HTTPException(400, "停止年必须在 1975–2100 之间。")
+        stop_on_nonconvergence = body.get("stop_on_nonconvergence", False)
+        if not isinstance(stop_on_nonconvergence, bool):
+            raise CodedHTTPException(400, "invalid_input", "stop_on_nonconvergence 必须是布尔值。")
 
         raw = (profiles.profile_dir(pid) / "config.xml").read_bytes()
         if body.get("config_revision") and body["config_revision"] != scenario_config.revision(raw):
@@ -1076,6 +1079,7 @@ def api_start_run(pid: str, body: dict[str, Any] = Body(default={})) -> dict[str
             dry_run=bool(body.get("dry_run")),
             config_revision=body.get("config_revision"),
             rebuild=bool(body.get("rebuild")),
+            stop_on_nonconvergence=stop_on_nonconvergence,
         )
 
     job = jobs.MANAGER.submit("run", f"运行 GCAM · {pid}", fn, profile_id=pid)

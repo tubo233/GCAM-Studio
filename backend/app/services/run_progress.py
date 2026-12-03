@@ -16,6 +16,7 @@ import weakref
 from lxml import etree
 
 from . import scenario_config
+from .processes import NONCONVERGENCE_STOP_MESSAGE
 
 THROTTLE_SECONDS = 5.0
 MAX_PERIODS = 500
@@ -39,6 +40,14 @@ CALIBRATION_WARN_RE = re.compile(r"Model did not calibrate successfully in perio
 OUTPUT_STAGE_MARKER = "Starting output to XML Database."
 
 SOLVER_ALERT_CODE = "period_nonconvergence"
+
+EXIT_REASONS = frozenset({
+    "completed",
+    "user_cancelled",
+    "nonconvergence_stop",
+    "process_exit",
+    "run_error",
+})
 
 
 def solver_alert_message(period: int, year: int | None, consecutive_failed_periods: int) -> str:
@@ -355,6 +364,23 @@ def normalize_run_progress(run: dict[str, Any]) -> None:
     run["progress_updated_at"] = progress_updated_at
     run["solver_alert"] = _normalize_solver_alert(run.get("solver_alert"))
 
+    # B10: echo the submitted choice; old manifests default to false and never
+    # gain a guessed exit reason.
+    raw_stop_on_nonconvergence = run.get("stop_on_nonconvergence")
+    run["stop_on_nonconvergence"] = (
+        raw_stop_on_nonconvergence if isinstance(raw_stop_on_nonconvergence, bool) else False
+    )
+    raw_exit_reason = run.get("exit_reason")
+    # A running or non-engine (dry-run) run has no terminal exit reason yet.
+    if (
+        isinstance(raw_exit_reason, str)
+        and raw_exit_reason in EXIT_REASONS
+        and status not in {"running", "queued", "dry-run"}
+    ):
+        run["exit_reason"] = raw_exit_reason
+    else:
+        run["exit_reason"] = None
+
 
 class RunProgressTracker:
     """Thread-safe throttled + trailing-flush manifest writer for one GCAM run."""
@@ -366,11 +392,14 @@ class RunProgressTracker:
         *,
         save_fn: Callable[[Path, dict[str, Any]], None] | None = None,
         throttle_seconds: float | None = None,
+        stop_on_nonconvergence: bool = False,
     ) -> None:
         self._run_dir = Path(run_dir)
         self._meta = meta
         self._save_fn = save_fn or (lambda directory, payload: atomic_write_json(directory / "manifest.json", payload))
         self._throttle_override = throttle_seconds
+        self._stop_on_nonconvergence = bool(stop_on_nonconvergence)
+        self._auto_stop_requested = False
         self._lock = threading.RLock()
         self._closed = False
         self._dirty = False
@@ -389,6 +418,12 @@ class RunProgressTracker:
     def closed(self) -> bool:
         with self._lock:
             return self._closed
+
+    @property
+    def stop_requested(self) -> bool:
+        """True once this run's second adjacent failed period was recorded."""
+        with self._lock:
+            return self._auto_stop_requested
 
     def _effective_throttle(self) -> float:
         value = THROTTLE_SECONDS if self._throttle_override is None else self._throttle_override
@@ -525,6 +560,11 @@ class RunProgressTracker:
 
         year = self._solver_year_for_period_locked(period)
         message = solver_alert_message(period, year, self._consecutive_failed_periods)
+        if self._stop_on_nonconvergence and self._consecutive_failed_periods >= 2:
+            # Exactly the newly produced second adjacent failure in the current
+            # dispatch reaches this branch; repeats/gaps/success/new dispatches
+            # do not.
+            self._auto_stop_requested = True
         self._meta["solver_alert"] = {
             "code": SOLVER_ALERT_CODE,
             "severity": "critical" if self._consecutive_failed_periods >= 2 else "warning",
@@ -617,6 +657,7 @@ class RunProgressTracker:
             failure_match = SOLVER_FAILURE_RE.search(line)
             if failure_match:
                 iterations_text = failure_match.group("iterations")
+                was_auto_stop = self._auto_stop_requested
                 alert_message = self._record_solver_failure_locked(
                     int(failure_match.group("period")),
                     int(iterations_text) if iterations_text is not None else None,
@@ -625,6 +666,8 @@ class RunProgressTracker:
                     changed = True
                     if log_fn is not None:
                         log_fn(alert_message)
+                        if self._auto_stop_requested and not was_auto_stop:
+                            log_fn(NONCONVERGENCE_STOP_MESSAGE)
 
             for pattern, key in (
                 (FAILED_PERIOD_RE, "failed_periods"),
