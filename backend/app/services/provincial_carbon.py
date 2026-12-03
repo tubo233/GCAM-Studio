@@ -111,8 +111,8 @@ def _as_float(value: Any) -> float | None:
 
 def _clear_element(node: etree._Element) -> None:
     """Release an iterparse subtree without retaining the whole document."""
-    node.clear()
     parent = node.getparent()
+    node.clear()
     if parent is not None:
         while node.getprevious() is not None:
             del parent[0]
@@ -140,9 +140,16 @@ def _content_fingerprint(path: Path, stat: os.stat_result) -> str:
 
 def _lower_head(head: bytes) -> bytes:
     """Lower-case a small XML head, including UTF-16 BOM documents."""
+    encoding = ""
     if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    elif head.startswith(b"<\x00"):
+        encoding = "utf-16-le"
+    elif head.startswith(b"\x00<"):
+        encoding = "utf-16-be"
+    if encoding:
         try:
-            return head.decode("utf-16", errors="ignore").casefold().encode("utf-8")
+            return head.decode(encoding, errors="ignore").casefold().encode("utf-8")
         except UnicodeError:
             pass
     return head.lower()
@@ -150,8 +157,12 @@ def _lower_head(head: bytes) -> bytes:
 
 def _token_variants(token: bytes, head: bytes) -> list[bytes]:
     variants = [token]
-    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        utf16 = "utf-16-le" if head.startswith(b"\xff\xfe") else "utf-16-be"
+    utf16 = None
+    if head.startswith(b"\xff\xfe") or head.startswith(b"<\x00"):
+        utf16 = "utf-16-le"
+    elif head.startswith(b"\xfe\xff") or head.startswith(b"\x00<"):
+        utf16 = "utf-16-be"
+    if utf16:
         try:
             variants.append(token.decode("ascii").encode(utf16))
         except UnicodeDecodeError:
@@ -292,19 +303,23 @@ def _scan_file_cached(
         )
         if not policy_hint:
             policy_hint = _contains_any(path, (b"linked-ghg-policy", b"<ghgpolicy"))
-        if (
-            not policy_hint
-            and b"<scenario" in lower_head
-            and size <= 1024 * 1024
-            and b"delete=" in lower_head
-        ):
-            # Small override files may contain only region/policy deletions.
-            policy_hint = True
-        # Only scenario XML documents can carry GCAM policy state.  This keeps
-        # an unrelated data component containing the CO2_LTG text from being
-        # parsed as XML.
+        if not policy_hint and size <= 1024 * 1024:
+            has_delete = re.search(rb"delete\s*=", lower_head) is not None or _contains_any(
+                path, (b"delete=",),
+            )
+            if has_delete:
+                # Small override files may contain only region/policy deletions.
+                # A long prolog may push ``<scenario>`` past the head, so
+                # confirm the document root against the whole file.
+                policy_hint = (
+                    b"<scenario" in lower_head
+                    or _contains_any(path, (b"<scenario",))
+                )
+        # Only scenario XML documents can carry GCAM policy state.  A long
+        # leading comment can push ``<scenario>`` beyond the 256 KiB head, so
+        # confirm against the whole file before rejecting a policy candidate.
         if policy_hint and b"<scenario" not in lower_head:
-            policy_hint = False
+            policy_hint = _contains_any(path, (b"<scenario",))
         if socio_hint and b"<scenario" not in lower_head:
             socio_hint = False
         if not target_hint and not socio_hint:
@@ -454,8 +469,11 @@ def _parse_policy_file(path: Path, label: str) -> list[dict[str, Any]]:
                     )
                 continue
 
-            if tag in _POLICY_TAGS and stack:
-                region = stack[-1]["name"]
+            if tag in _POLICY_TAGS:
+                # Policies normally live under a region; a document-level
+                # policy is merged as the global pseudo-region rather than
+                # being silently dropped from the B5 market inventory.
+                region = stack[-1]["name"] if stack else "global"
                 if region:
                     record = _policy_event(elem, tag, region, label, order)
                     if record is not None:
