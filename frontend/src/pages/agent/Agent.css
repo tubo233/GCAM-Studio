@@ -830,3 +830,18 @@
     max-width: 92%;
   }
 }
+
+/* 校正预览「匹配情况」：未匹配 + 原因短标签（悬停看说明） */
+.gsagt-preview__why {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  cursor: help;
+}
+
+.gsagt-preview__why-label {
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--gs-text-3);
+}

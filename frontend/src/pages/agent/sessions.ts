@@ -85,6 +85,18 @@ export function isMissingEndpoint(error: any): boolean {
   return status === 404 || status === 405
 }
 
+/**
+ * 后端主动说明的错误（响应体 `{detail, code?}`，如「运行记录不存在」「该运行没有已归档的查询结果」）。
+ * 路由不存在时的通用 404（`Not Found` / 旧后端 HTML 兜底页）返回 null，交给 isMissingEndpoint 处理。
+ */
+export function serverError(error: any): { code: string; detail: string } | null {
+  const body = error?.response?.data
+  if (!body || typeof body !== 'object') return null
+  const detail = typeof body.detail === 'string' ? body.detail.trim() : ''
+  if (!detail || detail === 'Not Found' || detail === '接口不存在') return null
+  return { code: String(body.code || ''), detail }
+}
+
 /** 409 + `code: "session_limit"`（与 0.2 里 `code: "busy"` 的读法一致）。 */
 export function sessionLimitDetail(error: any): string | null {
   const body = error?.response?.data

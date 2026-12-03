@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Modal, Spin } from 'antd'
 import { apiGet } from '../../api'
 import { TemplateItem } from '../../components/AgentAssetLists'
-import { isMissingEndpoint } from './sessions'
+import { isMissingEndpoint, serverError } from './sessions'
 import { cleanText, docKind } from './format'
 
 type TemplatePreview = {
@@ -27,6 +27,7 @@ export default function TemplatePreviewModal({
 }) {
   const [state, setState] = useState<'loading' | 'ok' | 'missing' | 'error'>('loading')
   const [data, setData] = useState<TemplatePreview | null>(null)
+  const [errorText, setErrorText] = useState('')
 
   const itemId = item?.id || ''
 
@@ -35,6 +36,7 @@ export default function TemplatePreviewModal({
     let alive = true
     setState('loading')
     setData(null)
+    setErrorText('')
     apiGet<TemplatePreview>(`/api/agent/templates/${encodeURIComponent(itemId)}`)
       .then((payload) => {
         if (!alive) return
@@ -43,6 +45,12 @@ export default function TemplatePreviewModal({
       })
       .catch((err) => {
         if (!alive) return
+        const known = serverError(err)
+        if (known) {
+          setErrorText(known.detail)
+          setState('error')
+          return
+        }
         setState(isMissingEndpoint(err) ? 'missing' : 'error')
       })
     return () => { alive = false }
@@ -51,6 +59,9 @@ export default function TemplatePreviewModal({
   const sections = data?.sections || data?.headings || []
   const columns = data?.columns || []
   const text = data?.text ?? data?.content ?? ''
+  const shown = Math.min(text.length, 4000)
+  // 后端 `chars` 是全文字数；正文只返回前 4000 字
+  const totalChars = Math.max(Number(data?.chars) || 0, text.length)
 
   return (
     <Modal
@@ -66,7 +77,7 @@ export default function TemplatePreviewModal({
           <p className="gsagt-tpl__meta">
             {docKind(item.source_file)}
             {sections.length > 0 && ` · ${sections.length} 个章节`}
-            {text ? ` · 前 ${Math.min(text.length, 4000)} 字` : ''}
+            {text ? (totalChars > shown ? ` · 共 ${totalChars.toLocaleString('en-US')} 字，显示前 ${shown.toLocaleString('en-US')} 字` : ` · ${shown.toLocaleString('en-US')} 字`) : ''}
           </p>
         )}
 
@@ -78,7 +89,7 @@ export default function TemplatePreviewModal({
         )}
 
         {state === 'missing' && <p className="gsagt-empty">{MISSING_TEMPLATE_NOTE}</p>}
-        {state === 'error' && <p className="gsagt-empty">读取模板失败，请稍后重试。</p>}
+        {state === 'error' && <p className="gsagt-empty">{errorText || '读取模板失败，请稍后重试。'}</p>}
 
         {state === 'ok' && (
           <>
