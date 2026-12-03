@@ -414,6 +414,7 @@ export const SCALE_DEFAULTS = {
   components: 125,
   xmlFiles: 304,
   xmlBytes: 12_900_000_000,
-  sourceFiles: 1112,
-  sourceRows: 6_001_879,
+  /** 与 B3-polish 的 overview 一致：不含 gcam-usa、tests，只计 CSV */
+  sourceFiles: 920,
+  sourceRows: 21_200_831,
 }

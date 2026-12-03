@@ -1250,3 +1250,8 @@
   font-size: 12.5px;
   color: var(--gs-text-3);
 }
+
+/* 规模卡说明里需要整体换行的一段（如「（前 6 期）· 至 2100」） */
+.gs-atlas__kpi-keep {
+  white-space: nowrap;
+}

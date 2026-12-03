@@ -50,11 +50,6 @@ function techLabel(count: number): string {
 
 const NO_TECH_LIST = '该模块没有单独的技术清单'
 
-/** 让一段文字整体换行（中间不断开）：规模卡的说明只有约 100px 宽，免得断成「（前 6」「期）」 */
-function keepTogether(text: string): string {
-  return Array.from(text.replace(/ /g, '\u00A0')).join('\u2060')
-}
-
 const MODULE_ICONS: Record<AtlasIconName, React.ReactNode> = {
   TeamOutlined: <TeamOutlined />,
   GoldOutlined: <GoldOutlined />,
@@ -567,11 +562,18 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
         ...bigNumberParts(scale.periods),
         suffix: ' 期',
         label: '求解期',
-        // 窄格里断成两行：「校准至 2021」/「（前 6 期）· 至 2100」
+        // 说明栏只有约 100px 宽：后半句整体换行，断成「校准至 2021」/「（前 6 期）· 至 2100」，不断在括号中间
         note:
-          scale.calibPeriods > 0
-            ? `校准至 ${scale.calibYear}${keepTogether(`（前 ${scale.calibPeriods} 期）· 至 ${scale.finalYear}`)}`
-            : `校准至 ${scale.calibYear} · 至 ${scale.finalYear}`,
+          scale.calibPeriods > 0 ? (
+            <>
+              校准至 {scale.calibYear}
+              <span className="gs-atlas__kpi-keep">
+                （前 {scale.calibPeriods} 期）· 至 {scale.finalYear}
+              </span>
+            </>
+          ) : (
+            `校准至 ${scale.calibYear} · 至 ${scale.finalYear}`
+          ),
       },
       { ...bigNumberParts(scale.components), label: '情景组件', note: 'configuration.xml' },
       { ...bigNumberParts(scale.xmlFiles), label: 'XML 输入文件', note: 'gcamdata 生成' },
