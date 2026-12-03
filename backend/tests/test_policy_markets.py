@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -10,7 +12,13 @@ from fastapi.testclient import TestClient
 from lxml import etree
 
 from backend.app import api, config, db
-from backend.app.services import policy_markets, preflight, profiles, provincial_carbon
+from backend.app.services import (
+    policy_market_index as pm_index,
+    policy_markets,
+    preflight,
+    profiles,
+    provincial_carbon,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +268,8 @@ def test_series_split_by_market_region_kind_and_unit_keeps_zero_and_null(profile
     assert by_key[("CO2_X", "USA", "cap", "MtCO2")] == [
         {"year": 2025, "value": 100}, {"year": 2030, "value": 0},
     ]
+    # ``CO2_X`` is not a market this release defines, so a missing cap unit is
+    # unknown rather than the built-in-CO2 convention.
     assert by_key[("CO2_X", "EU", "cap", None)] == [{"year": 2025, "value": 50}]
     assert len(groups) == 3
 
@@ -304,6 +314,7 @@ def test_series_uses_explicit_units_per_kind_and_point_override(profile):
     assert by_key[("CO2_P", "tax", "DEF")] == [{"year": 2030, "value": 4}]
     assert by_key[("CO2_A", "tax", "AFTER")] == [{"year": 2025, "value": 5}]
     assert by_key[("CO2_A", "cap", "CAP_AFTER")] == [{"year": 2025, "value": 50}]
+    # Custom market names never receive a built-in-CO2 unit.
     assert by_key[("CO2_Z", "tax", None)] == [{"year": 2025, "value": 0}]
     assert by_key[("CO2_Z", "cap", None)] == [{"year": 2025, "value": 0}]
     assert not any(group[0] == "CO2_N" for group in by_key)
@@ -321,6 +332,71 @@ def test_series_uses_explicit_units_per_kind_and_point_override(profile):
         {"name": "CO2_Z", "kind": "cap", "gas": "CO2"},
         {"name": "CO2_N", "kind": "declaration", "gas": "CO2"},
     ]
+
+
+def test_missing_units_only_fill_released_co2_tax_and_cap_convention(profile):
+    """Evidence for the only defaults: this release's own CO2 markets.
+
+    ``input/policy/2025_target_finder.xml`` declares ``1990$/tC`` and ``MtC``
+    for CO2 / CO2_LTG linked policies; ``input/policy/global_uct.xml`` repeats
+    ``1990$/tC`` / ``MTC`` for CO2.  Only the exact built-in ``CO2`` and
+    ``CO2_LTG`` market names therefore receive a default; a CO2-looking
+    substring (``NonCO2``, ``CO2e-custom``) or a custom ``CO2_*`` market has no
+    release-defined unit and stays null.
+    """
+    _write(config.PATHS.policy_dir / "units_missing.xml", """<scenario><world><region name="China">
+      <ghgpolicy name="CO2"><market>global</market>
+        <fixedTax year="2025" unit="POINT">10</fixedTax><fixedTax year="2030">12</fixedTax>
+        <constraint year="2030">100</constraint></ghgpolicy>
+      <ghgpolicy name="CO2_LTG"><market>global</market>
+        <fixedTax year="2025">11</fixedTax><constraint year="2025">101</constraint></ghgpolicy>
+      <ghgpolicy name="NonCO2"><market>global</market><constraint year="2025">5</constraint></ghgpolicy>
+      <ghgpolicy name="CO2e-custom"><market>global</market>
+        <fixedTax year="2025">5</fixedTax></ghgpolicy>
+      <ghgpolicy name="CO2_TAX"><market>global</market><fixedTax year="2025">10</fixedTax></ghgpolicy>
+      <ghgpolicy name="CH4_CAP"><market>global</market><constraint year="2025">5</constraint></ghgpolicy>
+      <ghgpolicy name="GHG_CAP"><market>global</market><constraint year="2025">7</constraint></ghgpolicy>
+      <ghgpolicy name="CarbonPrice"><market>global</market><fixedTax year="2025">3</fixedTax></ghgpolicy>
+      <policy-portfolio-standard name="CO2_RPS"><constraint year="2025">9</constraint>
+      </policy-portfolio-standard>
+      <ghgpolicy name="EXPLICIT"><market>global</market><price-unit>USD/tC</price-unit>
+        <fixedTax year="2025">1</fixedTax><constraint year="2025">10</constraint>
+      </ghgpolicy>
+    </region></world></scenario>""")
+    response = _client().get(
+        f"/api/profiles/{profile}/policies/series", params={"id": "policy:units_missing.xml"},
+    )
+    groups = response.json()["data"]["markets"]
+    by_key = {(g["name"], g["kind"]): g for g in groups}
+    # Exact CO2: a point unit wins, its sibling year fills the tax convention,
+    # and the cap gets its own kind-specific default.
+    co2_tax = {
+        (group["unit"], tuple(point["year"] for point in group["points"]))
+        for group in groups if group["name"] == "CO2" and group["kind"] == "tax"
+    }
+    assert co2_tax == {("POINT", (2025,)), ("1990$/tC", (2030,))}
+    assert by_key[("CO2", "cap")]["unit"] == "MTC"
+    assert by_key[("CO2_LTG", "tax")]["unit"] == "1990$/tC"
+    assert by_key[("CO2_LTG", "cap")]["unit"] == "MTC"
+    # CO2-looking names are not evidence for a unit.
+    assert by_key[("NonCO2", "cap")]["unit"] is None
+    assert by_key[("CO2e-custom", "tax")]["unit"] is None
+    assert by_key[("CO2_TAX", "tax")]["unit"] is None
+    assert by_key[("CH4_CAP", "cap")]["unit"] is None
+    assert by_key[("GHG_CAP", "cap")]["unit"] is None
+    assert by_key[("CarbonPrice", "tax")]["unit"] is None
+    assert by_key[("CO2_RPS", "standard")]["unit"] is None
+    # Explicit XML wins over the convention and each kind keeps its own default.
+    assert by_key[("EXPLICIT", "tax")]["unit"] == "USD/tC"
+    assert by_key[("EXPLICIT", "cap")]["unit"] is None
+
+    listing = _client().get(f"/api/profiles/{profile}/policies").json()["data"]["items"]
+    item = next(i for i in listing if i["id"] == "policy:units_missing.xml")
+    by_name = {(market["name"], market["kind"]): market for market in item["markets"]}
+    # Gas display is unrelated to unit inference and is left unchanged.
+    assert by_name[("NonCO2", "cap")]["gas"] == "CO2"
+    assert by_name[("CO2e-custom", "tax")]["gas"] == "CO2"
+    assert by_name[("CH4_CAP", "cap")]["gas"] == "CH4"
 
 
 def test_pure_link_file_is_listed_but_has_no_price_series(profile):
@@ -556,22 +632,21 @@ def test_markets_index_scans_each_file_once_and_expires_on_stat_change(profile, 
     _add_component(profile, "cache_neutral", str(neutral))
     policy_markets.clear_cache()
 
-    calls: list[tuple[str, tuple[str, ...]]] = []
-    original = preflight.collect_direct_consumers
+    calls: list[str] = []
+    original = policy_markets._scan_market_facts
 
-    def counted(path, markets):
-        calls.append((str(path), tuple(markets)))
-        return original(path, markets)
+    def counted(path, markets, later_deletes, **kwargs):
+        calls.append(str(path))
+        return original(path, markets, later_deletes, **kwargs)
 
-    monkeypatch.setattr(preflight, "collect_direct_consumers", counted)
+    monkeypatch.setattr(policy_markets, "_scan_market_facts", counted)
     client = _client()
     first = client.get(f"/api/profiles/{profile}/markets")
     assert first.status_code == 200
     first_calls = list(calls)
     assert first_calls
-    # One streaming pass per physical file, with every market in the same call.
-    assert len({path for path, _markets in first_calls}) == len(first_calls)
-    assert all(len(markets) > 1 for _path, markets in first_calls)
+    # The default catalogue has no standard-only names that require a follow-up.
+    assert len(set(first_calls)) == len(first_calls)
 
     second = client.get(f"/api/profiles/{profile}/markets")
     assert second.status_code == 200
@@ -746,6 +821,134 @@ def test_markets_apply_direct_tombstones_by_technology_and_period(profile, tag, 
     assert "EARLY" in regions and "TOMBSTONE_ONLY" not in regions
 
 
+def test_public_market_removes_large_source_with_one_co2_leaf(profile):
+    path = _market_component(
+        profile, "one_leaf", '<region name="ONLY_TECH"><technology name="sole"><period year="2030">'
+        + " " * (4 * 1024 * 1024) + '<CO2 name="CO2"/></period></technology></region>',
+    )
+    label = "input/gcamdata/xml/one_leaf.xml"
+    client = _client()
+
+    def evidence():
+        market = _find(_market_items(client, profile), "CO2")
+        return [c["region"] for c in market["consumers"] if c["file"] == label]
+
+    assert path.stat().st_size > 4 * 1024 * 1024
+    assert evidence() == ["ONLY_TECH"]
+    _market_component(profile, "remove_one_leaf", '<region name="ONLY_TECH"><technology name="sole" delete="1"/></region>')
+    policy_markets.clear_cache()
+    assert evidence() == []
+
+
+def test_public_market_matches_normalized_name_in_all_xml_attribute_spellings(profile):
+    _market_component(profile, "space_standard", '<region name="DECLARE"><renewable-standard name="Shared Market"/></region>')
+    _market_component(profile, "ordinary", '<region name="FIRST"><ctax-input name="Shared Market"/></region>')
+    _market_component(profile, "normalized", "<region name='SECOND'><ctax-input note='>' name = 'Shared\tMarket'/></region>")
+    item = _find(_market_items(_client(), profile), "Shared Market")
+    assert item["linked_regions"] == ["FIRST", "SECOND"]
+
+
+def test_running_model_uses_synchronous_market_scans(profile, monkeypatch):
+    big = _market_component(profile, "running_model", " " * (16 * 1024**2) + '<region name="ACTIVE"><CO2 name="CO2"/></region>')
+    calls = []
+    original = policy_markets._read_market_xml
+
+    def check(path, markets):
+        if path == big:
+            calls.append(threading.current_thread().name)
+        return original(path, markets)
+
+    monkeypatch.setattr(pm_index, "model_running", lambda: True)
+    monkeypatch.setattr(policy_markets, "_read_market_xml", check)
+    assert "ACTIVE" in _find(_market_items(_client(), profile), "CO2")["linked_regions"]
+    assert len(calls) == 1 and not calls[0].startswith("b5-market-xml")
+
+
+@pytest.mark.parametrize("padding", [0, 4 * 1024 * 1024 + 1])
+@pytest.mark.parametrize(
+    ("tag", "market", "delete_level"),
+    [("CO2", "CO2", "technology"), ("Non-CO2", "CO2_X", "period"),
+     ("ctax-input", "CO2_X", "sector"), ("CO2", "CO2", "region")],
+)
+def test_public_market_tombstones_preserve_membership_and_order(profile, padding, tag, market, delete_level):
+    def region(name, technology, consumer):
+        return (f'<region name="{name}"><supplysector name="power">'
+                f'<technology name="{technology}"><period year="2030">'
+                f'{consumer}</period></technology></supplysector></region>')
+
+    def delete(name, technology):
+        if delete_level == "region":
+            return f'<region name="{name}" delete="1"/>'
+        if delete_level == "sector":
+            return (f'<region name="{name}"><supplysector name="power" delete="1"/></region>')
+        if delete_level == "period":
+            return region(name, technology, "").replace('year="2030"', "year='02030' delete = ' Yes '")
+        return region(name, technology, "").replace(f'name="{technology}"', f"name = '{technology}' delete = '1'")
+
+    consumer = f'<{tag} name="{market}"/>'
+    mixed = f"<{tag}\n note='> in attribute'   name = ' {market} '/>"
+    source = _market_component(profile, "large_exact", " " * padding +
+                               region("TECH", "coal", consumer) + region("OTHER", "gas", mixed) +
+                               region("TECH", "gas", mixed) + region("SOLE", "coal", consumer))
+    label = "input/gcamdata/xml/large_exact.xml"
+
+    def regions(client):
+        item = _find(_market_items(client, profile), market)
+        return [c["region"] for c in item["consumers"] if c["file"] == label]
+
+    client = _client()
+    assert regions(client) == ["TECH", "OTHER", "SOLE"]
+    tombstone = _market_component(profile, "large_exact_delete", delete("SOLE", "coal") + delete("TECH", "coal"))
+    expected = ["OTHER", "TECH"] if delete_level in {"technology", "period"} else ["OTHER"]
+    assert regions(client) == expected
+    policy_markets.clear_cache()
+    assert regions(client) == expected
+    # Reordering the same physical component sequence changes the effective
+    # result. The source also previously covered the opposite deletion mask.
+    _remove_component(profile, "large_exact")
+    _add_component(profile, "large_exact_replay", str(source))
+    assert regions(client) == ["TECH", "OTHER", "SOLE"]
+    assert tombstone.is_file()
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "iso-8859-1"])
+def test_public_market_xml_syntax_cannot_create_or_hide_evidence(profile, encoding):
+    source = config.PATHS.baseline_xml / "odd_syntax.xml"
+    xml = f"""<?xml version='1.0' encoding='{encoding}'?>
+    <scenario xmlns:m='urn:fixture'><world>
+      <!-- <region name='COMMENT'><CO2 name='CO2'/></region> -->
+      <note><![CDATA[<region name='CDATA'><CO2 name='CO2'/></region>]]></note>
+      <ghgpolicy name='DECLARATION'><region name='DECLARATION'><CO2 name='CO2'/></region></ghgpolicy>
+      <region name='FIRST'><CO2 name="CO2"/></region>
+      <m:region name = ' Café '><region><m:CO2 note='>' name = ' C&#79;2 '/></region></m:region>
+      <region name = 'MIXED' > <CO2\tname = ' CO2 '/> </region >
+      <region name='BAD'><CO2 name='CO2e'/><CO2e name='CO2'/></region>
+      <CO2 name='CO2'/>
+    </world></scenario>"""
+    source.write_bytes(xml.encode(encoding))
+    _add_component(profile, "odd_syntax", str(source))
+    item = _find(_market_items(_client(), profile), "CO2")
+    evidence = [c for c in item["consumers"] if c["file"].endswith("/odd_syntax.xml")]
+    assert [(c["region"], c["via"]) for c in evidence] == [
+        ("FIRST", "CO2"), ("Café", "CO2"), ("MIXED", "CO2"), ("global", "CO2"),
+    ]
+
+
+def test_public_market_ignores_unrelated_mask_without_rescanning_source(profile, monkeypatch):
+    source = _market_component(profile, "untouched", '<region name="HERE"><CO2 name="CO2"/></region>')
+    client = _client()
+    markets = _market_items(client, profile)
+    original = policy_markets._scan_market_facts
+
+    def scan(path, markets, later_deletes, **kwargs):
+        assert path != source, "unrelated tombstone forced a new source scan"
+        return original(path, markets, later_deletes, **kwargs)
+
+    monkeypatch.setattr(policy_markets, "_scan_market_facts", scan)
+    _market_component(profile, "irrelevant_delete", '<region name="ELSEWHERE" delete="1"/>')
+    assert _market_items(client, profile) == markets
+
+
 def test_markets_direct_ancestor_deletes_and_rebuild_do_not_revive_old_evidence(profile):
     _market_component(profile, "direct_before", """<region name="REBUILT">
       <CO2 name="CO2"/><ctax-input name="CO2_X"/>
@@ -833,3 +1036,547 @@ def test_markets_merge_standard_declarations_without_changing_file_series(profil
     assert {"RPS_TEST", "RPS_DELETED_PAYLOAD", "RPS_TRANSIENT"}.isdisjoint(item["name"] for item in items)
     assert _find(items, "RPS_SHARED")["declared_in"] == [other_label]
     assert _find(items, "RPS_NEW")["declared_in"] == ["input/gcamdata/xml/standard_region_rebuilt.xml"]
+
+
+# ---------------------------------------------------------------------------
+# Persistent index: lazy catalogue, restart/scenario reuse, invalidation
+# ---------------------------------------------------------------------------
+
+
+def _clone_profile(source_pid: str, name: str) -> str:
+    pid = profiles.create_profile(name)["id"]
+    (profiles.profile_dir(pid) / "config.xml").write_bytes(
+        (profiles.profile_dir(source_pid) / "config.xml").read_bytes()
+    )
+    return pid
+
+
+def test_policies_uses_persistent_probe_and_catalogue_without_building_markets(profile, monkeypatch):
+    policy_markets.clear_cache()
+    preflight.clear_cache()
+    provincial_carbon.clear_cache()
+    pm_index.clear_memory_cache()
+    pm_index.reset_stats()
+
+    probes: list[str] = []
+    parses: list[str] = []
+    original_probe = policy_markets._scan_policy_presence
+    original_parse = policy_markets._parse_policy_file
+
+    def counted_probe(path):
+        probes.append(str(path))
+        return original_probe(path)
+
+    def counted_parse(path):
+        parses.append(str(path))
+        return original_parse(path)
+
+    def forbidden_scan(*_args, **_kwargs):
+        raise AssertionError("policies must not run provincial component scans")
+
+    def forbidden_markets(_context):
+        raise AssertionError("policies must not build the market inventory")
+
+    monkeypatch.setattr(policy_markets, "_scan_policy_presence", counted_probe)
+    monkeypatch.setattr(policy_markets, "_parse_policy_file", counted_parse)
+    monkeypatch.setattr(provincial_carbon, "_scan_file", forbidden_scan)
+    monkeypatch.setattr(policy_markets, "_build_markets", forbidden_markets)
+
+    client = _client()
+    first = client.get(f"/api/profiles/{profile}/policies")
+    assert first.status_code == 200
+    assert probes and parses
+    probe_count, parse_count = len(probes), len(parses)
+
+    # Same process: in-memory catalogue/probe reuse.
+    second = client.get(f"/api/profiles/{profile}/policies")
+    assert second.status_code == 200
+    assert second.json() == first.json()
+    assert len(probes) == probe_count and len(parses) == parse_count
+
+    # Simulated process restart: only the on-disk index remains.
+    policy_markets.clear_cache()
+    pm_index.clear_memory_cache()
+    third = client.get(f"/api/profiles/{profile}/policies")
+    assert third.status_code == 200
+    assert third.json() == first.json()
+    assert len(probes) == probe_count and len(parses) == parse_count
+    assert pm_index.stats()["disk_hits"] > 0
+
+
+def test_markets_restart_and_same_component_scenario_reuse_disk_index(profile, monkeypatch):
+    policy_markets.clear_cache()
+    preflight.clear_cache()
+    provincial_carbon.clear_cache()
+    pm_index.clear_memory_cache()
+
+    market_calls: list[str] = []
+    probe_calls: list[str] = []
+    province_calls: list[str] = []
+    original_market = policy_markets._scan_market_facts
+    original_probe = policy_markets._scan_policy_presence
+    original_scan = provincial_carbon._scan_file
+
+    def counted_market(path, markets, later_deletes, **kwargs):
+        market_calls.append(str(path))
+        return original_market(path, markets, later_deletes, **kwargs)
+
+    def counted_probe(path):
+        probe_calls.append(str(path))
+        return original_probe(path)
+
+    def counted_scan(path, label):
+        if str(label) == Path(path).name:
+            province_calls.append(str(path))
+        return original_scan(path, label)
+
+    monkeypatch.setattr(policy_markets, "_scan_market_facts", counted_market)
+    monkeypatch.setattr(policy_markets, "_scan_policy_presence", counted_probe)
+    monkeypatch.setattr(provincial_carbon, "_scan_file", counted_scan)
+
+    client = _client()
+    first = client.get(f"/api/profiles/{profile}/markets")
+    assert first.status_code == 200
+    first_market = list(market_calls)
+    first_probes = list(probe_calls)
+    first_province = list(province_calls)
+    assert first_market and first_probes and first_province
+
+    # Simulated process restart: all per-file facts come back from disk.
+    policy_markets.clear_cache()
+    preflight.clear_cache()
+    provincial_carbon.clear_cache()
+    pm_index.clear_memory_cache()
+    second = client.get(f"/api/profiles/{profile}/markets")
+    assert second.status_code == 200
+    assert second.json() == first.json()
+    assert market_calls == first_market
+    assert probe_calls == first_probes
+    assert province_calls == first_province
+
+    # A sibling scenario with the same physical components (different profile
+    # id/overlay lookup) must reuse the same per-file records.
+    other = _clone_profile(profile, "b5-perf-other")
+    policy_markets.clear_cache()
+    provincial_carbon.clear_cache()
+    pm_index.clear_memory_cache()
+    third = client.get(f"/api/profiles/{other}/markets")
+    assert third.status_code == 200
+    assert third.json()["data"]["items"] == first.json()["data"]["items"]
+    assert market_calls == first_market
+    assert probe_calls == first_probes
+    assert province_calls == first_province
+
+
+def test_one_changed_file_rewrites_only_its_index_record(profile):
+    client = _client()
+    assert client.get(f"/api/profiles/{profile}/markets").status_code == 200
+
+    near = config.PATHS.policy_dir / "near_term.xml"
+    carbon = config.PATHS.policy_dir / "carbon_tax_10_5.xml"
+    near_index = pm_index.index_file(near)
+    carbon_index = pm_index.index_file(carbon)
+    assert near_index.is_file() and carbon_index.is_file()
+    near_mtime = near_index.stat().st_mtime_ns
+    carbon_mtime = carbon_index.stat().st_mtime_ns
+    time.sleep(0.02)
+
+    stat = near.stat()
+    _write(near, """<scenario><world><region name="AH">
+      <ghgpolicy name="CO2_NearTerm"><market>global</market></ghgpolicy>
+    </region><region name="BJ">
+      <ghgpolicy name="CO2_NearTerm"><market>global</market></ghgpolicy>
+    </region></world></scenario>""")
+    os.utime(near, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+
+    policy_markets.clear_cache()
+    provincial_carbon.clear_cache()
+    assert client.get(f"/api/profiles/{profile}/markets").status_code == 200
+    assert near_index.stat().st_mtime_ns > near_mtime
+    assert carbon_index.stat().st_mtime_ns == carbon_mtime
+
+    listing = client.get(f"/api/profiles/{profile}/policies").json()["data"]["items"]
+    near_item = next(item for item in listing if item["id"] == "policy:near_term.xml")
+    assert near_item["markets"] == [
+        {"name": "CO2_NearTerm", "kind": "declaration", "gas": "CO2"},
+    ]
+    assert near_item["regions"] == ["AH", "BJ"]
+
+
+def test_corrupt_and_version_expired_index_records_rebuild(profile):
+    client = _client()
+    first = client.get(f"/api/profiles/{profile}/markets")
+    assert first.status_code == 200
+
+    policy = config.PATHS.policy_dir / "carbon_tax_10_5.xml"
+    record = pm_index.index_file(policy)
+    assert record.is_file()
+
+    record.write_text("{ this is not json", encoding="utf-8")
+    policy_markets.clear_cache()
+    pm_index.clear_memory_cache()
+    rebuilt = client.get(f"/api/profiles/{profile}/markets")
+    assert rebuilt.status_code == 200
+    assert rebuilt.json() == first.json()
+    payload = json.loads(record.read_text(encoding="utf-8"))
+    assert payload["version"] == pm_index.FORMAT_VERSION
+    assert payload["path"] == pm_index.canonical_path(policy)
+
+    # A later-version record is ignored rather than trusted.
+    payload["version"] = pm_index.FORMAT_VERSION + 1
+    payload["sections"] = {"catalogue": {"poisoned": True}}
+    record.write_text(json.dumps(payload), encoding="utf-8")
+    policy_markets.clear_cache()
+    pm_index.clear_memory_cache()
+    recovered = client.get(f"/api/profiles/{profile}/policies")
+    assert recovered.status_code == 200
+    item = next(i for i in recovered.json()["data"]["items"] if i["id"] == "policy:carbon_tax_10_5.xml")
+    assert item["markets"] == [{"name": "CO2_LTG", "kind": "tax", "gas": "CO2"}]
+    repaired = json.loads(record.read_text(encoding="utf-8"))
+    assert repaired["version"] == pm_index.FORMAT_VERSION
+    assert repaired["sections"]["catalogue"]["markets"] == [
+        {"name": "CO2_LTG", "kind": "tax", "gas": "CO2"},
+    ]
+
+
+def test_damaged_section_shape_returns_a_valid_endpoint_response(profile):
+    client = _client()
+    first = client.get(f"/api/profiles/{profile}/policies")
+    assert first.status_code == 200
+
+    policy = config.PATHS.policy_dir / "carbon_tax_10_5.xml"
+    record = pm_index.index_file(policy)
+    payload = json.loads(record.read_text(encoding="utf-8"))
+    # Header (path/size/mtime/version) stays correct; only the section payload
+    # is the wrong type, as seen in the field manager-unit-corrupt sample.
+    assert payload["sections"]["catalogue"]["markets"]
+    payload["sections"]["catalogue"] = []
+    record.write_text(json.dumps(payload), encoding="utf-8")
+    policy_markets.clear_cache()
+    pm_index.clear_memory_cache()
+
+    listing = client.get(f"/api/profiles/{profile}/policies")
+    assert listing.status_code == 200
+    item = next(i for i in listing.json()["data"]["items"] if i["id"] == "policy:carbon_tax_10_5.xml")
+    assert item["markets"] == [{"name": "CO2_LTG", "kind": "tax", "gas": "CO2"}]
+    series = client.get(
+        f"/api/profiles/{profile}/policies/series",
+        params={"id": "policy:carbon_tax_10_5.xml"},
+    )
+    assert series.status_code == 200
+    assert series.json()["data"]["markets"][0]["points"] == [
+        {"year": 2025, "value": 10}, {"year": 2030, "value": 12.5},
+    ]
+    rebuilt = json.loads(record.read_text(encoding="utf-8"))
+    assert rebuilt["version"] == pm_index.FORMAT_VERSION
+    assert rebuilt["sections"]["catalogue"]["markets"] == [
+        {"name": "CO2_LTG", "kind": "tax", "gas": "CO2"},
+    ]
+    # The market view still answers after the damaged record is repaired.
+    assert client.get(f"/api/profiles/{profile}/markets").status_code == 200
+
+
+def test_find_path_disabled_skips_provincial_component_scans(profile, monkeypatch):
+    cfg = profiles.profile_dir(profile) / "config.xml"
+    tree = etree.parse(str(cfg))
+    for node in tree.findall("./Bools/Value"):
+        if node.get("name") == "find-path":
+            node.text = "0"
+    tree.write(str(cfg), encoding="UTF-8", xml_declaration=True, pretty_print=True)
+
+    policy_markets.clear_cache()
+    provincial_carbon.clear_cache()
+    pm_index.clear_memory_cache()
+    scans: list[str] = []
+    original = provincial_carbon._scan_file
+
+    def counted(path, label):
+        scans.append(str(path))
+        return original(path, label)
+
+    monkeypatch.setattr(provincial_carbon, "_scan_file", counted)
+    assert _client().get(f"/api/profiles/{profile}/markets").status_code == 200
+    # The policy files are still scanned for the merged declaration state, but
+    # the socio file is not touched because no provincial coverage is shown.
+    assert not any("socioeconomics" in path.casefold() for path in scans)
+
+
+def test_concurrent_markets_requests_share_file_scans(profile, monkeypatch):
+    policy_markets.clear_cache()
+    preflight.clear_cache()
+    provincial_carbon.clear_cache()
+    pm_index.clear_memory_cache()
+
+    calls: list[str] = []
+    original = policy_markets._scan_market_facts
+
+    def slow_scan(path, markets, later_deletes, **kwargs):
+        calls.append(str(path))
+        time.sleep(0.02)
+        return original(path, markets, later_deletes, **kwargs)
+
+    monkeypatch.setattr(policy_markets, "_scan_market_facts", slow_scan)
+    results: list[dict] = []
+
+    def worker() -> None:
+        results.append(policy_markets.list_markets(profile))
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert len(results) == 4
+    assert all(result == results[0] for result in results)
+    assert calls and len(calls) == len(set(calls))
+
+
+# ---------------------------------------------------------------------------
+# Field-by-field regression against the 69bcd41 contract
+# ---------------------------------------------------------------------------
+
+
+def test_catalogue_and_markets_literal_snapshot_matches_baseline(profile):
+    """Literal snapshot; only the approved CO2 unit fill differs from 69bcd41.
+
+    The external policy id/path contains the temporary directory, so that one
+    item is asserted field-by-field against a path-derived expectation instead
+    of being embedded in the literal list.
+    """
+    client = _client()
+    policies = client.get(f"/api/profiles/{profile}/policies").json()["data"]
+    external_path = str(
+        next(item for item in policies["items"] if item["name"] == "external_policy")["path"]
+    )
+
+    without_external = [item for item in policies["items"] if item["name"] != "external_policy"]
+    assert without_external == [
+        {
+            "id": "policy:2025_target_finder.xml",
+            "path": "input/policy/2025_target_finder.xml",
+            "name": "2025_target_finder",
+            "type": "linked_ghg",
+            "type_label": "温室气体链接",
+            "enabled": True,
+            "component": "policy_5",
+            "markets": [{"name": "CO2_LTG", "kind": "link", "gas": "CO2"}],
+            "regions": ["USA"],
+            "years": [],
+            "overlay": False,
+        },
+        {
+            "id": "policy:carbon_tax_10_5.xml",
+            "path": "input/policy/carbon_tax_10_5.xml",
+            "name": "carbon_tax_10_5",
+            "type": "carbon_tax",
+            "type_label": "碳税",
+            "enabled": True,
+            "component": "policy_1",
+            "markets": [{"name": "CO2_LTG", "kind": "tax", "gas": "CO2"}],
+            "regions": ["China"],
+            "years": [2025, 2030],
+            "overlay": False,
+        },
+        {
+            "id": "policy:forcing_target_4p5.xml",
+            "path": "input/policy/forcing_target_4p5.xml",
+            "name": "forcing_target_4p5",
+            "type": "forcing_target",
+            "type_label": "辐射强迫目标",
+            "enabled": True,
+            "component": "find-path",
+            "markets": [{"name": "CO2_LTG", "kind": "target", "gas": "CO2"}],
+            "regions": [],
+            "years": [2025],
+            "overlay": False,
+        },
+        {
+            "id": "policy:mixed.xml",
+            "path": "input/policy/mixed.xml",
+            "name": "mixed",
+            "type": "carbon_tax",
+            "type_label": "碳税",
+            "enabled": True,
+            "component": "policy_4",
+            "markets": [
+                {"name": "CO2_X", "kind": "tax", "gas": "CO2"},
+                {"name": "CO2_X", "kind": "cap", "gas": "CO2"},
+            ],
+            "regions": ["China", "USA", "EU"],
+            "years": [2025, 2030],
+            "overlay": False,
+        },
+        {
+            "id": "policy:near_term.xml",
+            "path": "input/policy/near_term.xml",
+            "name": "near_term",
+            "type": "other",
+            "type_label": "其他政策",
+            "enabled": True,
+            "component": "policy_3",
+            "markets": [{"name": "CO2_NearTerm", "kind": "declaration", "gas": "CO2"}],
+            "regions": ["AH"],
+            "years": [],
+            "overlay": False,
+        },
+        {
+            "id": "policy:provincial_co2_links_2025.xml",
+            "path": "input/policy/provincial_co2_links_2025.xml",
+            "name": "provincial_co2_links_2025",
+            "type": "provincial",
+            "type_label": "省级覆盖",
+            "enabled": True,
+            "component": "policy_2",
+            "markets": [{"name": "CO2_LTG", "kind": "link", "gas": "CO2"}],
+            "regions": ["AH", "BJ"],
+            "years": [],
+            "overlay": False,
+        },
+        {
+            "id": "policy:disabled_tax.xml",
+            "path": "input/policy/disabled_tax.xml",
+            "name": "disabled_tax",
+            "type": "carbon_tax",
+            "type_label": "碳税",
+            "enabled": False,
+            "component": "old_policy",
+            "markets": [{"name": "CO2_OFF", "kind": "tax", "gas": "CO2"}],
+            "regions": ["China"],
+            "years": [2025, 2025],
+            "overlay": False,
+        },
+    ]
+    assert policies["find_path"] == {
+        "enabled": True,
+        "target_file": "input/policy/forcing_target_4p5.xml",
+        "market": "CO2_LTG",
+    }
+    external = next(item for item in policies["items"] if item["name"] == "external_policy")
+    assert external == {
+        "id": external["id"],
+        "path": external_path,
+        "name": "external_policy",
+        "type": "carbon_tax",
+        "type_label": "碳税",
+        "enabled": True,
+        "component": "external",
+        "markets": [{"name": "CO2_EXT", "kind": "tax", "gas": "CO2"}],
+        "regions": ["China"],
+        "years": [2025, 2025],
+        "overlay": False,
+    }
+    assert external["id"].startswith("policy:external:")
+    assert external_path.replace("\\", "/").endswith("/external/external_policy.xml")
+
+    series = {
+        policy_id: client.get(
+            f"/api/profiles/{profile}/policies/series", params={"id": policy_id},
+        ).json()["data"]["markets"]
+        for policy_id in (
+            "policy:carbon_tax_10_5.xml", "policy:mixed.xml", "policy:near_term.xml",
+            "policy:provincial_co2_links_2025.xml", "policy:2025_target_finder.xml",
+            "policy:forcing_target_4p5.xml", "policy:disabled_tax.xml",
+        )
+    }
+    assert series["policy:carbon_tax_10_5.xml"] == [{
+        "name": "CO2_LTG", "region": "China", "kind": "tax", "unit": "1990$/tC",
+        "points": [{"year": 2025, "value": 10}, {"year": 2030, "value": 12.5}],
+    }]
+    assert series["policy:mixed.xml"] == [
+        {
+            "name": "CO2_X", "region": "China", "kind": "tax", "unit": "USD/tC",
+            "points": [{"year": 2025, "value": 0}, {"year": 2030, "value": 5}],
+        },
+        {
+            "name": "CO2_X", "region": "USA", "kind": "cap", "unit": "MtCO2",
+            "points": [{"year": 2025, "value": 100}, {"year": 2030, "value": 0}],
+        },
+        {
+            "name": "CO2_X", "region": "EU", "kind": "cap", "unit": None,
+            "points": [{"year": 2025, "value": 50}],
+        },
+    ]
+    assert series["policy:near_term.xml"] == []
+    assert series["policy:provincial_co2_links_2025.xml"] == []
+    assert series["policy:2025_target_finder.xml"] == []
+    assert series["policy:forcing_target_4p5.xml"] == []
+    assert series["policy:disabled_tax.xml"] == [{
+        "name": "CO2_OFF", "region": "China", "kind": "tax", "unit": None,
+        "points": [{"year": 2025, "value": 1}],
+    }]
+
+    markets = client.get(f"/api/profiles/{profile}/markets").json()["data"]["items"]
+    assert [item["name"] for item in markets] == [
+        "CO2_LTG", "CO2_X", "CO2_EXT", "CO2_NearTerm", "CO2", "CO2_LongTerm_Link",
+    ]
+    assert _find(markets, "CO2_LTG") == {
+        "name": "CO2_LTG",
+        "declared_in": [
+            "input/policy/carbon_tax_10_5.xml",
+            "input/policy/provincial_co2_links_2025.xml",
+        ],
+        "consumers": [
+            {"region": "AH", "via": "linked-ghg-policy",
+             "file": "input/policy/provincial_co2_links_2025.xml"},
+            {"region": "USA", "via": "linked-ghg-policy",
+             "file": "input/policy/2025_target_finder.xml"},
+        ],
+        "linked_regions": ["AH", "USA"],
+        "unlinked_provinces": ["BJ"],
+        "not_applicable_provinces": [],
+        "status": "partial",
+        "uncertain_provinces": [],
+    }
+    assert _find(markets, "CO2_X") == {
+        "name": "CO2_X",
+        "declared_in": ["input/policy/mixed.xml"],
+        "consumers": [],
+        "linked_regions": [],
+        "unlinked_provinces": [],
+        "not_applicable_provinces": ["AH", "BJ"],
+        "status": "unlinked",
+        "uncertain_provinces": [],
+    }
+    assert _find(markets, "CO2_EXT") == {
+        "name": "CO2_EXT",
+        "declared_in": [external_path],
+        "consumers": [],
+        "linked_regions": [],
+        "unlinked_provinces": [],
+        "not_applicable_provinces": ["AH", "BJ"],
+        "status": "unlinked",
+        "uncertain_provinces": [],
+    }
+    assert _find(markets, "CO2_NearTerm") == {
+        "name": "CO2_NearTerm",
+        "declared_in": ["input/policy/near_term.xml"],
+        "consumers": [],
+        "linked_regions": [],
+        "unlinked_provinces": [],
+        "not_applicable_provinces": ["AH", "BJ"],
+        "status": "unlinked",
+        "uncertain_provinces": [],
+    }
+    assert _find(markets, "CO2") == {
+        "name": "CO2",
+        "declared_in": [],
+        "consumers": [
+            {"region": "China", "via": "CO2",
+             "file": "input/gcamdata/xml/sample.xml"},
+        ],
+        "linked_regions": ["China"],
+        "unlinked_provinces": [],
+        "not_applicable_provinces": ["AH", "BJ"],
+        "status": "linked",
+        "uncertain_provinces": [],
+    }
+    assert _find(markets, "CO2_LongTerm_Link") == {
+        "name": "CO2_LongTerm_Link",
+        "declared_in": [],
+        "consumers": [],
+        "linked_regions": [],
+        "unlinked_provinces": [],
+        "not_applicable_provinces": ["AH", "BJ"],
+        "status": "unlinked",
+        "uncertain_provinces": [],
+    }

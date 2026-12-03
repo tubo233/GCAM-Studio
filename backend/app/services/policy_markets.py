@@ -1,19 +1,10 @@
 """Read-only policy catalogue, policy series and carbon-market connection view.
 
-The B5 endpoints deliberately share the preflight/policy scanners instead of
-inventing a second interpretation of GCAM XML:
-
-* ghgpolicy declarations and links use the existing provincial policy state;
-* standards and direct consumers honor XML deletions in component load order.
-  Direct consumers use :func:`preflight.collect_direct_consumers`, a complete
-  per-file multi-market index (the run pre-check keeps its first-proof fast path);
-* provincial applicability comes from ``provincial_integration`` /
-  ``provincial_carbon``.
-
-Large files are never retained as lxml trees.  All caches store compact,
-JSON-like records keyed by the real source path plus ``st_size`` and
-``st_mtime_ns``, so an overlay switch, an external edit, enabling/disabling a
-component or deleting a file is immediately visible on the next request.
+The B5 endpoints share provincial policy state and applicability with the
+run checks. The market inventory additionally folds standards and direct
+consumer witnesses in resolved component load order. Its byte filters only
+skip files with no possible evidence. Positive evidence always comes from
+XML parsing and is cached as compact facts by canonical source path and stat.
 """
 from __future__ import annotations
 
@@ -25,14 +16,24 @@ import mmap
 import re
 import threading
 from collections import OrderedDict, defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 from lxml import etree
 
 from .. import config as app_config
 from ..config import PATHS
-from . import preflight, profiles, provincial_carbon, provincial_integration, scenario_config
+from . import (
+    policy_market_index as pm_index,
+    preflight,
+    profiles,
+    provincial_carbon,
+    provincial_integration,
+    scenario_config,
+)
 
 POLICY_TYPE_LABELS: dict[str, str] = {
     "carbon_tax": "碳税",
@@ -58,10 +59,7 @@ _STANDARD_TAGS = {
 _POLICY_DECL_TAGS = _STANDARD_TAGS | {"ghgpolicy"}
 _LINK_TAG = "linked-ghg-policy"
 _DELETE_VALUES = frozenset({"1", "true", "yes", "y", "on", "delete"})
-_PARSE_CACHE_LIMIT = 256
 _MARKETS_CACHE_LIMIT = 64
-_FILE_INDEX_CACHE_LIMIT = 512
-_POLICY_NODE_CACHE_LIMIT = 2048
 
 # A policy is recognised only from real XML element names.  The same set is
 # used for candidate discovery and for rejecting comment/name-only lookalikes.
@@ -73,28 +71,16 @@ _POLICY_NODE_TAGS = {
     "linked-ghg-policy",
     "policy-target-runner",
 }
-_POLICY_NODE_TOKENS = tuple(
-    token.encode("utf-8")
-    for token in (
-        "ghgpolicy",
-        "policy-portfolio-standard",
-        "renewable-portfolio-standard",
-        "renewable-standard",
-        "linked-ghg-policy",
-        "policy-target-runner",
-    )
-)
-
-_PARSE_CACHE: "OrderedDict[tuple[Any, ...], dict[str, Any]]" = OrderedDict()
-_MARKETS_CACHE: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+_MARKETS_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 # node tag, name and year for each element on the path from the root
 _XmlPath = tuple[tuple[str, str, str], ...]
-_FileEdits = tuple[dict[_XmlPath, int], list[tuple[_XmlPath, int, str]]]
-_MARKET_EDIT_TOKENS = (b"delete", *(tag.encode("ascii") for tag in sorted(_STANDARD_TAGS)))
-_MARKET_EDITS_CACHE: "OrderedDict[tuple[str, int, int], _FileEdits]" = OrderedDict()
-_FILE_INDEX_CACHE: "OrderedDict[tuple[tuple[str, int, int], frozenset[_XmlPath]], dict[str, Any]]" = OrderedDict()
-_POLICY_NODE_CACHE: "OrderedDict[tuple[str, int, int], bool]" = OrderedDict()
+_POLICY_TOKENS = (b"policy",)
+_DELETE_ATTRIBUTE = re.compile(rb"[ \t\r\n]delete[ \t\r\n]*=")
+_DIRECT_TAGS = (_BUILTIN_CO2, *sorted(preflight.DIRECT_GAS_CONSUMER_TAGS),
+                *sorted(preflight.DIRECT_PRICE_CONSUMER_TAGS))
+_POLICY_CONTAINERS = _POLICY_DECL_TAGS | {_LINK_TAG}
 _CACHE_LOCK = threading.RLock()
+_MARKET_BUILD_LOCK = threading.Lock()
 
 
 class UnknownPolicyError(ValueError):
@@ -162,6 +148,30 @@ def _gas_for(*names: Any) -> str | None:
     return None
 
 
+# Missing units are filled only where this GCAM-China release has an
+# auditable fixed convention.  Shipped policy inputs are the primary evidence:
+# ``input/policy/2025_target_finder.xml`` declares ``<price-unit>1990$/tC`` and
+# ``<output-unit>MtC`` for CO2 / CO2_LTG linked policies, and
+# ``input/policy/global_uct.xml`` repeats ``1990$/tC`` / ``MTC`` for CO2.
+# The shipped gcamdata source fixes CO2 accounting in MtC as well:
+# ``input/gcamdata/R/zemissions_L102.nonco2_ceds_R_S_Y.R`` converts CO2
+# emissions from MtCO2 to MTC, and ``zemissions_L201.en_nonco2.R`` labels
+# CO2_FUG emissions ``MTC`` (``CONV_C_CO2 = 44/12`` in ``constants.R``).
+# Only the two markets this release actually defines (built-in ``CO2`` and the
+# ``CO2_LTG`` long-term policy market) receive a default.  Name substrings are
+# not evidence: ``NonCO2`` is an aggregate, ``CO2e-*`` is an equivalent and a
+# custom ``CO2_*`` market has no release-defined unit.  Those stay null, as do
+# renewable standards, links and unknown markets.
+_CO2_UNIT_MARKETS = frozenset({_BUILTIN_CO2, _CO2_LTG})
+_CO2_FIXED_UNITS = {"tax": "1990$/tC", "cap": "MTC"}
+
+
+def _default_unit(market: str, kind: str) -> str | None:
+    if market not in _CO2_UNIT_MARKETS:
+        return None
+    return _CO2_FIXED_UNITS.get(kind)
+
+
 def _unit_for_node(node, *names: str) -> str | None:
     """Read an explicit unit from a value element or its direct children.
 
@@ -182,39 +192,22 @@ def _unit_for_node(node, *names: str) -> str | None:
     return None
 
 
-def _contains_policy_token(path: Path, tokens: tuple[bytes, ...] = _POLICY_NODE_TOKENS) -> bool:
-    """Fast byte pre-filter before asking lxml for real policy elements or edits."""
-    try:
-        with path.open("rb") as stream:
-            prefix = stream.read(4)
-            stream.seek(0)
-            variants: list[bytes] = []
-            utf16 = None
-            if prefix.startswith(b"\xff\xfe") or prefix.startswith(b"<\x00"):
-                utf16 = "utf-16-le"
-            elif prefix.startswith(b"\xfe\xff") or prefix.startswith(b"\x00<"):
-                utf16 = "utf-16-be"
-            for token in tokens:
-                variants.append(token)
-                if utf16:
-                    variants.append(token.decode("ascii").encode(utf16))
-            try:
-                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                    return any(data.find(token) >= 0 for token in variants)
-            except (OSError, ValueError):
-                pass
-            overlap = max((len(token) for token in variants), default=1) - 1
-            carry = b""
-            while True:
-                chunk = stream.read(1_048_576)
-                if not chunk:
-                    return False
-                buffer = carry + chunk
-                if any(token in buffer for token in variants):
-                    return True
-                carry = buffer[-overlap:] if overlap else b""
-    except OSError:
+_XML_ENCODING = re.compile(rb"encoding\s*=\s*(['\"])([^'\"]+)\1")
+
+
+def _plain_xml_bytes(data: mmap.mmap) -> bool:
+    """Only UTF-8/ASCII markup can be excluded by the byte probes below."""
+    head = data[:256].removeprefix(b"\xef\xbb\xbf")
+    if b"\x00" in head or head[:4] == b"\x4c\x6f\xa7\x94":  # EBCDIC
         return False
+    if head.startswith(b"<?xml") and head[5:6] in (b" ", b"\t", b"\r", b"\n"):
+        end = head.find(b"?>")
+        if end < 0:
+            return False
+        encoding = _XML_ENCODING.search(head[:end])
+        if encoding and encoding[2].lower() not in (b"utf-8", b"us-ascii", b"ascii"):
+            return False
+    return True
 
 
 def _dedupe(items: Iterable[Any]) -> list[Any]:
@@ -355,19 +348,24 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
             series_map[key] = group
         group["points"].update(points)
 
-    def _group_points(raw: dict[int, dict[str, Any]], defaults: Iterable[str | None]
+    def _group_points(raw: dict[int, dict[str, Any]], defaults: Iterable[str | None],
+                      *, market: str, kind: str
                       ) -> "OrderedDict[str | None, dict[int, int | float]]":
         """Group points by their effective unit, preserving first-seen order.
 
         A point's own unit wins.  Otherwise the policy default appropriate to
         that kind is used (price-unit for taxes, output-unit for caps).  A
-        generic ``unit`` is only a last fallback; if neither exists the unit is
-        genuinely unknown and stays ``None`` (JSON null).
+        generic ``unit`` is only a last fallback.  When the XML says nothing,
+        only the auditable built-in CO2 / CO2_LTG tax/cap convention fills the
+        gap; everything else is genuinely unknown and stays ``None`` (JSON
+        null).
         """
         default_list = [str(value).strip() for value in defaults if str(value or "").strip()]
         grouped: "OrderedDict[str | None, dict[int, int | float]]" = OrderedDict()
         for year, entry in raw.items():
-            unit = str(entry.get("unit") or "").strip() or (default_list[0] if default_list else None)
+            unit = (str(entry.get("unit") or "").strip()
+                    or (default_list[0] if default_list else None)
+                    or _default_unit(market, kind))
             grouped.setdefault(unit, {})[year] = entry["value"]
         return grouped
 
@@ -382,18 +380,21 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
                 return
             declarations.append(name)
             policy_names.append(name)
+            gas = _gas_for(name)
             tax_points: dict[int, dict[str, Any]] = policy["points"].get("tax", {})
             cap_points: dict[int, dict[str, Any]] = policy["points"].get("cap", {})
             if tax_points:
                 add_market(name, "tax", name)
                 for unit, points in _group_points(
                     tax_points, (policy.get("price_unit"), policy.get("unit")),
+                    market=name, kind="tax",
                 ).items():
                     add_points(name, region, "tax", unit, points)
             if cap_points:
                 add_market(name, "cap", name)
                 for unit, points in _group_points(
                     cap_points, (policy.get("output_unit"), policy.get("unit")),
+                    market=name, kind="cap",
                 ).items():
                     add_points(name, region, "cap", unit, points)
             if not tax_points and not cap_points:
@@ -428,6 +429,7 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
             if points:
                 for unit, grouped in _group_points(
                     points, (policy.get("output_unit"), policy.get("unit")),
+                    market=name, kind="standard",
                 ).items():
                     add_points(name, region, "standard", unit, grouped)
 
@@ -590,40 +592,15 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
     return meta
 
 
-def _file_key(path: Path) -> tuple[str, int, int] | None:
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    return (_canonical_key(path), stat.st_size, stat.st_mtime_ns)
-
-
 def _parse_policy_cached(path: Path) -> dict[str, Any]:
-    key = _file_key(path)
-    if key is None:
-        return _empty_meta()
-    with _CACHE_LOCK:
-        cached = _PARSE_CACHE.get(key)
-        if cached is not None:
-            _PARSE_CACHE.move_to_end(key)
-            return copy.deepcopy(cached)
-    meta = _parse_policy_file(path)
-    with _CACHE_LOCK:
-        _PARSE_CACHE[key] = copy.deepcopy(meta)
-        _PARSE_CACHE.move_to_end(key)
-        while len(_PARSE_CACHE) > _PARSE_CACHE_LIMIT:
-            _PARSE_CACHE.popitem(last=False)
-    return meta
+    return pm_index.get_section(path, "catalogue", _parse_policy_file)
 
 
 def clear_cache() -> None:
-    """Drop all compact policy/market caches (tests and explicit refresh)."""
+    """Drop in-process policy/market caches (tests and explicit refresh)."""
     with _CACHE_LOCK:
-        _PARSE_CACHE.clear()
         _MARKETS_CACHE.clear()
-        _FILE_INDEX_CACHE.clear()
-        _MARKET_EDITS_CACHE.clear()
-        _POLICY_NODE_CACHE.clear()
+    pm_index.clear_memory_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -638,15 +615,13 @@ def _model_relative(path: Path) -> Path | None:
     if isinstance(alias, Path):
         roots.append(alias)
     for base in roots:
-        for value in (path, _resolved(path)):
-            try:
-                if value.is_relative_to(base):
-                    return value.relative_to(base)
-                resolved_base = _resolved(base)
-                if value.is_relative_to(resolved_base):
-                    return value.relative_to(resolved_base)
-            except (OSError, ValueError):
-                continue
+        if path.is_relative_to(base):
+            return path.relative_to(base)
+    resolved = _resolved(path)
+    for base in roots:
+        canonical_base = _resolved(base)
+        if resolved.is_relative_to(canonical_base):
+            return resolved.relative_to(canonical_base)
     return None
 
 
@@ -726,11 +701,18 @@ def _profile_context(profile_id: str) -> dict[str, Any]:
     }
 
 
+def _target_market_cached(target_path: Path) -> str:
+    meta = _parse_policy_cached(target_path)
+    if str(meta.get("root") or "") != "policy-target-runner":
+        return ""
+    return str(meta.get("target_market") or "").strip() or _BUILTIN_CO2
+
+
 def _find_path_info(context: dict[str, Any]) -> dict[str, Any]:
     target_path = context.get("target_path")
     market = ""
     if isinstance(target_path, Path) and target_path.is_file():
-        market = str(provincial_integration.read_target_info(target_path).get("market") or "")
+        market = _target_market_cached(target_path)
     return {
         "enabled": bool(context["info"].get("find_path")),
         "target_file": _logical_policy_display(target_path, context["profile_id"]) if isinstance(target_path, Path) else "",
@@ -749,62 +731,53 @@ def _is_policy_path(path: Path) -> bool:
     return "policy" in {part.casefold() for part in path.parts}
 
 
-def _contains_delete_override(path: Path) -> bool:
-    """Small override files may contain only ``<region delete="1">``.
+def _policy_discovery(path: Path, key: pm_index.FileKey | None = None) -> dict[str, Any]:
+    return pm_index.get_section(path, "policy_probe", _scan_policy_presence, key=key, copy_result=False)
 
-    They carry real scenario-merge semantics even though they contain no
-    ``ghgpolicy`` element; parse them to distinguish a region deletion from an
-    unrelated data file.  The size limit keeps a huge sector table cheap.
+
+def _looks_like_policy(path: Path, key: pm_index.FileKey | None = None) -> bool:
+    return _policy_discovery(path, key)["present"]
+
+
+def _scan_policy_presence(path: Path) -> dict[str, Any]:
+    """Find declarations anywhere with tag-filtered XML events.
+
+    The catalogue also recognizes small region-only overrides per 69bcd41.
+    The market merge independently handles deletions at any depth and size.
     """
+    present = False
+    standards: dict[str, None] = {}
     try:
-        if path.stat().st_size > 1024 * 1024:
-            return False
-        data = path.read_bytes().lower()
-    except OSError:
-        return False
-    return b"<scenario" in data and re.search(rb"delete\s*=", data) is not None
-
-
-def _looks_like_policy(path: Path) -> bool:
-    """Detect real policy elements anywhere in the document, not just its head.
-
-    The old 256 KiB prefix check missed legitimate components preceded by a
-    long comment.  The byte pre-filter still keeps huge non-policy data files
-    cheap, while lxml decides whether a token is an actual element or only text
-    in a comment/attribute.
-    """
-    key = _file_key(path)
-    if key is None:
-        return False
-    with _CACHE_LOCK:
-        cached = _POLICY_NODE_CACHE.get(key)
-        if cached is not None:
-            _POLICY_NODE_CACHE.move_to_end(key)
-            return cached
-    result = False
-    if _contains_policy_token(path) or _contains_delete_override(path):
-        try:
-            for _event, node in etree.iterparse(
-                str(path), events=("start",), resolve_entities=False,
-                no_network=True, huge_tree=True,
+        with path.open("rb") as stream:
+            try:
+                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    small_override = len(data) <= 1024 * 1024
+                    plain = _plain_xml_bytes(data)
+                    scan_standards = not plain or data.find(b"-standard") >= 0
+                    possible_policy = not plain or scan_standards or any(data.find(token) >= 0 for token in _POLICY_TOKENS)
+                    scan_region = small_override and (not plain or data.find(b"delete") >= 0)
+            except (OSError, ValueError):
+                possible_policy, scan_standards, scan_region = True, True, True
+            if not (possible_policy or scan_region):
+                return {"present": False, "standards": []}
+            tags = _POLICY_NODE_TAGS | ({"region"} if scan_region else set())
+            for event, node in etree.iterparse(
+                stream, events=("start", "end"), tag=tuple("{*}" + tag for tag in tags),
+                resolve_entities=False, no_network=True, huge_tree=True,
             ):
-                if not isinstance(node.tag, str):
+                if event == "end":
+                    _clear_node(node)
                     continue
                 tag = _local(node.tag)
-                if tag in _POLICY_NODE_TAGS:
-                    result = True
-                    break
-                if tag == "region" and _is_delete(node):
-                    result = True
-                    break
-        except (OSError, etree.XMLSyntaxError, ValueError):
-            result = False
-    with _CACHE_LOCK:
-        _POLICY_NODE_CACHE[key] = result
-        _POLICY_NODE_CACHE.move_to_end(key)
-        while len(_POLICY_NODE_CACHE) > _POLICY_NODE_CACHE_LIMIT:
-            _POLICY_NODE_CACHE.popitem(last=False)
-    return result
+                if tag != "region" or _is_delete(node):
+                    present = True
+                    if not scan_standards:
+                        break
+                if tag in _STANDARD_TAGS and (name := (node.get("name") or "").strip()):
+                    standards[name] = None
+    except (OSError, etree.XMLSyntaxError, ValueError):
+        pass
+    return {"present": present, "standards": list(standards)}
 
 
 def _commented_policy_refs(root) -> list[tuple[str, str]]:
@@ -1007,149 +980,405 @@ def _component_entries(context: dict[str, Any]) -> list[tuple[str, Path]]:
     return out
 
 
-def _policy_like_components(context: dict[str, Any]) -> list[Path]:
-    """Enabled components that really contain policy elements, in load order.
+def _might_have_province_facts(path: Path) -> bool:
+    """Cheap gate before the full provincial scanner touches a large input.
 
-    Duplicate loads are intentionally preserved: a scenario may load A, B, A
-    and the final merged state depends on that order.  The underlying parse is
-    still cached by path/size/mtime.  The target-runner is a parameter file, not
-    a scenario component, so it is never a declaration/consumer source.
+    A component can only affect province coverage through real policy elements,
+    a socio-economic region list, or a target runner.  The policy probe is
+    already persisted by file key; socio/target files are recognised by the
+    same 256 KiB head and name hints ``provincial_carbon._scan_file`` uses.
     """
-    out: list[Path] = []
-    target_path = context.get("target_path")
-    target_key = _canonical_key(target_path) if isinstance(target_path, Path) else ""
+    if _is_policy_path(path) or _looks_like_policy(path):
+        return True
+    try:
+        with path.open("rb") as stream:
+            head = provincial_carbon._lower_head(stream.read(262_144))
+    except OSError:
+        return True
+    if b"<policy-target-runner" in head:
+        return True
+    if b"demographics" in head or b"nationalaccountcontainer" in head:
+        return True
+    name = path.name.casefold()
+    return (
+        ("socio" in name or "demograph" in name or "population" in name)
+        and ("china" in name or "chn" in name)
+    )
+
+
+def _province_facts(path: Path, key: pm_index.FileKey | None = None) -> dict[str, Any]:
+    """Per-file socio/policy/target facts, shared across scenarios.
+
+    The scan uses the file's own name as label: ``provincial_carbon._scan_file``
+    only uses the label for name hints and error text, and the basename is the
+    one part that is invariant across logical ids, overlays and
+    parameter-cache materialisations.  Scenario labels are restored when the
+    scan is assembled below, so ``declared_in`` never leaks another profile's
+    path.
+    """
+    def compute(source: Path) -> dict[str, Any]:
+        if not _might_have_province_facts(source):
+            return {"socio": None, "target_tax_name": None, "events": [], "kinds": [], "error": ""}
+        scan = provincial_carbon._scan_file(source, source.name)
+        return {
+            "socio": scan.get("socio"),
+            "target_tax_name": scan.get("target_tax_name"),
+            "events": scan.get("events") or [],
+            "kinds": list(scan.get("kinds") or []),
+            "error": str(scan.get("error") or ""),
+        }
+
+    return pm_index.get_section(path, "province", compute, key=key, copy_result=False)
+
+
+def _province_scan_cached(path: Path, label: str, key: pm_index.FileKey) -> dict[str, Any]:
+    facts = _province_facts(path, key)
+    events = []
+    for event in facts.get("events") or []:
+        item = dict(event)
+        item["source"] = label
+        events.append(item)
+    return {
+        "path": str(path),
+        "label": label,
+        "socio": copy.deepcopy(facts.get("socio")),
+        "target_tax_name": facts.get("target_tax_name"),
+        "events": events,
+        "error": str(facts.get("error") or ""),
+        "kinds": list(facts.get("kinds") or []),
+    }
+
+
+def _assess_tree(context: dict[str, Any]):
+    """Drop components whose own scan proves they cannot affect provinces.
+
+    Provincial coverage only reads socio region lists and policy/link/target
+    declarations.  Non-policy, non-socio components contribute nothing, so the
+    unchanged :func:`provincial_integration.assess_config` can run on a reduced
+    tree without changing province codes, uncertainty or link semantics.
+    """
+    relevant: set[str] = set()
+    total = 0
     for _name, path in _component_entries(context):
-        if not path.is_file():
+        total += 1
+        facts = _province_facts(path)
+        kinds = {str(kind) for kind in facts.get("kinds") or []}
+        if facts.get("socio") or facts.get("target_tax_name") or kinds & {"policy", "socio", "target"}:
+            relevant.add(pm_index.canonical_path(path))
+    if len(relevant) >= total:
+        return context["resolved"]
+    tree = copy.deepcopy(context["resolved"])
+    for node in list(tree.findall("./ScenarioComponents/Value")):
+        text = (node.text or "").strip()
+        if not text:
             continue
-        if target_key and _canonical_key(path) == target_key:
-            continue
-        if _is_policy_path(path) or _looks_like_policy(path):
-            out.append(path)
-    return out
+        if pm_index.canonical_path(Path(text)) not in relevant:
+            parent = node.getparent()
+            if parent is not None:
+                parent.remove(node)
+    return tree
 
 
-def _xml_path(node: etree._Element | None) -> _XmlPath:
-    parts = []
-    while node is not None:
-        year = (node.get("year") or "").strip()
-        number = _as_int(year)
-        parts.append((_local(node.tag), (node.get("name") or "").strip(),
-                      str(number) if number is not None else year))
-        node = node.getparent()
-    return tuple(reversed(parts))
+def _xml_identity(node: etree._Element) -> tuple[str, str, str]:
+    year = (node.get("year") or "").strip()
+    number = _as_int(year)
+    return (_local(node.tag), (node.get("name") or "").strip(),
+            str(number) if number is not None else year)
 
 
-def _market_xml_edits(path: Path) -> _FileEdits:
-    """Cache only tombstone paths and standards, with their XML event positions."""
-    key = _file_key(path)
-    if key is None:
-        return {}, []
-    with _CACHE_LOCK:
-        cached = _MARKET_EDITS_CACHE.get(key)
-        if cached is not None:
-            _MARKET_EDITS_CACHE.move_to_end(key)
-            return cached
-
-    deletes: dict[_XmlPath, int] = {}
-    standards: list[tuple[_XmlPath, int, str]] = []
-    if _contains_policy_token(path, _MARKET_EDIT_TOKENS):
-        try:
-            for position, (event, node) in enumerate(etree.iterparse(
-                str(path), events=("start", "end"), resolve_entities=False,
-                no_network=True, huge_tree=True,
-            )):
-                if event == "end":
-                    _clear_node(node)
-                    continue
-                deleting = _is_delete(node)
-                standard = _local(node.tag) in _STANDARD_TAGS
-                if not (deleting or standard) or any(_is_delete(p) for p in node.iterancestors()):
-                    continue
-                if deleting:
-                    deletes[_xml_path(node)] = position
-                elif name := (node.get("name") or "").strip():
-                    standards.append((_xml_path(node), position, name))
-        except (OSError, etree.XMLSyntaxError, ValueError):
-            return {}, []
-
-    with _CACHE_LOCK:
-        _MARKET_EDITS_CACHE[key] = deletes, standards
-        _MARKET_EDITS_CACHE.move_to_end(key)
-        while len(_MARKET_EDITS_CACHE) > _FILE_INDEX_CACHE_LIMIT:
-            _MARKET_EDITS_CACHE.popitem(last=False)
-    return deletes, standards
+def _identity_path(nodes: list[etree._Element]) -> _XmlPath:
+    return tuple(map(_xml_identity, nodes))
 
 
-def _masked(identity: _XmlPath, position: int, deletes: dict[_XmlPath, int],
-            later_deletes: frozenset[_XmlPath]) -> bool:
-    # A tombstone affects earlier matches at that exact path or below it.
-    # A subsequent add lives after the tombstone and cannot revive earlier nodes.
-    for depth in range(len(identity), 0, -1):
+def _path_nodes(node: etree._Element) -> list[etree._Element]:
+    return [*reversed(list(node.iterancestors())), node]
+
+
+def _matching_prefixes(identity: _XmlPath, paths):
+    for depth in range(1, len(identity) + 1):
         prefix = identity[:depth]
-        if prefix in later_deletes or deletes.get(prefix, -1) > position:
-            return True
-    return False
+        if prefix in paths:
+            yield prefix
 
 
-def _market_components(context: dict[str, Any]) -> tuple[
-    list[tuple[Path, dict[_XmlPath, int], frozenset[_XmlPath]]], list[tuple[str, str]],
-]:
-    """Resolve standard declarations and deletion masks in reverse load order."""
-    target_path = context.get("target_path")
-    target_key = _canonical_key(target_path) if isinstance(target_path, Path) else ""
-    sources = []
-    standards: list[tuple[str, str]] = []
+def _before(left: list[etree._Element], right: list[etree._Element]) -> bool:
+    # Matching identities can have several definitions on the very same
+    # source line. Compare the first diverging XML siblings, not line numbers.
+    for a, b in zip(left, right):
+        if a != b:
+            return any(a == sibling for sibling in b.itersiblings(preceding=True))
+    return len(left) < len(right)
+
+
+# The XML parser strips decoded names using str.strip(). The byte gate must
+# include every valid UTF-8 whitespace character that operation can remove.
+_NAME_PADDING = rb"(?:[ \t\r\n]|" + b"|".join(
+    chr(cp).encode("utf-8") for cp in (
+        0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029,
+        0x202F, 0x205F, 0x3000,
+    )
+) + rb")*"
+
+
+@lru_cache(maxsize=64)
+def _consumer_probe(tag: str, names: tuple[str, ...]) -> re.Pattern:
+    # Literal XML attribute tabs and line endings are normalized to spaces.
+    space = rb"(?:[ \t\r\n]|\r\n)"
+    alternatives = b"|".join(space.join(re.escape(piece.encode("utf-8")) for piece in name.split(" "))
+                             for name in names)
+    literal = _NAME_PADDING + b"(?:" + alternatives + b")" + _NAME_PADDING
+    # Character references may encode any part of the name. An attribute
+    # containing them remains a candidate for the XML parser.
+    double = b'"(?:' + literal + b'"|[^"<]*&)'
+    single = b"'(?:" + literal + b"'|[^'<]*&)"
+    values = b"(?:" + double + b"|" + single + b")"
+    # If name is the first attribute in the common spelling, match it
+    # directly. XML cannot contain a second unqualified name attribute.
+    first = b" name=" + values
+    other = rb"""(?! name=(?:"[^"<]*"|'[^'<]*'))[^<]*?[ \t\r\n]name[ \t\r\n]*=[ \t\r\n]*""" + values
+    return re.compile(b"<" + tag.encode("ascii") + rb"(?=[ \t\r\n/>])(?:" + first + b"|" + other + b")")
+
+
+def _possible_consumers(data: mmap.mmap, markets: tuple[str, ...]) -> tuple[str, ...]:
+    tags = []
+    for tag in _DIRECT_TAGS:
+        names = markets if tag != _BUILTIN_CO2 else (_BUILTIN_CO2,)
+        token = tag.encode("ascii")
+        start = data.find(b"<" + token)
+        if start >= 0 and (
+            _consumer_probe(tag, names).search(data, start) or data.find(b"<!DOCTYPE") >= 0
+        ):
+            tags.append(tag)
+        elif data.find(b":" + token) >= 0:
+            tags.append(tag)
+    return tuple(tags)
+
+
+def _direct_blocks(node: etree._Element):
+    """Partition ordinary scenario/world containers in document order."""
+    pending = [iter((node,))]
+    while pending:
+        block = next(pending[-1], None)
+        if block is None:
+            pending.pop()
+        elif _local(block.tag) in {"scenario", "world"}:
+            pending.append(iter(block))
+        else:
+            yield block
+
+
+class _MarketXml(NamedTuple):
+    root: etree._Element | None
+    has_edits: bool
+    has_standards: bool
+    tags: tuple[str, ...]
+
+
+def _read_market_xml(path: Path, markets: tuple[str, ...]) -> _MarketXml:
+    try:
+        try:
+            with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                plain = _plain_xml_bytes(data)
+                has_edits = not plain or (data.find(b"delete") >= 0 and (
+                    _DELETE_ATTRIBUTE.search(data) is not None or data.find(b"<!DOCTYPE") >= 0
+                ))
+                has_standards = not plain or data.find(b"-standard") >= 0
+                tags = _possible_consumers(data, markets) if plain else _DIRECT_TAGS
+        except (OSError, ValueError):
+            has_edits, has_standards, tags = True, True, _DIRECT_TAGS
+        if not (has_edits or has_standards or tags):
+            return _MarketXml(None, False, False, ())
+        # Passing the source by path keeps libxml2 file I/O in native code.
+        root = etree.parse(str(path), etree.XMLParser(
+            resolve_entities=False, no_network=True, huge_tree=True,
+            remove_blank_text=True, remove_comments=True, remove_pis=True,
+        )).getroot()
+    except (OSError, etree.XMLSyntaxError, ValueError):
+        return _MarketXml(None, False, False, ())
+
+    return _MarketXml(root, has_edits, has_standards, tags)
+
+
+def _scan_market_facts(path: Path, markets: tuple[str, ...], later_deletes: set[_XmlPath], *,
+                       prepared: _MarketXml | None = None) -> dict[str, Any]:
+    """Collect edits and the first surviving witness per market/region/tag."""
+    facts: dict[str, Any] = {"deletes": [], "standards": [], "markets": list(markets),
+                            "blocked": [], "witnesses": {}}
+    root, has_edits, has_standards, tags = prepared if prepared is not None else _read_market_xml(path, markets)
+    if root is None:
+        return facts
+
+    deletes: dict[_XmlPath, list[etree._Element]] = {}
+    if has_edits:
+        for node in root.xpath("descendant-or-self::*[@delete]"):
+            if _is_delete(node) and not any(_is_delete(p) for p in node.iterancestors()):
+                nodes = _path_nodes(node)
+                deletes[_identity_path(nodes)] = nodes
+    facts["deletes"] = [list(map(list, identity)) for identity in deletes]
+
+    def deleted_later_in_file(identity, nodes):
+        return any(_before(nodes, deletes[prefix]) for prefix in _matching_prefixes(identity, deletes))
+
+    if has_standards:
+        for node in root.iter(*("{*}" + tag for tag in _STANDARD_TAGS)):
+            nodes = _path_nodes(node)
+            if any(_is_delete(p) for p in nodes):
+                continue
+            identity = _identity_path(nodes)
+            if identity[-1][1] and not deleted_later_in_file(identity, nodes):
+                facts["standards"].append(list(map(list, identity)))
+
+    seen: set[tuple[str, str, str]] = set()
+    blocked: set[_XmlPath] = set()
+    # lxml filters element types natively. Reuse the region and declaration
+    # context on shared parent chains instead of walking them for every leaf.
+    scopes: OrderedDict[etree._Element, tuple[str, bool]] = OrderedDict()
+
+    def scope(node):
+        fresh = []
+        value = "", False
+        while node is not None:
+            cached = scopes.get(node)
+            if cached is not None:
+                value = cached
+                break
+            fresh.append(node)
+            node = node.getparent()
+        for ancestor in reversed(fresh):
+            tag = _local(ancestor.tag)
+            region, excluded = value
+            if tag == "region":
+                region = (ancestor.get("name") or "").strip() or region
+            excluded = excluded or tag in _POLICY_CONTAINERS or (has_edits and _is_delete(ancestor))
+            value = region, excluded
+            scopes[ancestor] = value
+            if len(scopes) > 512:
+                scopes.popitem(last=False)
+        return value
+
+    wanted = set(markets)
+    native_tags = tuple("{*}" + tag for tag in tags)
+    blocks = _direct_blocks(root) if tags == (_BUILTIN_CO2,) else (root,)
+    for block in blocks if tags else ():
+        # When the XML parser verifies a named region with no nested region,
+        # every CO2 leaf here belongs to the same group. Later duplicates
+        # cannot change its order once the first surviving witness is found.
+        single_group = (
+            tags == (_BUILTIN_CO2,)
+            and _local(block.tag) == "region"
+            and bool((block.get("name") or "").strip())
+            and next(block.iterdescendants("{*}region"), None) is None
+        )
+        if single_group and later_deletes:
+            blocker = next(_matching_prefixes(_identity_path(_path_nodes(block)), later_deletes), None)
+            if blocker is not None:
+                blocked.add(blocker)
+                continue
+        for node in block.iter(*native_tags):
+            name = (node.get("name") or "").strip()
+            if name not in wanted:
+                continue
+            tag = _local(node.tag)
+            if tag == _BUILTIN_CO2 and name != _BUILTIN_CO2:
+                continue
+            region, excluded = scope(node.getparent())
+            region = region or "global"
+            group = name, region, tag
+            if group in seen and single_group:
+                break
+            if excluded or group in seen or (has_edits and _is_delete(node)):
+                continue
+            nodes = _path_nodes(node)
+            identity = _identity_path(nodes)
+            if deleted_later_in_file(identity, nodes):
+                continue
+            blocker = next(_matching_prefixes(identity, later_deletes), None)
+            if blocker is not None:
+                blocked.add(blocker)
+                continue
+            seen.add(group)
+            facts["witnesses"].setdefault(name, []).append([region, tag, list(map(list, identity))])
+            if single_group:
+                break
+    facts["blocked"] = [list(map(list, identity)) for identity in sorted(blocked)]
+    return facts
+
+
+def _unpack_identity(items) -> _XmlPath:
+    return tuple(map(tuple, items))
+
+
+def _market_facts(path: Path, key: pm_index.FileKey, markets: tuple[str, ...],
+                  later_deletes: set[_XmlPath], load) -> dict[str, Any]:
+    def usable(facts):
+        if not set(markets).issubset(facts["markets"]):
+            return False
+        # Old blockers keep earlier candidates excluded. If each saved first
+        # witness survives, both membership and first-occurrence order agree.
+        return all(_unpack_identity(key) in later_deletes for key in facts["blocked"]) and not any(
+            next(_matching_prefixes(_unpack_identity(identity), later_deletes), None)
+            for market in markets for _, _, identity in facts["witnesses"].get(market, ())
+        )
+
+    return pm_index.get_section(
+        path, "market_facts", lambda source: _scan_market_facts(source, markets, later_deletes, prepared=load(key)),
+        accept=usable, key=key, copy_result=False,
+    )
+
+
+@contextmanager
+def _market_xml_inputs(sources, markets):
+    """Overlap independent XML reads inside the request, with bounded memory.
+
+    Only missing records need advance parsing. The caller still applies them
+    in order, once the later tombstones are known. While a model job is active,
+    stop scheduling ahead and let the ordinary single-file scan run instead.
+    """
+    # Schedule the next few large inputs. Small files and cache hits do not
+    # need a worker. This cutoff affects scheduling only.
+    large = ((path, key) for path, key in sources if key[1] >= 16 * 1024**2)
+    queued: dict[pm_index.FileKey, Future[_MarketXml]] = {}
+    scheduled: set[pm_index.FileKey] = set()
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="b5-market-xml") as pool:
+        def fill():
+            if pm_index.model_running():
+                return
+            while len(queued) < 3 and (source := next(large, None)) is not None:
+                path, key = source
+                if key not in scheduled and not pm_index.has_section(path, "market_facts", key):
+                    scheduled.add(key)
+                    queued[key] = pool.submit(_read_market_xml, path, markets)
+
+        def load(key):
+            future = queued.pop(key, None)
+            if future is None:
+                return None
+            prepared = future.result()
+            fill()
+            return prepared
+
+        fill()
+        yield load
+
+
+def _market_components(context: dict[str, Any], markets: tuple[str, ...], label):
+    """Fold components in reverse so each scan sees the exact later tombstones."""
+    sources = [(path, key) for path, key in reversed(context["input_files"]) if path.suffix.casefold() == ".xml"]
+    indexed = []
+    standards = []
     seen: set[_XmlPath] = set()
-    later_deletes: frozenset[_XmlPath] = frozenset()
-    # Duplicate loads are distinct occurrences. A, delete, A restores the
-    # declarations and consumers supplied by the final A.
-    for _name, path in reversed(_component_entries(context)):
-        if path.suffix.casefold() != ".xml" or not path.is_file() or _canonical_key(path) == target_key:
-            continue
-        deletes, declarations = _market_xml_edits(path)
-        sources.append((path, deletes, later_deletes))
-        for identity, position, name in reversed(declarations):
-            if identity not in seen and not _masked(identity, position, deletes, later_deletes):
-                standards.append((name, _logical_policy_display(path, context["profile_id"])))
-                seen.add(identity)
-        if deletes:
-            later_deletes = later_deletes.union(deletes)
-    return sources[::-1], standards[::-1]
-
-
-def _direct_consumer_index(path: Path, markets: tuple[str, ...], deletes: dict[_XmlPath, int],
-                           later_deletes: frozenset[_XmlPath]) -> dict[str, list[dict[str, Any]]]:
-    """Keep one compact multi-market index per source stat and deletion mask."""
-    file_key = _file_key(path)
-    if file_key is None:
-        return {}
-    key = (file_key, later_deletes)
-    wanted = tuple(sorted({name for name in markets if name}))
-    with _CACHE_LOCK:
-        cached = _FILE_INDEX_CACHE.get(key)
-        if cached is not None:
-            _FILE_INDEX_CACHE.move_to_end(key)
-            cached_markets = set(cached.get("markets") or ())
-            if set(wanted) <= cached_markets:
-                index = cached.get("index") or {}
-                return {name: copy.deepcopy(index.get(name) or []) for name in wanted}
-            wanted = tuple(sorted(cached_markets | set(wanted)))
-
-    if deletes or later_deletes:
-        def accept_node(node: etree._Element, position: int) -> bool:
-            if deletes and any(_is_delete(p) for p in (node, *node.iterancestors())):
-                return False
-            return not _masked(_xml_path(node), position, deletes, later_deletes)
-
-        index = preflight.collect_direct_consumers(path, wanted, accept_node=accept_node)
-    else:
-        index = preflight.collect_direct_consumers(path, wanted)
-    with _CACHE_LOCK:
-        _FILE_INDEX_CACHE[key] = {"markets": wanted, "index": copy.deepcopy(index)}
-        _FILE_INDEX_CACHE.move_to_end(key)
-        while len(_FILE_INDEX_CACHE) > _FILE_INDEX_CACHE_LIMIT:
-            _FILE_INDEX_CACHE.popitem(last=False)
-    return index
+    later_deletes: set[_XmlPath] = set()
+    with _market_xml_inputs(sources, markets) as load:
+        for path, key in sources:
+            facts = _market_facts(path, key, markets, later_deletes, load)
+            indexed.append((path, facts))
+            for packed in reversed(facts["standards"]):
+                identity = _unpack_identity(packed)
+                if identity not in seen and next(_matching_prefixes(identity, later_deletes), None) is None:
+                    standards.append((identity[-1][1], label(path)))
+                    seen.add(identity)
+            later_deletes.update(map(_unpack_identity, facts["deletes"]))
+    return indexed[::-1], standards[::-1]
 
 
 def _link_consumers(state: dict[str, Any], market: str) -> list[dict[str, Any]]:
@@ -1198,27 +1427,26 @@ def _collect_consumers(market: str, state: dict[str, Any],
 
 
 def _markets_cache_key(context: dict[str, Any]) -> str:
-    files: list[list[Any]] = []
-    for _name, path in _component_entries(context):
-        try:
-            stat = path.stat()
-            files.append([str(path), stat.st_size, stat.st_mtime_ns])
-        except OSError:
-            files.append([str(path), None, None])
     target_path = context.get("target_path")
-    target_stat: list[Any] = []
-    if isinstance(target_path, Path):
-        try:
-            stat = target_path.stat()
-            target_stat = [str(target_path), stat.st_size, stat.st_mtime_ns]
-        except OSError:
-            target_stat = [str(target_path), None, None]
+    target_key = pm_index.file_key(target_path) if target_path else None
+    manifest = {}
+    files = []
+    for _, path in _component_entries(context):
+        if path not in manifest:
+            manifest[path] = pm_index.file_key(path)
+        files.append((path, manifest[path]))
+    context["input_files"] = [
+        (path, key) for path, key in files
+        if key is not None and (target_key is None or key[0] != target_key[0])
+    ]
     payload = {
         "profile": context["profile_id"],
+        "data": str(PATHS.data),
+        "root": str(PATHS.root),
         "revision": scenario_config.revision(context["raw"]),
         "tree": hashlib.sha256(etree.tostring(context["resolved"])).hexdigest(),
-        "files": files,
-        "target": target_stat,
+        "files": [(str(path), key) for path, key in files],
+        "target": (str(target_path), target_key),
         "intent": provincial_integration.intent_from_meta(context["meta"]),
     }
     return hashlib.sha256(json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -1226,13 +1454,20 @@ def _markets_cache_key(context: dict[str, Any]) -> str:
 
 def _build_markets(context: dict[str, Any]) -> dict[str, Any]:
     pid = context["profile_id"]
-    policy_files = _policy_like_components(context)
+
+    @lru_cache(maxsize=None)
+    def label(path: Path) -> str:
+        return _logical_policy_display(path, pid)
+
     scans: list[dict[str, Any]] = []
-    component_sources, standard_declarations = _market_components(context)
-    for path in policy_files:
-        label = _logical_policy_display(path, pid)
+    possible_standards: set[str] = set()
+    for path, key in context["input_files"]:
+        discovery = _policy_discovery(path, key)
+        possible_standards.update(discovery["standards"])
+        if not (_is_policy_path(path) or discovery["present"]):
+            continue
         try:
-            scan = provincial_carbon._scan_file(path, label)
+            scan = _province_scan_cached(path, label(path), key)
         except (OSError, ValueError):
             continue
         scans.append(scan)
@@ -1250,9 +1485,6 @@ def _build_markets(context: dict[str, Any]) -> dict[str, Any]:
             source = str(record.get("source") or "").strip()
             if source and source not in declared_map[name]:
                 declared_map[name].append(source)
-    for name, source in standard_declarations:
-        if name and source and source not in declared_map[name]:
-            declared_map[name].append(source)
 
     find_path = _find_path_info(context)
     market_names: list[str] = []
@@ -1267,8 +1499,7 @@ def _build_markets(context: dict[str, Any]) -> dict[str, Any]:
     for policies in (state.get("policies") or {}).values():
         for policy in policies:
             add_market(policy)
-    for name, _source in standard_declarations:
-        add_market(name)
+    standard_position = len(market_names)
     for links in (state.get("links") or {}).values():
         for link in links.values():
             if not isinstance(link, dict) or link.get("invalid"):
@@ -1283,27 +1514,46 @@ def _build_markets(context: dict[str, Any]) -> dict[str, Any]:
     # active input actually names/consumes it (or it is the target market).
     add_market(_BUILTIN_CO2)
 
-    markets_tuple = tuple(sorted(seen_markets))
+    markets_tuple = tuple(sorted(seen_markets | possible_standards))
+    component_sources, standard_declarations = _market_components(context, markets_tuple, label)
+    standard_only = []
+    for name, source in standard_declarations:
+        if source not in declared_map[name]:
+            declared_map[name].append(source)
+        if name not in markets_tuple:
+            standard_only.append(name)
+    # Standards precede link/target/builtin discoveries in the public order,
+    # even if a link also names the same market.
+    market_names = _dedupe([
+        *market_names[:standard_position], *(name for name, _ in standard_declarations),
+        *market_names[standard_position:],
+    ])
+    if standard_only:
+        markets_tuple = tuple(sorted(set(markets_tuple).union(standard_only)))
+        component_sources, _ = _market_components(context, markets_tuple, label)
+
     direct_evidence: dict[str, list[dict[str, str]]] = defaultdict(list)
-    for path, deletes, later_deletes in component_sources:
-        try:
-            index = _direct_consumer_index(path, markets_tuple, deletes, later_deletes)
-        except OSError:
+    for path, facts in component_sources:
+        if not facts["witnesses"]:
             continue
-        if not any(index.values()):
-            continue
-        label = _logical_policy_display(path, pid)
+        source = label(path)
         for market in markets_tuple:
-            for item in index.get(market) or []:
-                direct_evidence[market].append({
-                    "region": item["region"], "via": item["tag"], "file": label,
-                })
+            for region, tag, _identity in facts["witnesses"].get(market, ()):
+                direct_evidence[market].append({"region": region, "via": tag, "file": source})
 
     intent = provincial_integration.intent_from_meta(context["meta"])
     provincial_report: dict[str, Any] = {}
+    # Province classification is only consumed for a CO2_LTG find-path
+    # scenario.  For every other profile the unchanged assess_config() gate
+    # rejects the full tree without scanning, so no component facts are needed.
+    assess_tree = (
+        _assess_tree(context)
+        if find_path["enabled"] and find_path["market"] == _CO2_LTG
+        else context["resolved"]
+    )
     try:
         provincial_report = provincial_integration.assess_config(
-            context["resolved"],
+            assess_tree,
             mode=intent.get("mode"),
             start_year=intent.get("start_year"),
             target_market=find_path["market"],
@@ -1367,10 +1617,17 @@ def list_markets(profile_id: str) -> dict[str, Any]:
         if cached is not None:
             _MARKETS_CACHE.move_to_end(key)
             return copy.deepcopy(cached)
-    result = _build_markets(context)
-    with _CACHE_LOCK:
-        _MARKETS_CACHE[key] = copy.deepcopy(result)
-        _MARKETS_CACHE.move_to_end(key)
-        while len(_MARKETS_CACHE) > _MARKETS_CACHE_LIMIT:
-            _MARKETS_CACHE.popitem(last=False)
+    # Coordinate cold requests before they start overlapping XML reads.
+    with _MARKET_BUILD_LOCK:
+        with _CACHE_LOCK:
+            cached = _MARKETS_CACHE.get(key)
+            if cached is not None:
+                _MARKETS_CACHE.move_to_end(key)
+                return copy.deepcopy(cached)
+        result = _build_markets(context)
+        with _CACHE_LOCK:
+            _MARKETS_CACHE[key] = copy.deepcopy(result)
+            _MARKETS_CACHE.move_to_end(key)
+            while len(_MARKETS_CACHE) > _MARKETS_CACHE_LIMIT:
+                _MARKETS_CACHE.popitem(last=False)
     return result
