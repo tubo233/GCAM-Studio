@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, Response
 
 from .. import config as _config
 from ..hostnet import is_local_client, network_status
+from ..json_body import INVALID_UTF8_JSON_DETAIL, InvalidUtf8Json, decode_json_bytes
 from . import chat as _chat
 from . import diagnostics as _diagnostics
 from . import gcam_run, jobs, local_secrets, profiles
@@ -107,7 +108,7 @@ def _check_local_browser_origin(request: Request) -> None:
 
 
 def _check_chat_write_origin(request: Request) -> None:
-    """Enforce strict loopback-only Origin/Referer/Sec-Fetch-Site on chat key writes."""
+    """Enforce Origin/Referer/Sec-Fetch-Site checks on chat key writes."""
     sec_fetch_site = request.headers.get("sec-fetch-site")
     if sec_fetch_site is not None:
         if sec_fetch_site.strip().lower() not in _ALLOWED_FETCH_SITES:
@@ -121,7 +122,7 @@ def _check_chat_write_origin(request: Request) -> None:
             parsed = urlsplit(raw_origin)
         except ValueError as exc:
             raise HTTPException(403, "请从本机 Studio 页面使用 AI 智能体。") from exc
-        if parsed.scheme.lower() not in ("http", "https") or (parsed.hostname or "").lower() not in _LOCAL_HOSTNAMES:
+        if parsed.scheme.lower() not in ("http", "https") or not _is_trusted_local_origin_host(parsed.hostname):
             raise HTTPException(403, "请从本机 Studio 页面使用 AI 智能体。")
     elif "referer" in request.headers:
         raw_ref = (request.headers.get("referer") or "").strip()
@@ -131,7 +132,7 @@ def _check_chat_write_origin(request: Request) -> None:
             parsed = urlsplit(raw_ref)
         except ValueError as exc:
             raise HTTPException(403, "请从本机 Studio 页面使用 AI 智能体。") from exc
-        if parsed.scheme.lower() not in ("http", "https") or (parsed.hostname or "").lower() not in _LOCAL_HOSTNAMES:
+        if parsed.scheme.lower() not in ("http", "https") or not _is_trusted_local_origin_host(parsed.hostname):
             raise HTTPException(403, "请从本机 Studio 页面使用 AI 智能体。")
 
 
@@ -158,7 +159,9 @@ async def _read_json_dict(request: Request) -> dict[str, Any]:
     if not raw or not raw.strip():
         return {}
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = decode_json_bytes(raw)
+    except InvalidUtf8Json as exc:
+        raise DiagnosticApiError(400, "invalid_input", INVALID_UTF8_JSON_DETAIL) from exc
     except Exception as exc:
         raise DiagnosticApiError(400, "invalid_input", "请求参数无效，请检查后重试。") from exc
     if not isinstance(parsed, dict):
@@ -425,7 +428,9 @@ def register_routes(
         if not raw or not raw.strip():
             raise DiagnosticApiError(400, "invalid_input", "请求参数无效，请检查后重试。")
         try:
-            body = json.loads(raw.decode("utf-8"))
+            body = decode_json_bytes(raw)
+        except InvalidUtf8Json as exc:
+            raise DiagnosticApiError(400, "invalid_input", INVALID_UTF8_JSON_DETAIL) from exc
         except Exception as exc:
             raise DiagnosticApiError(400, "invalid_input", "请求参数无效，请检查后重试。") from exc
         if not isinstance(body, dict) or set(body) - {"api_key"}:

@@ -529,11 +529,12 @@ def test_lan_spoof_and_cross_origin_rejected_across_b2_endpoints(monkeypatch: py
     r_diag_remote = remote.get("/api/diagnostics/export", headers=spoof_headers)
     assert r_diag_remote.status_code == 403 and r_diag_remote.json()["code"] == "local_only"
 
-    # Host via LAN NIC URL blocked on AI key console
+    # Host via LAN NIC URL is still the local computer, so it keeps the local
+    # configuration permission.
     lan_host_client = _local_client(base_url="http://192.168.1.20:8765", peer="192.168.1.20")
-    assert lan_host_client.get("/api/chat/status").status_code == 403
-    assert lan_host_client.put("/api/chat/key", json={"api_key": "sk-evil"}).status_code == 403
-    assert lan_host_client.delete("/api/chat/key").status_code == 403
+    assert lan_host_client.get("/api/chat/status").status_code == 200
+    assert lan_host_client.put("/api/chat/key", json={"api_key": "sk-local-nic"}).status_code == 200
+    assert lan_host_client.delete("/api/chat/key").status_code == 200
 
     # Untrusted Host header blocked on maintenance/diagnostics too
     untrusted_host = _local_client(base_url="http://evil.example:8765", peer="127.0.0.1")

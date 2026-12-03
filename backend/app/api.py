@@ -5,22 +5,35 @@ from collections import defaultdict, deque
 from copy import deepcopy
 import inspect
 import io
+import ipaddress
 import json
 import logging
 import shutil
 import zipfile
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from typing import Any
 
 from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from lxml import etree
 from pydantic import ValidationError
 
 from .config import HOME, PATHS, SETTINGS, AppSettings, chat_template_file, env_for_tools, llm_api_key, load_settings, save_settings
-from .hostnet import HostPathError, is_local_client, list_directory, list_drives, network_status
+from .hostnet import (
+    AGENT_CLIENT_LOCAL,
+    AGENT_CLIENT_LAN,
+    HostPathError,
+    classify_agent_client,
+    is_local_client,
+    is_trusted_server_host,
+    list_directory,
+    list_drives,
+    network_status,
+    normalize_client_host,
+)
+from .json_body import INVALID_UTF8_JSON_DETAIL, InvalidUtf8Json, Utf8JsonRoute, decode_json_bytes
 from .db import connect, get_row, list_rows, utcnow
 from .services import catalog as catalog_svc
 from .services import chat as chat_svc
@@ -48,6 +61,7 @@ def _studio_version() -> str:
 
 
 app = FastAPI(title="GCAM-China Studio API", version=_studio_version())
+app.router.route_class = Utf8JsonRoute
 
 
 class CodedHTTPException(Exception):
@@ -89,6 +103,105 @@ def _client_host(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
+def _normalized_request_host(value: str | None) -> str:
+    text = normalize_client_host(value)
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    text = text.rstrip(".")
+    if not text:
+        return ""
+    try:
+        parsed = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    return str(parsed)
+
+
+def _trusted_agent_request_host(request: Request, local_ips: set[str] | None = None) -> bool:
+    """Only ``localhost`` and addresses really owned by this host are trusted."""
+    try:
+        if request.url.username is not None or request.url.password is not None:
+            return False
+        port = request.url.port  # Validate any explicit port before trusting the Host.
+        if port is not None and not 1 <= port <= 65535:
+            return False
+        hostname = request.url.hostname
+    except (AttributeError, ValueError):
+        return False
+    return is_trusted_server_host(hostname, local_ips)
+
+
+def _origin_matches_request(request: Request) -> bool:
+    """Require an optional Origin to be same-scheme/host/effective-port as Host."""
+    if "origin" not in request.headers:
+        return True
+    raw = (request.headers.get("origin") or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    try:
+        parsed = urlsplit(raw)
+        origin_host = _normalized_request_host(parsed.hostname)
+        origin_port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https") or not origin_host:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if origin_port is not None and not 1 <= origin_port <= 65535:
+        return False
+    request_scheme = request.url.scheme.lower()
+    if parsed.scheme.lower() != request_scheme:
+        return False
+    try:
+        request_host = _normalized_request_host(request.url.hostname)
+        request_port = request.url.port
+    except ValueError:
+        return False
+    if origin_host != request_host:
+        return False
+    if request_port is not None and not 1 <= request_port <= 65535:
+        return False
+    origin_effective = origin_port if origin_port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+    request_effective = request_port if request_port is not None else (443 if request_scheme == "https" else 80)
+    return origin_effective == request_effective
+
+
+def _agent_request_state(request: Request) -> tuple[str, bool]:
+    """Return (peer class, trusted browser request) without raising."""
+    scope = classify_agent_client(_client_host(request))
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    trusted = (
+        sec_fetch_site != "cross-site"
+        and _trusted_agent_request_host(request)
+        and _origin_matches_request(request)
+    )
+    return scope, trusted
+
+
+def _can_use_agent(request: Request) -> bool:
+    scope, trusted = _agent_request_state(request)
+    return trusted and scope in (AGENT_CLIENT_LOCAL, AGENT_CLIENT_LAN)
+
+
+def _can_configure_agent(request: Request) -> bool:
+    scope, trusted = _agent_request_state(request)
+    return trusted and scope == AGENT_CLIENT_LOCAL
+
+
+def _require_agent_access(request: Request) -> None:
+    """Allow the local console and explicitly scoped private/link-local peers."""
+    scope, trusted = _agent_request_state(request)
+    if scope not in (AGENT_CLIENT_LOCAL, AGENT_CLIENT_LAN) or not trusted:
+        raise HTTPException(403, "AI 智能体仅向本机及校园/局域网内部客户端开放。请使用运行模型的电脑的局域网地址访问。")
+
+
+def _require_agent_config(request: Request) -> None:
+    """Agent configuration stays on the computer running the Studio service."""
+    if not _can_configure_agent(request):
+        raise HTTPException(403, "AI 智能体配置只能在运行模型的电脑上修改。局域网同事仅可使用查询与问答功能。")
+
+
 def _require_local(request: Request) -> None:
     if not is_local_client(_client_host(request)):
         raise HTTPException(403, "JDK、GCAM 等本机路径只能在运行模型的电脑上修改。")
@@ -113,6 +226,8 @@ def health(request: Request) -> dict[str, Any]:
         "model_interface_exists": PATHS.model_interface_jar.is_file(),
         "profiles": len(profiles.list_profiles()),
         "can_edit_settings": is_local_client(_client_host(request)),
+        "can_use_agent": _can_use_agent(request),
+        "can_configure_agent": _can_configure_agent(request),
         "network": network_status(),
     })
 
@@ -145,7 +260,7 @@ async def put_settings(request: Request) -> dict[str, Any]:
         env_settings.require_local_write(request, _require_local)
         body = await env_settings.read_json_dict(request)
         if any(isinstance(key, str) and key.startswith("llm_") for key in body):
-            _require_chat_console(request)
+            _require_agent_config(request)
         payload = await asyncio.to_thread(env_settings.apply_settings_update, body, migrate_fn=migrate_data_dir)
         return _ok(payload)
     except env_settings.EnvSettingsError as exc:
@@ -1457,7 +1572,7 @@ def _require_chat_console(request: Request) -> None:
 
 from .agent_sessions_api import register_agent_session_routes as _register_agent_session_routes
 
-_register_agent_session_routes(app, _require_chat_console)
+_register_agent_session_routes(app, _require_agent_access)
 
 
 from .services import local_secrets as _local_secrets
@@ -1466,30 +1581,36 @@ from .services.diagnostic_export import register_routes as _register_secret_diag
 
 @app.get("/api/chat/status")
 def chat_status(request: Request) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_access(request)
     key_info = _local_secrets.llm_key_status()
-    return _ok({
+    payload: dict[str, Any] = {
         "configured": chat_svc.configured(),
         "model": SETTINGS.llm_model,
         "api_key_configured": key_info["state"] == "set",
-        "key": key_info,
-    })
+    }
+    # Local configuration screens keep the detailed key state; shared LAN
+    # clients only receive the non-secret fields needed to use the agent.
+    if _can_configure_agent(request):
+        payload["key"] = key_info
+    return _ok(payload)
 
 
 _register_secret_diagnostic_routes(
     app,
     require_local=_require_local,
-    require_chat_console=_require_chat_console,
+    require_chat_console=_require_agent_config,
 )
 
 
 @app.post("/api/chat/models")
 async def chat_models(request: Request) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_access(request)
     raw = await request.body()
     if raw.strip():
         try:
-            body = json.loads(raw)
+            body = decode_json_bytes(raw)
+        except InvalidUtf8Json:
+            raise CodedHTTPException(400, "invalid_input", INVALID_UTF8_JSON_DETAIL) from None
         except (ValueError, UnicodeDecodeError):
             raise CodedHTTPException(400, "invalid_input", "请求参数无效，请检查后重试。") from None
         if not isinstance(body, dict) or body:
@@ -1504,13 +1625,13 @@ async def chat_models(request: Request) -> dict[str, Any]:
 
 @app.post("/api/chat/test")
 async def chat_test(request: Request) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_config(request)
     return _ok(await chat_svc.test_connection())
 
 
 @app.post("/api/chat")
 async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> StreamingResponse:
-    _require_chat_console(request)
+    _require_agent_access(request)
     question = body.get("question")
     if not isinstance(question, str) or not question.strip() or len(question) > 12000:
         raise HTTPException(400, "请输入 1 至 12000 个字符的问题。")
@@ -1560,11 +1681,14 @@ async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> Str
         stream_kwargs["require_target"] = require_target
     if has_varkw or "template_id" in params:
         stream_kwargs["template_id"] = template_id
+    usage_tracker = chat_svc.UsageTracker()
+    if has_varkw or "usage_tracker" in params:
+        stream_kwargs["usage_tracker"] = usage_tracker
 
     def frame(event, payload):
         return f"event: {event}\ndata: " + json.dumps(chat_svc.json_safe(payload), ensure_ascii=False, allow_nan=False) + "\n\n"
 
-    async def generate():
+    async def _generate_events():
         try:
             async for event, payload in chat_svc.stream_answer(question, history, pid, **stream_kwargs):
                 if event == "done":
@@ -1624,8 +1748,19 @@ async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> Str
         except (ValueError, FileNotFoundError) as exc:
             yield frame("error", {"message": str(exc)})
         except Exception:
-            logging.getLogger(__name__).exception("GCAM chat stream failed")
+            logging.getLogger(__name__).error("GCAM chat stream failed")
             yield frame("error", {"message": "AI 智能体异常中断，请重试。"})
+
+    async def generate():
+        try:
+            async for item in _generate_events():
+                yield item
+        finally:
+            if usage_tracker.started:
+                try:
+                    chat_svc.log_usage(_client_host(request), usage_tracker.snapshot())
+                except Exception:
+                    logging.getLogger(__name__).warning("Could not record chat usage")
 
     return StreamingResponse(generate(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -1633,7 +1768,7 @@ async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> Str
 
 @app.get("/api/chat/template")
 def chat_template(request: Request) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_access(request)
     path = chat_template_file()
     return _ok({"exists": path.is_file(), "name": path.name,
                 "content": chat_svc.load_template()[:chat_svc.MAX_TEMPLATE_CHARS],
@@ -1661,7 +1796,7 @@ def _template_text(raw: bytes, suffix: str) -> str:
 
 @app.post("/api/chat/template")
 async def chat_template_upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_config(request)
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in {".md", ".txt", ".docx"}:
         raise HTTPException(400, "请上传 .md、.txt 或 .docx 范例。")
@@ -1688,7 +1823,7 @@ async def chat_template_upload(request: Request, file: UploadFile = File(...)) -
 
 @app.delete("/api/chat/template")
 def chat_template_delete(request: Request) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_config(request)
     chat_template_file().unlink(missing_ok=True)
     return _ok({"deleted": True})
 
@@ -1710,13 +1845,13 @@ def _agent_upload_name(file: UploadFile) -> str:
 
 @app.get("/api/agent/corrections")
 def agent_corrections_list(request: Request) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_access(request)
     return _ok({"items": agent_svc.list_corrections()})
 
 
 @app.post("/api/agent/corrections")
 async def agent_corrections_upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_config(request)
     name = _agent_upload_name(file)
     raw = await file.read(_MAX_AGENT_UPLOAD + 1)
     if len(raw) > _MAX_AGENT_UPLOAD:
@@ -1736,7 +1871,7 @@ async def agent_corrections_upload(request: Request, file: UploadFile = File(...
 
 @app.post("/api/agent/corrections/{corr_id}/toggle")
 def agent_corrections_toggle(request: Request, corr_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_config(request)
     enabled = bool(body.get("enabled", True))
     try:
         item = agent_svc.toggle_correction(corr_id, enabled)
@@ -1747,20 +1882,20 @@ def agent_corrections_toggle(request: Request, corr_id: str, body: dict[str, Any
 
 @app.delete("/api/agent/corrections/{corr_id}")
 def agent_corrections_delete(request: Request, corr_id: str) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_config(request)
     agent_svc.delete_correction(corr_id)
     return _ok({"deleted": True, "id": corr_id})
 
 
 @app.get("/api/agent/templates")
 def agent_templates_list(request: Request) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_access(request)
     return _ok({"items": agent_svc.list_templates()})
 
 
 @app.post("/api/agent/templates")
 async def agent_templates_upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_config(request)
     name = _agent_upload_name(file)
     raw = await file.read(_MAX_AGENT_UPLOAD + 1)
     if len(raw) > _MAX_AGENT_UPLOAD:
@@ -1780,7 +1915,7 @@ async def agent_templates_upload(request: Request, file: UploadFile = File(...))
 
 @app.delete("/api/agent/templates/{tpl_id}")
 def agent_templates_delete(request: Request, tpl_id: str) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_config(request)
     agent_svc.delete_template(tpl_id)
     return _ok({"deleted": True, "id": tpl_id})
 
@@ -1788,7 +1923,9 @@ def agent_templates_delete(request: Request, tpl_id: str) -> dict[str, Any]:
 @app.get("/api/agent/corrections/log")
 def agent_corrections_log(request: Request, limit: int = Query(200, ge=1, le=2000)) -> dict[str, Any]:
     """Return the audit trail of the corrections that were applied."""
-    _require_chat_console(request)
+    # The audit trail can include model values from local conversations, so it
+    # stays on the computer that runs the Studio service.
+    _require_agent_config(request)
     path = agent_svc.agent_root() / "logs" / "corrections.log"
     if not path.is_file():
         return _ok({"exists": False, "text": ""})
@@ -1800,9 +1937,19 @@ def agent_corrections_log(request: Request, limit: int = Query(200, ge=1, le=200
     return _ok({"exists": True, "text": "\n".join(lines[-limit:])})
 
 
+@app.get("/api/agent/reports")
+def agent_reports_list(request: Request, limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
+    _require_agent_access(request)
+    try:
+        return _ok({"items": agent_reports.list_reports(limit=limit)})
+    except Exception:
+        logging.getLogger(__name__).error("Failed to list agent reports")
+        raise HTTPException(500, "操作失败，请查看本机诊断信息。")
+
+
 @app.get("/api/agent/reports/{report_id}")
 def agent_report_get(request: Request, report_id: str) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_access(request)
     try:
         report = agent_reports.load_report(report_id)
     except FileNotFoundError as exc:
@@ -1814,7 +1961,7 @@ def agent_report_get(request: Request, report_id: str) -> dict[str, Any]:
 
 @app.get("/api/agent/reports/{report_id}/evidence/{evidence_id}")
 def agent_report_evidence_get(request: Request, report_id: str, evidence_id: str) -> dict[str, Any]:
-    _require_chat_console(request)
+    _require_agent_access(request)
     try:
         record = agent_reports.load_evidence(report_id, evidence_id)
     except FileNotFoundError as exc:
@@ -1825,8 +1972,8 @@ def agent_report_evidence_get(request: Request, report_id: str, evidence_id: str
 
 
 @app.post("/api/agent/export")
-def agent_export(request: Request, body: Any = Body(...)) -> FileResponse:
-    _require_chat_console(request)
+def agent_export(request: Request, body: Any = Body(...)) -> Response:
+    _require_agent_access(request)
     if not isinstance(body, dict):
         raise HTTPException(400, "导出请求格式无效。")
     extra_keys = set(body) - {"report_id", "format", "template_id"}
@@ -1847,11 +1994,18 @@ def agent_export(request: Request, body: Any = Body(...)) -> FileResponse:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    saved_path = export_svc.save_export(content, filename)
-    return FileResponse(
-        path=str(saved_path),
+    extension = Path(filename).suffix.lstrip(".") or "bin"
+    unicode_name = f"GCAM-智能体报告-{report_id.strip()}.{extension}"
+    disposition = (
+        f'attachment; filename="{filename}"; '
+        f"filename*=UTF-8''{quote(unicode_name, safe='')}"
+    )
+    # Generate the download in memory: shared LAN clients must not create files
+    # or an exports directory on the model host.
+    return Response(
+        content=content,
         media_type=media_type,
-        filename=filename,
+        headers={"Content-Disposition": disposition, "Cache-Control": "no-store"},
     )
 
 

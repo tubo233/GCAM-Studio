@@ -588,9 +588,9 @@ def test_real_http_exports_xlsx_docx_csv_with_appendix_and_template_immutability
         assert "SSP3RCP45" in flat_app
         assert "failed" in flat_app
 
-    # Exports were persisted on disk under data/agent/exports
-    export_files = list((data / "agent" / "exports").glob(f"*GCAM-report-{report_id}.*"))
-    assert len(export_files) == 3
+    # Downloads are generated in memory; a report export must not write files
+    # under the exports directory on the model host.
+    assert not list((data / "agent" / "exports").glob(f"*GCAM-report-{report_id}.*"))
 
 
 def test_excel_template_shell_fills_verified_values_and_blocks_formula_injection(studio):

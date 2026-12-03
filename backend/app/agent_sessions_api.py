@@ -1,18 +1,19 @@
 """HTTP routes for persistent AI agent chat sessions (B1).
 
-The console guard is injected by ``api.py`` so this module keeps the existing
-``_require_chat_console`` dependency in B1; the LAN switch belongs to B8.
+The guard is injected by ``api.py`` so this module stays independent of the
+access policy. B8 passes ``_require_agent_access``: local users and explicitly
+scoped private/LAN colleagues share the same session store.
 """
 from __future__ import annotations
 
 import inspect
-import json
 import logging
 from typing import Any, Callable
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from .json_body import INVALID_UTF8_JSON_DETAIL, InvalidUtf8Json, decode_json_bytes
 from .services import agent_sessions, jobs
 from .services.agent_sessions import AgentSessionsError
 
@@ -72,7 +73,9 @@ async def _read_json_object(request: Request) -> dict[str, Any]:
     if not raw or not raw.strip():
         raise AgentSessionsError(400, "invalid_input", "请求参数无效，请检查后重试。")
     try:
-        body = json.loads(bytes(raw).decode("utf-8"))
+        body = decode_json_bytes(bytes(raw))
+    except InvalidUtf8Json as exc:
+        raise AgentSessionsError(400, "invalid_input", INVALID_UTF8_JSON_DETAIL) from exc
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise AgentSessionsError(400, "invalid_input", "请求参数无效，请检查后重试。") from exc
     if not isinstance(body, dict):

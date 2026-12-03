@@ -403,6 +403,70 @@ Wireless LAN adapter Wi-Fi:
     assert {"192.168.10.1", "114.114.114.114", "fe80::1"}.issubset(excluded)
 
 
+@pytest.mark.parametrize("discovery", ["adapter", "ipconfig", "fallback"])
+def test_owned_ipv4_link_local_host_enables_agent_without_configuration(monkeypatch, discovery):
+    from backend.app import main
+
+    owned = "169.254.8.20"
+    other = "169.254.8.21"
+    ordinary = "192.168.1.20"
+    route_owned = "169.254.9.20"
+    route_sources = (ordinary, route_owned) if discovery == "fallback" else (ordinary,)
+    monkeypatch.setattr(hostnet, "_route_ipv4_candidates", lambda: iter(route_sources))
+    monkeypatch.setattr(api, "tool_checks", lambda: {})
+    if discovery == "adapter":
+        monkeypatch.setattr(hostnet, "_discover_adapters", lambda: [
+            _adapter(v4=(ordinary, owned), gw4=(other,)),
+        ])
+    elif discovery == "ipconfig":
+        sample = """Ethernet adapter Ethernet:
+   Description . . . . . . . . . . . : Realtek PCIe GbE Family Controller
+   Physical Address. . . . . . . . . : AA-BB-CC-DD-EE-01
+   IPv4 Address. . . . . . . . . . . : 192.168.1.20(Preferred)
+   Autoconfiguration IPv4 Address. . : 169.254.8.20(Preferred)
+   Default Gateway . . . . . . . . . : 169.254.8.21
+"""
+        monkeypatch.setattr(hostnet, "_discover_adapters", lambda: hostnet._parse_ipconfig(sample))
+    else:
+        monkeypatch.setattr(hostnet, "_discover_adapters", lambda: None)
+        monkeypatch.setattr(hostnet.socket, "gethostname", lambda: "studio-fixture")
+        monkeypatch.setattr(hostnet.socket, "getaddrinfo", lambda host, port: [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", (owned, 0)),
+        ])
+    hostnet.clear_network_cache()
+    hostnet.record_runtime_bind(
+        requested_host="0.0.0.0",
+        requested_port=8765,
+        sockets=[_FakeSock(socket.AF_INET, ("0.0.0.0", 8765))],
+    )
+
+    def check_host(host, peer, allowed, **overrides):
+        base = f"http://{host}:8765"
+        client = TestClient(main.app, base_url=base, client=(peer, 51234))
+        headers = {"Origin": base, "Sec-Fetch-Site": "same-origin", **overrides}
+        health = client.get("/api/health", headers=headers)
+        assert health.status_code == 200
+        data = health.json()["data"]
+        assert data["can_use_agent"] is allowed
+        assert data["can_configure_agent"] is False
+        assert data["can_edit_settings"] is False
+        assert data["network"]["local_ipv4"] == [ordinary]
+        assert data["network"]["lan_urls"] == [f"http://{ordinary}:8765"]
+        assert client.get("/api/agent/sessions", headers=headers).status_code == (200 if allowed else 403)
+        return client, headers
+
+    check_host(owned, "10.20.30.40", True)
+    client, headers = check_host(owned, owned, True)
+    assert client.put("/api/settings", headers=headers, json={}).status_code == 403
+    assert client.put("/api/chat/key", headers=headers, json={}).status_code == 403
+    assert client.get("/api/diagnostics/export", headers=headers).status_code == 403
+    check_host(other, owned, False)
+    check_host(owned, other, False, Origin=f"http://{other}:8765")
+    check_host(owned, other, False, **{"Sec-Fetch-Site": "cross-site"})
+    if discovery == "fallback":
+        check_host(route_owned, other, True)
+
+
 def test_forwarded_headers_and_nic_display_do_not_bypass_local_or_chat_permissions(monkeypatch):
     monkeypatch.setattr(hostnet, "_discover_adapters", lambda: [
         _adapter(v4=("192.168.1.20",), gw4=("192.168.1.1",), dns=("8.8.8.8",)),
@@ -431,8 +495,12 @@ def test_forwarded_headers_and_nic_display_do_not_bypass_local_or_chat_permissio
     assert remote.get("/api/chat/status", headers=spoof_headers).status_code == 403
 
     host_via_lan = _local_client(base_url="http://192.168.1.20:8765", peer="192.168.1.20")
-    assert host_via_lan.post("/api/chat/models", json={}).status_code == 403
-    assert host_via_lan.post("/api/chat/test", json={}).status_code == 403
+    # A local user opening the Studio through one of this host's LAN addresses
+    # keeps the local configuration permission.
+    models_via_lan = host_via_lan.post("/api/chat/models", json={})
+    assert models_via_lan.status_code == 400
+    assert models_via_lan.json()["code"] == "llm_config"
+    assert host_via_lan.post("/api/chat/test", json={}).status_code == 200
 
     local_bad_origin = _local_client(base_url="http://localhost:8765", peer="127.0.0.1")
     for bad_headers in (
@@ -471,9 +539,9 @@ def test_chat_models_works_without_selected_model_and_normalizes_trailing_slash(
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw))
 
     for base_url, origin in (
-        ("http://127.0.0.1:8765", "http://127.0.0.1:5173"),
-        ("http://localhost:8765", "http://localhost:5173"),
-        ("http://[::1]:8765", "http://[::1]:5173"),
+        ("http://127.0.0.1:8765", "http://127.0.0.1:8765"),
+        ("http://localhost:8765", "http://localhost:8765"),
+        ("http://[::1]:8765", "http://[::1]:8765"),
     ):
         resp = _local_client(base_url=base_url).post("/api/chat/models", json={}, headers={"Origin": origin})
         assert resp.status_code == 200
