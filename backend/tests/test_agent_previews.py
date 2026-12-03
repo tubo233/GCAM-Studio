@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import api, config, db
-from backend.app.services import agent_assets, agent_previews, chat, gcam_run, queries
+from backend.app.services import agent_assets, agent_metrics, agent_previews, chat, gcam_run, queries
 
 SERVER_LAN = "192.168.1.20"
 LOCAL_IPS = {"127.0.0.1", "::1", SERVER_LAN}
@@ -90,6 +90,82 @@ def _seed_run(
 
 def _add_correction(csv_text: str, *, name: str = "corr") -> dict:
     return agent_assets.add_correction(name, f"{name}.csv", csv_text.encode("utf-8"))
+
+
+def _query_xml(title: str = "CO2 emissions", region: str = "AH") -> str:
+    return (
+        '<?xml version="1.0"?><queries><aQuery>'
+        f'<region name="{region}"/><query title="{title}"/>'
+        "</aQuery></queries>"
+    )
+
+
+def _archive_csv(
+    *,
+    metric: str = "CO2 emissions",
+    region: str = "AH",
+    sector: str | None = None,
+    unit: str = "MtC",
+    year: int = 2021,
+    value: float = 10.0,
+    scenario: str = "SSP3",
+) -> str:
+    header = ["scenario", "region"] + (["sector"] if sector is not None else []) + ["Units", str(year)]
+    row = [scenario, region] + ([sector] if sector is not None else []) + [unit, value]
+    return f"{metric}\n{','.join(header)}\n{','.join(str(item) for item in row)}\n"
+
+
+def _seed_archive_run(data: Path, archives: list[dict], *, run_id: str = "run-arch") -> dict:
+    """Seed one run whose result CSVs live in per-query folders like real archives."""
+    profile_id = "prof-1"
+    run_dir = data / "profiles" / profile_id / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    db_dir = run_dir / "database_basexdb"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    (db_dir / "tbl.basex").touch()
+    manifest = {
+        "run_id": run_id,
+        "profile_id": profile_id,
+        "scenario_name": "SSP3",
+        "status": "success",
+        "run_dir": str(run_dir),
+        "db": str(db_dir),
+        "find_path": False,
+        "inputs": {"find_path": False},
+        "created_at": "2026-01-01T00:00:00+00:00",
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with db.connect() as conn:
+        for entry in archives:
+            result_id = entry["result_id"]
+            folder = run_dir / "results" / entry.get("folder", result_id)
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / "results.csv"
+            path.write_text(entry.get("csv") or _archive_csv(), encoding="utf-8")
+            if entry.get("query_xml") is not None:
+                (folder / "selected_queries.xml").write_text(
+                    entry["query_xml"], encoding="utf-8",
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO results"
+                "(id, run_id, query_set_id, name, path, rows, created_at, meta) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    result_id, run_id, entry.get("query_set_id", ""),
+                    entry.get("name") or result_id, str(path), 1,
+                    entry.get("created_at", "2026-01-01T00:00:00+00:00"),
+                    "{}",
+                ),
+            )
+    return manifest
+
+
+def _apply_archived_result(result_id: str):
+    row = db.get_row("SELECT * FROM results WHERE id = ?", (result_id,))
+    assert row is not None
+    cells = queries.result_cells(queries.parse_result_csv(Path(row["path"])))
+    cells = [{**cell, "result_id": result_id, "run_id": row["run_id"]} for cell in cells]
+    return agent_assets.apply_corrections_long(cells)
 
 
 def _preview(client: TestClient, correction_id: str, run_id: str):
@@ -595,6 +671,283 @@ def test_preview_parse_cache_is_bounded(studio, local, monkeypatch):
     assert len(agent_previews._PARSE_CACHE) == 2
 
 
+# --------------------------------------------------------------------------- archived query dedupe
+def test_same_query_archives_fold_to_the_newest_in_preview_and_agent(studio, local):
+    xml = _query_xml()
+    _seed_archive_run(studio, [
+        {
+            "result_id": "res-old", "name": "同查询旧档", "folder": "query-old",
+            "created_at": "2026-01-01T00:00:00+00:00", "query_xml": xml,
+            "csv": _archive_csv(sector="Power", value=10.0),
+        },
+        {
+            "result_id": "res-new", "name": "同查询新档", "folder": "query-new",
+            "created_at": "2026-02-01T00:00:00+00:00", "query_xml": xml,
+            "csv": _archive_csv(sector="Power", value=20.0),
+        },
+    ])
+    correction = _add_correction(
+        "metric,region,sector,year,value,unit\n"
+        "CO2 emissions,AH,Power,2021,15,MtC\n"
+    )
+
+    row = _preview(local, correction["id"], "run-arch").json()["data"]["rows"][0]
+    assert row["matched"] is True
+    assert row["model"] == 20.0
+    assert row["actual"] == 15.0
+    assert row["source_result_id"] == "res-new"
+    assert row["source_file"] == "results/query-new/results.csv"
+    assert row["source_query_id"].startswith("query:")
+
+    # The live agent calculation uses the same authoritative archive value.
+    calc = agent_metrics.calculate_metric({
+        "result_id": "res-old",
+        "section": "CO2 emissions",
+        "operation": "value",
+        "year": 2021,
+        "filters": {"region": "AH", "sector": "Power", "scenario": "SSP3"},
+        "_basis": "corrected",
+        "basis": "corrected",
+    })
+    assert calc["ok"] is True, calc
+    assert calc["original_value"] == 20.0
+    assert calc["corrected_value"] == 15.0
+    hit, = calc["correction_hits"]
+    assert hit["original_value"] == 20.0
+    assert hit["corrected_value"] == 15.0
+    assert hit["archive_result_id"] == "res-new"
+    assert hit["archive_file"] == "results/query-new/results.csv"
+
+    patched, hits = _apply_archived_result("res-old")
+    assert patched[0]["value"] == 15.0
+    assert patched[0]["original_value"] == 20.0
+    assert hits[0].archive_result_id == "res-new"
+
+
+@pytest.mark.parametrize(("axis", "other_level", "member"), [
+    ("region", "province", "四川"),
+    ("sector", "subsector", "Power"),
+])
+@pytest.mark.parametrize("same_query", [True, False])
+def test_preview_distinguishes_levels_even_at_equal_values(studio, local, axis, other_level, member, same_query):
+    _seed_archive_run(studio, [
+        {
+            "result_id": rid, "folder": rid, "created_at": created,
+            "query_xml": _query_xml(title="same query" if same_query else rid),
+            "csv": f"CO2 emissions\nscenario,{level},Units,2021\nSSP3,{member},MtC,10\n",
+        }
+        for rid, level, created in [
+            ("res-old", axis, "2026-01-01T00:00:00+00:00"),
+            ("res-new", other_level, "2026-02-01T00:00:00+00:00"),
+        ]
+    ])
+    correction = _add_correction(
+        f"metric,{axis},{axis}_level,year,value,unit\n"
+        f"CO2 emissions,{member},,2021,15,MtC\n"
+        f"CO2 emissions,{member},{axis},2021,15,MtC\n"
+        f"CO2 emissions,{member},{other_level},2021,16,MtC\n"
+    )
+    ambiguous, old, new = _preview(local, correction["id"], "run-arch").json()["data"]["rows"]
+    assert ambiguous["matched"] is False
+    assert ambiguous["reason"] == f"{axis}_level_ambiguous"
+    assert ambiguous["model"] is None and ambiguous["source_result_id"] is None
+    assert old["matched"] is True and old["model"] == 10
+    assert new["matched"] is True and new["model"] == 10
+    assert (old[f"{axis}_level"], old["source_result_id"]) == (axis, "res-old")
+    assert (new[f"{axis}_level"], new["source_result_id"]) == (other_level, "res-new")
+
+
+@pytest.mark.parametrize(("axis", "other_level", "member"), [
+    ("region", "province", "四川"),
+    ("sector", "subsector", "Power"),
+])
+@pytest.mark.parametrize(("wanted_cell", "reason"), [
+    (None, "level_mismatch"),
+    ("MtC,", "missing_data"),
+    ("MWh,12", "unit_mismatch"),
+])
+def test_preview_reports_why_same_name_has_no_match(studio, local, axis, other_level, member, wanted_cell, reason):
+    results = [("res-other-level", f"CO2 emissions\nscenario,{other_level},Units,2020\nSSP3,{member},MtC,10\n")]
+    if wanted_cell is not None:
+        results.append(("res-wanted-level", f"CO2 emissions\nscenario,{axis},Units,2020\nSSP3,{member},{wanted_cell}\n"))
+    _seed_run(studio, results=results)
+    correction = _add_correction(
+        f"metric,{axis},{axis}_level,year,value,unit\n"
+        f"CO2 emissions,{member},{axis},2020,15,MtC\n"
+        f"CO2 emissions,{member},,2020,16,MtC\n"
+    )
+    explicit, generic = _preview(local, correction["id"], "run-1").json()["data"]["rows"]
+    assert explicit["matched"] is False
+    assert explicit["reason"] == (f"{axis}_{reason}" if reason == "level_mismatch" else reason)
+    assert explicit["model"] is None and explicit["source_result_id"] is None
+    assert generic["matched"] is True and generic["model"] == 10
+    assert generic[f"{axis}_level"] == other_level
+
+
+def test_distinct_queries_with_equal_values_count_as_one_place(studio, local):
+    _seed_archive_run(studio, [
+        {
+            "result_id": "res-a", "name": "档案甲", "folder": "query-a",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "query_xml": _query_xml(title="query-a", region="AH"),
+            "csv": _archive_csv(region="AH", value=10.0),
+        },
+        {
+            "result_id": "res-b", "name": "档案乙", "folder": "query-b",
+            "created_at": "2026-02-01T00:00:00+00:00",
+            "query_xml": _query_xml(title="query-b", region="AH"),
+            "csv": _archive_csv(region="AH", value=10.0),
+        },
+    ])
+    correction = _add_correction("metric,region,year,value,unit\nCO2 emissions,AH,2021,15,MtC\n")
+
+    row = _preview(local, correction["id"], "run-arch").json()["data"]["rows"][0]
+    assert row["matched"] is True
+    assert row["model"] == 10.0
+    assert row["source_result_id"] == "res-b"
+
+    patched, hits = _apply_archived_result("res-a")
+    assert len(hits) == 1
+    assert hits[0].original == 10.0 and hits[0].corrected_value == 15.0
+    assert hits[0].archive_result_id == "res-b"
+
+
+def test_distinct_queries_with_different_values_are_multiple_results(studio, local):
+    _seed_archive_run(studio, [
+        {
+            "result_id": "res-a", "folder": "query-a",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "query_xml": _query_xml(title="query-a"),
+            "csv": _archive_csv(value=10.0),
+        },
+        {
+            "result_id": "res-b", "folder": "query-b",
+            "created_at": "2026-02-01T00:00:00+00:00",
+            "query_xml": _query_xml(title="query-b"),
+            "csv": _archive_csv(value=11.0),
+        },
+    ])
+    correction = _add_correction("metric,region,year,value,unit\nCO2 emissions,AH,2021,15,MtC\n")
+
+    row = _preview(local, correction["id"], "run-arch").json()["data"]["rows"][0]
+    assert row["matched"] is False
+    assert row["reason"] == "multiple_results"
+    assert row["model"] is None and row["diff_pct"] is None
+
+    patched, hits = _apply_archived_result("res-a")
+    assert hits == []
+    assert patched[0]["value"] == 10.0
+
+
+def test_archive_names_do_not_decide_query_identity(studio, local):
+    xml = _query_xml()
+    _seed_archive_run(studio, [
+        {
+            "result_id": "res-old", "name": "名字看起来更新", "folder": "query-old",
+            "created_at": "2026-01-01T00:00:00+00:00", "query_xml": xml,
+            "csv": _archive_csv(value=10.0),
+        },
+        {
+            "result_id": "res-new", "name": "名字看起来更旧", "folder": "query-new",
+            "created_at": "2026-03-01T00:00:00+00:00", "query_xml": xml,
+            "csv": _archive_csv(value=20.0),
+        },
+    ])
+    correction = _add_correction("metric,region,year,value,unit\nCO2 emissions,AH,2021,15,MtC\n")
+
+    row = _preview(local, correction["id"], "run-arch").json()["data"]["rows"][0]
+    assert row["matched"] is True
+    assert row["model"] == 20.0
+    assert row["source_result_id"] == "res-new"
+
+
+def test_query_set_id_is_a_stable_identity_even_without_query_file(studio, local):
+    _seed_archive_run(studio, [
+        {
+            "result_id": "res-old", "folder": "query-old", "query_set_id": "qs-1",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "csv": _archive_csv(value=10.0),
+        },
+        {
+            "result_id": "res-new", "folder": "query-new", "query_set_id": "qs-1",
+            "created_at": "2026-02-01T00:00:00+00:00",
+            "csv": _archive_csv(value=20.0),
+        },
+    ])
+    correction = _add_correction("metric,region,year,value,unit\nCO2 emissions,AH,2021,15,MtC\n")
+
+    row = _preview(local, correction["id"], "run-arch").json()["data"]["rows"][0]
+    assert row["matched"] is True
+    assert row["model"] == 20.0
+    assert row["source_result_id"] == "res-new"
+    assert row["source_query_id"] == "query_set:qs-1"
+
+
+def test_multi_section_query_keeps_explicit_sections_separate(studio, local):
+    csv_text = (
+        "CO2 emissions\n"
+        "scenario,region,sector,Units,2021\n"
+        "SSP3,AH,Power,MtC,10\n"
+        "PM2.5\n"
+        "scenario,region,sector,Units,2021\n"
+        "SSP3,AH,Power,MtC,20\n"
+    )
+    _seed_archive_run(studio, [{
+        "result_id": "res-multi", "folder": "query-multi",
+        "query_xml": _query_xml(), "csv": csv_text,
+    }])
+    correction = _add_correction(
+        "metric,region,sector,year,value,unit\n"
+        "CO2 emissions,AH,Power,2021,15,MtC\n"
+        "PM2.5,AH,Power,2021,25,MtC\n"
+    )
+
+    data = _preview(local, correction["id"], "run-arch").json()["data"]
+    assert data["matched"] == 2
+    assert [(row["metric"], row["model"]) for row in data["rows"]] == [
+        ("CO2 emissions", 10.0),
+        ("PM2.5", 20.0),
+    ]
+
+
+@pytest.mark.parametrize(("correction_region", "correction_sector", "correction_unit", "expected"), [
+    pytest.param("AH", "Power", "MtC", None, id="positive"),
+    pytest.param("AH", "Power", "EJ", "unit_mismatch", id="same-region-wrong-unit"),
+    pytest.param("AH", "Industry", "MtC", "sector_mismatch", id="sector-error"),
+    pytest.param("SC", "Power", "MtC", "region_mismatch", id="region-error"),
+])
+def test_region_and_sector_are_settled_before_unit(
+    studio, local, correction_region, correction_sector, correction_unit, expected,
+):
+    # BJ has the correction's unit and year but is an interfering region.
+    _seed_archive_run(studio, [
+        {
+            "result_id": "res-ah", "folder": "query-ah",
+            "query_xml": _query_xml(region="AH"),
+            "csv": _archive_csv(region="AH", sector="Power", unit="MtC", value=10.0),
+        },
+        {
+            "result_id": "res-bj", "folder": "query-bj",
+            "query_xml": _query_xml(region="BJ"),
+            "csv": _archive_csv(region="BJ", sector="Power", unit="EJ", value=5.0),
+        },
+    ])
+    correction = _add_correction(
+        "metric,region,sector,year,value,unit\n"
+        f"CO2 emissions,{correction_region},{correction_sector},2021,15,{correction_unit}\n"
+    )
+
+    row = _preview(local, correction["id"], "run-arch").json()["data"]["rows"][0]
+    if expected is None:
+        assert row["matched"] is True
+        assert row["model"] == 10.0
+        assert row["reason"] is None
+    else:
+        assert row["matched"] is False
+        assert row["model"] is None
+        assert row["reason"] == expected
+
+
 # --------------------------------------------------------------------------- errors
 def test_preview_errors_are_explicit(studio, local):
     correction = _add_correction("metric,region,year,value,unit\nCO2 emissions,四川,2020,60,MtC\n")
@@ -618,7 +971,7 @@ def test_preview_errors_are_explicit(studio, local):
     _seed_run(studio, run_id="run-empty", results=[])
     empty = _preview(local, correction["id"], "run-empty")
     assert empty.status_code == 400
-    assert empty.json()["code"] == "results_unavailable"
+    assert empty.json()["code"] == "no_archived_results"
 
     _seed_run(studio, run_id="run-running", status="running")
     running = _preview(local, correction["id"], "run-running")
@@ -658,6 +1011,62 @@ def test_preview_wrong_method_is_405(studio, local):
         params={"run_id": "run-1"},
     )
     assert response.status_code == 405
+
+
+def test_preview_uses_the_runs_own_basex_not_the_shared_archive_index(studio, local):
+    correction = _add_correction("metric,region,year,value,unit\nCO2 emissions,四川,2020,60,MtC\n")
+
+    # Externally stopped run: an empty BaseX directory, no *.basex files, and
+    # no archived query rows.
+    _seed_run(studio, run_id="run-no-basex", status="cancelled", create_db=False, results=[])
+    (studio / "profiles" / "prof-1" / "runs" / "run-no-basex" / "database_basexdb").mkdir(
+        parents=True, exist_ok=True,
+    )
+
+    # A run that really produced BaseX, but never archived a query.
+    _seed_run(studio, run_id="run-basex-empty", results=[])
+
+    # Stale archive registrations whose BaseX database has vanished.
+    _seed_run(studio, run_id="run-stale-archive", results=[
+        ("res-stale", "CO2 emissions\nscenario,region,Units,2020\nSSP3,四川,MtC,50\n"),
+    ])
+    stale_db = studio / "profiles" / "prof-1" / "runs" / "run-stale-archive" / "database_basexdb"
+    for basex_file in stale_db.glob("*.basex"):
+        basex_file.unlink()
+
+    no_basex = _preview(local, correction["id"], "run-no-basex")
+    assert no_basex.status_code == 400
+    assert no_basex.json()["code"] == "run_results_missing"
+    assert no_basex.json()["detail"] == "结果库不存在。"
+
+    no_query = _preview(local, correction["id"], "run-basex-empty")
+    assert no_query.status_code == 400
+    assert no_query.json()["code"] == "no_archived_results"
+
+    stale = _preview(local, correction["id"], "run-stale-archive")
+    assert stale.status_code == 400
+    assert stale.json()["code"] == "run_results_missing"
+
+    # The shared SQLite archive index is not evidence about this run's BaseX.
+    db.db_path().unlink()
+    missing_index = _preview(local, correction["id"], "run-basex-empty")
+    assert missing_index.status_code == 400
+    assert missing_index.json()["code"] == "no_archived_results"
+
+
+def test_unreadable_archive_is_not_reported_as_never_queried(studio, local):
+    _seed_run(studio, results=[
+        ("res-1", "CO2 emissions\nscenario,region,Units,2020\nSSP3,四川,MtC,50\n"),
+        ("res-2", "CO2 emissions\nscenario,region,Units,2020\nSSP3,四川,MtC,60\n"),
+    ])
+    (studio / "profiles" / "prof-1" / "runs" / "run-1" / "results" / "res-2.csv").unlink()
+    correction = _add_correction("metric,region,year,value,unit\nCO2 emissions,四川,2020,55,MtC\n")
+
+    response = _preview(local, correction["id"], "run-1")
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["matched"] == 1
+    assert any(issue["code"] == "result_unavailable" for issue in data["issues"])
 
 
 # --------------------------------------------------------------------------- B8 guard

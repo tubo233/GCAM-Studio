@@ -23,16 +23,18 @@ from __future__ import annotations
 
 import math
 import threading
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any
 
-from ..db import db_path, list_rows
 from . import agent_assets, gcam_run, queries
+from .agent_assets import ArchiveGrain, AxisLevels, CorrectionIdentity
 
 MAX_PREVIEW_ROWS = 2000
 _CACHE_LIMIT = 8
 _CACHE_MAX_ROWS = 200_000
+
+ArchiveCandidate = tuple[ArchiveGrain, dict[str, Any] | None, str | None]
 
 # Stable precedence when several archived cells fail for different reasons.
 _REASON_PRIORITY = (
@@ -87,51 +89,35 @@ def _parse_result(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _load_scope(run_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _load_run(run_id: str) -> dict[str, Any]:
     try:
-        run = gcam_run.find_run(run_id)
+        return gcam_run.find_run(run_id)
     except FileNotFoundError as exc:
         raise PreviewError("run_not_found", "运行记录不存在。") from exc
-    scope = agent_assets.run_scope(run)
-    if not gcam_run.results_usable(run) or not scope["allowed_uses"]:
-        raise PreviewError("results_unavailable", "该运行没有可用于诊断的模型结果。")
-    return run, scope
 
 
-def _archived_cells(run: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Read registered result CSVs for one run without any side effects."""
-    if not db_path().is_file():
-        raise PreviewError("results_unavailable", "该运行没有已归档的查询结果。")
-    rows = list_rows(
-        "SELECT * FROM results WHERE run_id = ? ORDER BY created_at, id",
-        (str(run.get("run_id") or ""),),
-    )
+def _require_run_result_library(run: dict[str, Any], rows: list[dict[str, Any]] | None) -> None:
+    """Settle the requested run's own BaseX evidence before archive rows.
+
+    The shared Studio SQLite index only records exports; its absence says
+    nothing about this run's result database, and stale index rows must not
+    turn a vanished BaseX database into "never queried".
+    """
+    if not agent_assets.has_results_database(run):
+        raise PreviewError("run_results_missing", "结果库不存在。")
     if not rows:
-        raise PreviewError("results_unavailable", "该运行没有已归档的查询结果。")
+        raise PreviewError("no_archived_results", "该运行没有已归档的查询结果。")
 
-    cells: list[dict[str, Any]] = []
-    issues: list[dict[str, Any]] = []
-    usable = 0
-    for row in rows:
-        result_id = str(row.get("id") or "")
-        try:
-            path = agent_assets.result_file(row, run)
-            records = _parse_result(path)
-            prepared = [
-                {**cell, "result_id": result_id}
-                for cell in queries.result_cells(records)
-            ]
-            if not prepared:
-                raise ValueError("result file has no usable cells")
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-            issues.append({
-                "result_id": result_id,
-                "code": "result_unavailable",
-                "detail": "结果文件缺失或无法解析。",
-            })
-            continue
-        usable += 1
-        cells.extend(prepared)
+
+def _archived_cells(
+    run: dict[str, Any], rows: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read registered result CSVs for one run without any side effects."""
+    if rows is None:
+        rows = agent_assets.result_rows_for_run(str(run.get("run_id") or ""))
+        _require_run_result_library(run, rows)
+
+    cells, issues, usable = agent_assets.load_run_archive_cells(run, rows=rows)
     if usable == 0:
         raise PreviewError("results_unavailable", "该运行没有可读取的已归档结果。")
     return cells, issues
@@ -148,47 +134,80 @@ def _empty_row(raw: dict[str, Any], year: int | None, actual: float | None) -> d
         "diff_pct": None,
         "matched": False,
         "reason": None,
+        "source_result_id": None,
+        "source_result_name": None,
+        "source_file": None,
+        "source_created_at": None,
+        "source_query_id": None,
     }
 
 
 def _skip_reason(
     entries: list[tuple[dict[str, Any] | None, str | None]],
-    identity: tuple[str, str, str, str, int],
+    identity: CorrectionIdentity,
+    levels: AxisLevels,
 ) -> str:
-    """Explain why no archived cell can accept this correction's exact grain."""
+    """Explain why no archived cell can accept this correction's exact grain.
+
+    Region and sector are settled before unit: a cell in another region or
+    sector never explains a unit mismatch for this grain, and a same-region
+    same-sector cell with a different unit always does.
+    """
     _, unit, region_norm, sector_norm, _ = identity
-    seen: set[str] = set()
-    for scope, reason in entries:
-        if scope is None:
-            if reason == "unsupported_dimension":
-                seen.add("unsupported_dimension")
-            elif reason == "region_ambiguous":
-                seen.add("region_level_mismatch")
-            elif reason == "sector_ambiguous":
-                seen.add("sector_level_mismatch")
-            continue
-        if scope["region_norm"] != region_norm:
-            seen.add("region_mismatch")
-        elif scope["sector_norm"] != sector_norm:
-            seen.add("sector_mismatch")
-        elif reason == "ambiguous_unit":
-            # The parser's preferred unit cannot settle a conflict on this grain.
-            seen.add("ambiguous_unit")
-        elif scope["unit"] != unit:
-            seen.add("missing_unit" if not scope["unit"] else "unit_mismatch")
-        elif reason == "missing_data":
-            seen.add("missing_data")
-    if not seen:
+    same_scope = [
+        (scope, reason)
+        for scope, reason in entries
+        if scope is not None
+        and scope["region_norm"] == region_norm
+        and scope["sector_norm"] == sector_norm
+    ]
+    exact_level = [
+        (scope, reason) for scope, reason in same_scope
+        if agent_assets.levels_match(agent_assets.correction_levels(scope), levels)
+    ]
+    if same_scope and not exact_level:
+        if levels[0] and all(scope["region_level"] != levels[0] for scope, _ in same_scope):
+            return "region_level_mismatch"
+        return "sector_level_mismatch"
+    if exact_level:
+        seen: set[str] = set()
+        for scope, reason in exact_level:
+            if reason == "ambiguous_unit":
+                seen.add("ambiguous_unit")
+            elif reason == "missing_unit" or not scope["unit"]:
+                seen.add("missing_unit")
+            elif scope["unit"] != unit:
+                seen.add("unit_mismatch")
+            elif reason == "missing_data":
+                seen.add("missing_data")
+        if seen:
+            return next(code for code in _REASON_PRIORITY if code in seen)
         return "no_model_match"
-    return next(code for code in _REASON_PRIORITY if code in seen)
+
+    # No cell shares both axes; report the axis that is actually absent.
+    region_seen = any(scope is not None and scope["region_norm"] == region_norm for scope, _ in entries)
+    sector_seen = any(scope is not None and scope["sector_norm"] == sector_norm for scope, _ in entries)
+    if region_seen:
+        return "sector_mismatch"
+    scoped_reasons = {
+        {"region_ambiguous": "region_level_mismatch",
+         "sector_ambiguous": "sector_level_mismatch"}.get(reason, reason)
+        for scope, reason in entries if scope is None and reason is not None
+    }
+    if sector_seen:
+        return "region_mismatch"
+    for code in _REASON_PRIORITY:
+        if code in scoped_reasons:
+            return code
+    return "region_mismatch"
 
 
 def _compare_row(
     raw: dict[str, Any],
-    identity: tuple[str, str, str, str, int] | None,
+    identity: CorrectionIdentity | None,
     identity_count: int,
     cells_by_metric_year: dict[tuple[str, int], list[tuple[dict[str, Any] | None, str | None]]],
-    cells_by_key: dict[tuple[str, str, str, str, int], list[dict[str, Any]]],
+    by_identity: dict[CorrectionIdentity, list[ArchiveCandidate]],
     metrics_present: set[str],
 ) -> dict[str, Any]:
     year = agent_assets._to_year(raw.get("year"))
@@ -226,25 +245,41 @@ def _compare_row(
         out["reason"] = "ambiguous_correction"
         return out
 
-    # Only cells accepted by the shared predicate enter the exact-match index.
-    matches = cells_by_key.get(identity, [])
-    if not matches:
-        out["reason"] = _skip_reason(entries, identity)
+    # Keep levels through selection, then check scenario/query ambiguity within
+    # the remaining grain. Only finite, exact-unit cells are in this index.
+    levels = agent_assets.correction_levels(raw)
+    candidates = [
+        item for item in by_identity.get(identity, ())
+        if agent_assets.levels_match(item[0][2], levels)
+    ]
+    if not candidates:
+        out["reason"] = _skip_reason(entries, identity, levels)
         return out
-    if len({str(cell.get("result_id") or "") for cell in matches}) > 1:
-        out["reason"] = "multiple_results"
+    reason = agent_assets.level_ambiguity({key[2] for key, _, _ in candidates})
+    if reason is not None:
+        out["reason"] = reason
         return out
-    if len(matches) > 1:
-        out["reason"] = "ambiguous_match"
+    if len(candidates) > 1:
+        has_conflicting_queries = any(reason == "multiple_results" for _, _, reason in candidates)
+        out["reason"] = "multiple_results" if has_conflicting_queries else "ambiguous_match"
+        return out
+    key, cell, reason = candidates[0]
+    if cell is None:
+        out["reason"] = reason
         return out
 
-    cell = matches[0]
     model = agent_assets._finite_number(cell.get("value"))
     if model is None:
         out["reason"] = "missing_data"
         return out
     out["model"] = model
     out["matched"] = True
+    out["region_level"], out["sector_level"] = key[2]
+    out["source_result_id"] = str(cell.get("result_id") or "") or None
+    out["source_result_name"] = str(cell.get("name") or "") or None
+    out["source_file"] = str(cell.get("_archive_file") or "") or None
+    out["source_created_at"] = str(cell.get("archive_created_at") or "") or None
+    out["source_query_id"] = str(cell.get("_archive_query_id") or "") or None
     if model == 0:
         out["diff_pct"] = None
     else:
@@ -261,13 +296,21 @@ def preview_correction(correction_id: str, run_id: str) -> dict[str, Any]:
     payload = agent_assets.load_correction(correction_id)
     if payload is None:
         raise PreviewError("correction_not_found", "校正集不存在。")
-    run, scope = _load_scope(run_id)
+    run = _load_run(run_id)
 
-    cells, issues = _archived_cells(run)
+    # Physical archive state is settled before run usability: a missing result
+    # library is not the same thing as a run that never archived a query, and
+    # neither is the same thing as a run whose results are not usable.
+    rows = agent_assets.result_rows_for_run(str(run.get("run_id") or run_id))
+    _require_run_result_library(run, rows)
+    scope = agent_assets.run_scope(run)
+    if not gcam_run.results_usable(run) or not scope["allowed_uses"]:
+        raise PreviewError("results_unavailable", "该运行没有可用于诊断的模型结果。")
+
+    cells, issues = _archived_cells(run, rows=rows)
     cells_by_metric_year: dict[
         tuple[str, int], list[tuple[dict[str, Any] | None, str | None]]
     ] = {}
-    cells_by_key: dict[tuple[str, str, str, str, int], list[dict[str, Any]]] = {}
     metrics_present: set[str] = set()
     for cell in cells:
         metric = agent_assets._norm_metric(cell.get("section"))
@@ -277,12 +320,12 @@ def preview_correction(correction_id: str, run_id: str) -> dict[str, Any]:
         cell_scope, reason = agent_assets._source_cell_scope(cell)
         cells_by_metric_year.setdefault((metric, year), []).append((cell_scope, reason))
         metrics_present.add(metric)
-        if cell_scope is not None and reason is None:
-            key = (
-                cell_scope["metric"], cell_scope["unit"], cell_scope["region_norm"],
-                cell_scope["sector_norm"], cell_scope["year"],
-            )
-            cells_by_key.setdefault(key, []).append(cell)
+    resolved_full, ambiguous_full = agent_assets.select_archive_cells(cells)
+    by_identity: dict[CorrectionIdentity, list[ArchiveCandidate]] = defaultdict(list)
+    for key, cell in resolved_full.items():
+        by_identity[key[0]].append((key, cell, None))
+    for key, reason in ambiguous_full.items():
+        by_identity[key[0]].append((key, None, reason))
 
     raw_rows = payload.get("rows")
     correction_rows = [
@@ -290,14 +333,17 @@ def preview_correction(correction_id: str, run_id: str) -> dict[str, Any]:
         for row in (raw_rows if isinstance(raw_rows, list) else [])
     ]
     identities = [agent_assets.correction_identity(row) for row in correction_rows]
-    identity_counts = Counter(identity for identity in identities if identity is not None)
+    identity_counts = Counter(
+        (identity, agent_assets.correction_levels(row))
+        for row, identity in zip(correction_rows, identities) if identity is not None
+    )
     compared = [
         _compare_row(
             row,
             identity,
-            identity_counts.get(identity, 0) if identity is not None else 0,
+            identity_counts[(identity, agent_assets.correction_levels(row))],
             cells_by_metric_year,
-            cells_by_key,
+            by_identity,
             metrics_present,
         )
         for row, identity in zip(correction_rows, identities)

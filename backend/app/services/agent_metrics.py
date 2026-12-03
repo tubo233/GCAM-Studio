@@ -782,6 +782,34 @@ def _combine_multi_scope(metas: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _actual_source(
+    cell: dict[str, Any], requested_result_id: str, requested_source_file: str,
+) -> tuple[str, str]:
+    """The archive actually supplying this cell, falling back to the request."""
+    result_id = str(
+        cell.get("_archive_result_id") or cell.get("result_id") or requested_result_id or ""
+    )
+    source_file = str(cell.get("_archive_file") or requested_source_file or "")
+    return result_id, source_file
+
+
+def _group_sources(
+    group: list[dict[str, Any]], requested_result_id: str, requested_source_file: str,
+) -> tuple[list[str], list[str]]:
+    """Ordered distinct actual result IDs and files feeding one aggregated value."""
+    result_ids: list[str] = []
+    source_files: list[str] = []
+    for cell in group:
+        result_id, source_file = _actual_source(
+            cell, requested_result_id, requested_source_file,
+        )
+        if result_id and result_id not in result_ids:
+            result_ids.append(result_id)
+        if source_file and source_file not in source_files:
+            source_files.append(source_file)
+    return result_ids, source_files
+
+
 def _calculate_single(
     loaded: dict[str, Any],
     operation: str,
@@ -792,8 +820,20 @@ def _calculate_single(
 ) -> dict[str, Any]:
     context.update(loaded["meta"])
     context["filters"] = loaded["filters"]
+    requested_result_id = str(context.get("result_id") or "")
+    requested_source_file = str(context.get("result_file") or context.get("source_file") or "")
+    track_sources = not is_input and bool(requested_result_id)
     cells = loaded["cells"]
     by_year = {year: [cell for cell in cells if cell["year"] == year] for year in years}
+    effective_basis = "raw" if is_input else context["basis"]
+    hits: list[agent_assets.CorrectionHit] = []
+    if effective_basis == "corrected":
+        # Fold duplicate archived queries first, so the "original" operand and
+        # the corrected value both come from the same authoritative archive.
+        flat = [cell for group in by_year.values() for cell in group]
+        resolved = agent_assets.resolve_archive_cells(flat)
+        by_year = {year: [cell for cell in resolved if cell["year"] == year] for year in years}
+
     for year, group in by_year.items():
         _assert_filter_completeness(group, loaded["filters"])
         if operation == "value" and len(group) > 1:
@@ -811,11 +851,9 @@ def _calculate_single(
         }:
             raise MetricAggregationError("ambiguous_grain", "Both years must cover the same dimension members.")
 
-    effective_basis = "raw" if is_input else context["basis"]
-    hits: list[agent_assets.CorrectionHit] = []
     if effective_basis == "corrected":
         flat = [cell for group in by_year.values() for cell in group]
-        corrected, hits = agent_assets.apply_corrections_long(flat)
+        corrected, hits = agent_assets.apply_corrections_long(flat, resolve_archives=False)
         by_year = {year: [cell for cell in corrected if cell["year"] == year] for year in years}
 
     roles = ("value",) if len(years) == 1 else ("base", "comparison")
@@ -838,7 +876,18 @@ def _calculate_single(
             "source_file": context["source_file"],
             "corrections_applied": len(op_hits),
         }
-        if "result_id" in context:
+        if track_sources:
+            actual_ids, actual_files = _group_sources(
+                group, requested_result_id, requested_source_file,
+            )
+            op_entry["result_id"] = actual_ids[0] if len(actual_ids) == 1 else None
+            op_entry["run_id"] = context.get("run_id", "")
+            op_entry["source_file"] = actual_files[0] if len(actual_files) == 1 else None
+            op_entry["source_result_ids"] = actual_ids
+            op_entry["source_files"] = actual_files
+            op_entry["requested_result_id"] = requested_result_id
+            op_entry["requested_source_file"] = requested_source_file
+        elif "result_id" in context:
             op_entry["result_id"] = context["result_id"]
             op_entry["run_id"] = context["run_id"]
         if "path" in context:
@@ -880,6 +929,23 @@ def _calculate_single(
         "corrections_applied": len(hits),
         "correction_hits": [asdict(hit) for hit in hits],
     }
+    if track_sources:
+        source_result_ids: list[str] = []
+        source_files: list[str] = []
+        for operand in operands:
+            for result_id in operand.get("source_result_ids") or []:
+                if result_id not in source_result_ids:
+                    source_result_ids.append(result_id)
+            for source_file in operand.get("source_files") or []:
+                if source_file not in source_files:
+                    source_files.append(source_file)
+        out["requested_result_id"] = requested_result_id
+        out["requested_source_file"] = requested_source_file
+        out["source_result_ids"] = source_result_ids
+        out["source_files"] = source_files
+        out["result_id"] = source_result_ids[0] if len(source_result_ids) == 1 else None
+        out["source_file"] = source_files[0] if len(source_files) == 1 else None
+        out["result_file"] = source_files[0] if len(source_files) == 1 else None
     if original_error_code is not None:
         out["original_error_code"] = original_error_code
     if len(years) == 1:
@@ -925,6 +991,11 @@ def _calculate_multi(
         [cell for cell in item["cells"] if cell["year"] == yr]
         for item, yr in zip(loaded_pair, years)
     ]
+    hits: list[agent_assets.CorrectionHit] = []
+    if context["basis"] == "corrected":
+        groups_raw = [
+            agent_assets.resolve_archive_cells(group) for group in groups_raw
+        ]
     for item, group in zip(loaded_pair, groups_raw):
         _assert_filter_completeness(group, item["filters"])
 
@@ -936,12 +1007,11 @@ def _calculate_multi(
     }:
         raise MetricAggregationError("ambiguous_grain", "Both results must cover the same dimension members.")
 
-    hits: list[agent_assets.CorrectionHit] = []
     groups_active = list(groups_raw)
     if context["basis"] == "corrected":
         groups_active = []
         for group in groups_raw:
-            patched, group_hits = agent_assets.apply_corrections_long(group)
+            patched, group_hits = agent_assets.apply_corrections_long(group, resolve_archives=False)
             groups_active.append(patched)
             hits.extend(group_hits)
 
@@ -953,11 +1023,16 @@ def _calculate_multi(
     ):
         active_val, _ = queries.aggregate_metric(group)
         op_hits = [h for h in hits if h.result_id == rid and h.year == year]
+        actual_ids, actual_files = _group_sources(group, rid, meta["source_file"])
         operands.append({
             "role": role,
-            "result_id": rid,
+            "result_id": actual_ids[0] if len(actual_ids) == 1 else None,
             "run_id": meta["run_id"],
-            "source_file": meta["source_file"],
+            "source_file": actual_files[0] if len(actual_files) == 1 else None,
+            "source_result_ids": actual_ids,
+            "source_files": actual_files,
+            "requested_result_id": rid,
+            "requested_source_file": meta["source_file"],
             "year": year,
             "value": active_val,
             "original_value": original,
@@ -998,6 +1073,29 @@ def _calculate_multi(
         "corrections_applied": len(hits),
         "correction_hits": [asdict(hit) for hit in hits],
     }
+    source_result_ids: list[str] = []
+    source_files: list[str] = []
+    for operand in operands:
+        for result_id in operand.get("source_result_ids") or []:
+            if result_id not in source_result_ids:
+                source_result_ids.append(result_id)
+        for source_file in operand.get("source_files") or []:
+            if source_file not in source_files:
+                source_files.append(source_file)
+    # Scope also feeds evidence links and provenance. Keep the requested
+    # archive separate when an operand was supplied by a newer archive.
+    out["scopes"] = [
+        {**scope, **{field: operand[field] for field in (
+            "result_id", "source_file", "source_result_ids", "source_files",
+            "requested_result_id", "requested_source_file",
+        )}}
+        for scope, operand in zip(out["scopes"], operands)
+    ]
+    out["requested_result_ids"] = list(ids)
+    out["requested_source_files"] = [meta["source_file"] for meta in metas]
+    out["result_ids"] = source_result_ids
+    out["source_files"] = source_files
+    out["source_file"] = source_files[0] if len(source_files) == 1 else None
     if original_error_code is not None:
         out["original_error_code"] = original_error_code
     if years[0] == years[1]:

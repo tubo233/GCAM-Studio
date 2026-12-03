@@ -76,15 +76,15 @@ def _report_lines(report: dict):
     yield "要求达标", "是" if report.get("require_target") else "否"
     template = report.get("template")
     if isinstance(template, dict):
-        yield "报告模版", template.get("name") or report.get("template_id") or ""
+        yield "报告模板", template.get("name") or report.get("template_id") or ""
         if report.get("template_id"):
-            yield "模版编号", report["template_id"]
+            yield "模板编号", report["template_id"]
         if template.get("sections"):
-            yield "模版章节", " / ".join(str(s) for s in template["sections"])
+            yield "模板章节", " / ".join(str(s) for s in template["sections"])
         if template.get("columns"):
-            yield "模版列", " / ".join(str(c) for c in template["columns"])
+            yield "模板列", " / ".join(str(c) for c in template["columns"])
         if template.get("style_notes"):
-            yield "模版样式要求", template["style_notes"]
+            yield "模板样式要求", template["style_notes"]
     yield from (("正文", line) for line in str(report.get("answer") or "").splitlines())
 
 
@@ -249,13 +249,13 @@ def export_report(report_id: str, fmt: str, template_id: str = "") -> tuple[byte
     if not isinstance(fmt, str):
         raise ValueError("不支持的导出格式。")
     if not isinstance(template_id, str):
-        raise ValueError("模版 ID 无效。")
+        raise ValueError("模板 ID 无效。")
     fmt = fmt.strip().lower()
     if fmt not in EXPORT_FORMATS:
         raise ValueError("不支持的导出格式。")
     report = agent_reports.load_report(report_id)
     if template_id != report["template_id"]:
-        raise ValueError("所选模版与此报告绑定的模版不一致。")
+        raise ValueError("所选模板与此报告绑定的模板不一致。")
     extension = "zip" if fmt in ("csv", "zip") else fmt
     render = {"xlsx": _xlsx, "docx": _docx, "zip": _csv_zip}[extension]
     return render(report), f"GCAM-report-{report_id}.{extension}", _MEDIA_TYPES[extension]
