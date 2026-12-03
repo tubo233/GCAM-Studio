@@ -216,9 +216,25 @@ def _require_agent_config(request: Request) -> None:
         raise HTTPException(403, "AI 智能体配置只能在运行模型的电脑上修改。局域网同事仅可使用查询与问答功能。")
 
 
+def _is_local_request(request: Request) -> bool:
+    return is_local_client(_client_host(request))
+
+
 def _require_local(request: Request) -> None:
-    if not is_local_client(_client_host(request)):
+    if not _is_local_request(request):
         raise HTTPException(403, "JDK、GCAM 等本机路径只能在运行模型的电脑上修改。")
+
+
+_PARAMETER_HOST_ONLY_DETAIL = "只有运行模型的电脑可以修改模型参数。"
+
+
+def _require_parameter_write(request: Request) -> None:
+    """Parameter edits stay on the host and reject cross-site browser writes."""
+    from .services import env_settings
+
+    if not _is_local_request(request):
+        raise HTTPException(403, _PARAMETER_HOST_ONLY_DETAIL)
+    env_settings.check_browser_origin(request)
 
 
 @app.get("/api/health")
@@ -261,9 +277,13 @@ def _running_job() -> str | None:
     return None
 
 
-def _require_idle_profile(pid: str) -> None:
+_PROFILE_BUSY_DETAIL = "该 Profile 有任务正在排队或运行，请结束后再修改输入或删除。"
+_PARAMETER_BUSY_DETAIL = "当前方案有任务正在排队或运行，请在任务结束后保存参数。"
+
+
+def _require_idle_profile(pid: str, detail: str = _PROFILE_BUSY_DETAIL) -> None:
     if any(j.status in ("queued", "running") and j.profile_id == pid for j in jobs.MANAGER.jobs.values()):
-        raise HTTPException(409, "该 Profile 有任务正在排队或运行，请结束后再修改输入或删除。")
+        raise HTTPException(409, detail)
 
 
 @app.put("/api/settings")
@@ -1700,10 +1720,13 @@ def api_sectors(pid: str):
     return _ok({"nodes": sector_tree.sectors(pid)})
 
 
-@app.put("/api/profiles/{pid}/parameter-rows", dependencies=[Depends(_require_local)])
+@app.put("/api/profiles/{pid}/parameter-rows", dependencies=[Depends(_require_parameter_write)])
 def api_save_parameter_rows(pid: str, body: dict = Body(...)):
+    from .storage_api import require_no_maintenance
+
+    require_no_maintenance()
     _require_profile(pid)
-    _require_idle_profile(pid)
+    _require_idle_profile(pid, _PARAMETER_BUSY_DETAIL)
     parameter_editor.save_rows(
         pid, body["source"], body.get("updates", []), body.get("clear", False)
     )
@@ -1790,10 +1813,13 @@ def api_parameter_source(pid: str, source: str):
     )
 
 
-@app.put("/api/profiles/{pid}/parameter-source")
+@app.put("/api/profiles/{pid}/parameter-source", dependencies=[Depends(_require_parameter_write)])
 def api_update_parameter_source(pid: str, body: dict = Body(...)):
+    from .storage_api import require_no_maintenance
+
+    require_no_maintenance()
     _require_profile(pid)
-    _require_idle_profile(pid)
+    _require_idle_profile(pid, _PARAMETER_BUSY_DETAIL)
     key = body["source"]
     parameter_editor.source_for(pid, key)
     raw = body["text"].encode("utf-8")
