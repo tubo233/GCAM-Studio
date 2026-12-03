@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat as stat_module
+import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -9,7 +13,11 @@ from typing import Any
 from lxml import etree
 
 from ..config import PATHS
-from . import csv_engine
+from . import csv_engine, model_modules
+
+# Bump whenever catalog item fields or the incremental cache format change so
+# an old cache cannot hide new fields.
+CACHE_SCHEMA = 3
 
 MODULE_LABELS = {
     "energy": "能源",
@@ -24,6 +32,13 @@ MODULE_LABELS = {
 }
 
 MODULE_ORDER = ["gcam-china", "energy", "aglu", "water", "emissions", "socioeconomics", "common", "gcam-usa", "tests"]
+
+# In-process cache.  Keys are (gcam root, cache directory) so separate model
+# roots (and separate test data dirs) can never share entries.
+_MEMORY_CATALOG: dict[tuple[str, str], dict[str, Any]] = {}
+_CACHE_LOCK = threading.RLock()
+
+_SOURCE_SUFFIXES = (".csv", ".gz", ".xlsx")
 
 
 def classify_xml(name: str, parent: str) -> str:
@@ -45,28 +60,111 @@ def classify_xml(name: str, parent: str) -> str:
     return "核心"
 
 
-def build_catalog(force: bool = False) -> dict[str, Any]:
-    cache = PATHS.cache / "catalog.json"
-    if cache.is_file() and not force:
+def _cache_key() -> tuple[str, str]:
+    return (str(PATHS.root), str(PATHS.cache))
+
+
+def _is_source_file(path: Path) -> bool:
+    suffix = path.suffix.lower()
+    if suffix not in _SOURCE_SUFFIXES:
+        return False
+    return suffix != ".gz" or path.name.lower().endswith(".csv.gz")
+
+
+def _same_file_state(item: dict[str, Any], stat: os.stat_result) -> bool:
+    return item.get("mtime_ns") == stat.st_mtime_ns and item.get("size") == stat.st_size
+
+
+def _has_current_fields(item: dict[str, Any]) -> bool:
+    """Reject a cached item that predates fields the API now promises."""
+    required = ("module", "module_label", "module_id", "file_type", "size", "mtime", "mtime_ns")
+    return all(key in item for key in required)
+
+
+def _source_item(path: Path, rel: str, suffix: str, stat: os.stat_result) -> dict[str, Any]:
+    parts = rel.split("/")
+    module = parts[0] if len(parts) > 1 else "common"
+    item: dict[str, Any] = {
+        "id": rel,
+        "kind": "data",
+        "path": rel,
+        "module": module,
+        "module_label": MODULE_LABELS.get(module, module),
+        "module_id": None if suffix == ".xlsx" else model_modules.classify_source_file(rel),
+        "subdir": "/".join(parts[1:-1]),
+        "name": path.name,
+        "size": stat.st_size,
+        "mtime": stat.st_mtime,
+        "mtime_ns": stat.st_mtime_ns,
+        "file_type": "xlsx" if suffix == ".xlsx" else "csv",
+        "china_relevant": module != "gcam-usa",
+    }
+    if suffix == ".xlsx":
+        item.update({"title": path.stem, "units": "", "columns": [], "rows": 0, "year_columns": [], "long_format": False})
+    else:
         try:
-            data = json.loads(cache.read_text(encoding="utf-8"))
-            if data.get("gcam_root") == str(PATHS.root):
-                return data
-        except Exception:
-            pass
-    data = scan_catalog()
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    return data
+            info = csv_engine.file_info(path)
+            item.update(
+                {
+                    "title": info["title"] or path.stem,
+                    "units": info["units"],
+                    "description": info["description"],
+                    "columns": info["columns"],
+                    "column_types": info["column_types"],
+                    "rows": info["rows"],
+                    "year_columns": info["year_columns"],
+                    "long_format": info["long_format"],
+                    "key_columns": info["key_columns"],
+                }
+            )
+        except Exception as exc:
+            item.update({"title": path.stem, "units": "", "columns": [], "rows": 0, "error": str(exc)})
+    return item
+
+
+def _refresh_source_files(previous: list[dict[str, Any]] | None) -> tuple[list[dict[str, Any]], bool]:
+    """Reuse unchanged file entries and re-read only changed/added files."""
+    known = {item["path"]: item for item in (previous or []) if item.get("path")}
+    extdata = PATHS.extdata
+    if not extdata.is_dir():
+        return [], bool(known)
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    changed = False
+    try:
+        candidates = sorted(extdata.rglob("*"))
+    except OSError:
+        return [], bool(known)
+
+    for path in candidates:
+        try:
+            stat = path.stat()
+            if not stat_module.S_ISREG(stat.st_mode) or not _is_source_file(path):
+                continue
+            rel = path.relative_to(extdata).as_posix()
+        except OSError:
+            continue
+        seen.add(rel)
+        old = known.get(rel)
+        if old is not None and _has_current_fields(old) and _same_file_state(old, stat):
+            items.append(old)
+            continue
+        items.append(_source_item(path, rel, path.suffix.lower(), stat))
+        changed = True
+
+    if seen != set(known):
+        changed = True
+    return items, changed
 
 
 def scan_xml_dir(base: Path, kind: str, cached=()) -> list[dict[str, Any]]:
-    known = {item["path"]: item for item in cached}
+    known = {item["path"]: item for item in cached if item.get("path")}
     items = []
     for path in sorted(base.glob("*.xml")):
         stat = path.stat()
         old = known.get(path.name)
-        if old and old.get("mtime") == stat.st_mtime and old.get("size") == stat.st_size:
+        if old and old.get("mtime_ns") == stat.st_mtime_ns and old.get("size") == stat.st_size:
             items.append(old)
             continue
         scenario = ""
@@ -79,74 +177,75 @@ def scan_xml_dir(base: Path, kind: str, cached=()) -> list[dict[str, Any]]:
             pass
         items.append({"id": f"{kind}:{path.name}", "kind": kind, "path": path.name, "name": path.stem,
                       "category": classify_xml(path.name, kind), "scenario_name": scenario,
-                      "size": stat.st_size, "mtime": stat.st_mtime})
+                      "size": stat.st_size, "mtime": stat.st_mtime, "mtime_ns": stat.st_mtime_ns})
     return items
 
 
-def scan_catalog() -> dict[str, Any]:
-    files: list[dict[str, Any]] = []
-    extdata = PATHS.extdata
-    for p in sorted(extdata.rglob("*")):
-        if not p.is_file():
-            continue
-        suffix = p.suffix.lower()
-        if suffix not in (".csv", ".gz", ".xlsx"):
-            continue
-        if suffix == ".gz" and not p.name.lower().endswith(".csv.gz"):
-            continue
-        rel = p.relative_to(extdata).as_posix()
-        parts = rel.split("/")
-        module = parts[0] if len(parts) > 1 else "common"
-        item: dict[str, Any] = {
-            "id": rel,
-            "kind": "data",
-            "path": rel,
-            "module": module,
-            "module_label": MODULE_LABELS.get(module, module),
-            "subdir": "/".join(parts[1:-1]),
-            "name": p.name,
-            "size": p.stat().st_size,
-            "mtime": p.stat().st_mtime,
-            "file_type": "xlsx" if suffix == ".xlsx" else "csv",
-            "china_relevant": module != "gcam-usa",
-        }
-        if suffix == ".xlsx":
-            item.update({"title": p.stem, "units": "", "columns": [], "rows": 0, "year_columns": [], "long_format": False})
-        else:
-            try:
-                info = csv_engine.file_info(p)
-                item.update(
-                    {
-                        "title": info["title"] or p.stem,
-                        "units": info["units"],
-                        "description": info["description"],
-                        "columns": info["columns"],
-                        "column_types": info["column_types"],
-                        "rows": info["rows"],
-                        "year_columns": info["year_columns"],
-                        "long_format": info["long_format"],
-                        "key_columns": info["key_columns"],
-                    }
-                )
-            except Exception as exc:
-                item.update({"title": p.stem, "units": "", "columns": [], "rows": 0, "error": str(exc)})
-        files.append(item)
+def _xml_signature(items: list[dict[str, Any]]) -> tuple:
+    return tuple(
+        (item.get("id"), item.get("kind"), item.get("path"), item.get("size"), item.get("mtime_ns"))
+        for item in items
+    )
 
-    xmls = [item for base, kind in ((PATHS.baseline_xml, "xml"), (PATHS.policy_dir, "policy"), (PATHS.extra_dir, "extra"))
-            for item in scan_xml_dir(base, kind)]
-    queries = scan_queries()
+
+def _refresh_xml(previous: list[dict[str, Any]] | None) -> tuple[list[dict[str, Any]], bool]:
+    cached = list(previous or [])
+    by_kind: dict[str, list[dict[str, Any]]] = {}
+    for item in cached:
+        by_kind.setdefault(str(item.get("kind") or ""), []).append(item)
+    items: list[dict[str, Any]] = []
+    for base, kind in ((PATHS.baseline_xml, "xml"), (PATHS.policy_dir, "policy"), (PATHS.extra_dir, "extra")):
+        if base.is_dir():
+            items.extend(scan_xml_dir(base, kind, by_kind.get(kind, ())))
+    return items, _xml_signature(cached) != _xml_signature(items)
+
+
+def _queries_stat() -> list[int] | None:
+    try:
+        stat = PATHS.main_queries.stat()
+    except OSError:
+        return None
+    return [stat.st_mtime_ns, stat.st_size]
+
+
+def _refresh_queries(catalog: dict[str, Any] | None) -> tuple[list[dict[str, Any]], bool, list[int] | None]:
+    stat = _queries_stat()
+    if (
+        catalog is not None
+        and stat is not None
+        and catalog.get("queries_stat") == stat
+        and isinstance(catalog.get("queries"), list)
+    ):
+        return catalog["queries"], False, stat
+    if (
+        catalog is not None
+        and stat is None
+        and catalog.get("queries_stat") is None
+        and isinstance(catalog.get("queries"), list)
+    ):
+        return catalog["queries"], False, stat
+    return scan_queries(), True, stat
+
+
+def _assemble(
+    files: list[dict[str, Any]],
+    xmls: list[dict[str, Any]],
+    queries: list[dict[str, Any]],
+    queries_stat: list[int] | None,
+) -> dict[str, Any]:
     modules = []
-    for m in MODULE_ORDER:
-        count = sum(1 for f in files if f["module"] == m)
+    for module in MODULE_ORDER:
+        count = sum(1 for item in files if item["module"] == module)
         if count:
-            modules.append({"id": m, "label": MODULE_LABELS.get(m, m), "file_count": count})
-
+            modules.append({"id": module, "label": MODULE_LABELS.get(module, module), "file_count": count})
     return {
         "gcam_root": str(PATHS.root),
+        "schema": CACHE_SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "files": files,
         "xml": xmls,
         "queries": queries,
+        "queries_stat": queries_stat,
         "modules": modules,
         "stats": {
             "files": len(files),
@@ -154,6 +253,80 @@ def scan_catalog() -> dict[str, Any]:
             "queries": count_query_leaves(queries),
         },
     }
+
+
+def scan_catalog(cached: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Scan the model inputs, reusing entries from ``cached`` when unchanged."""
+    previous = cached or {}
+    files, _ = _refresh_source_files(previous.get("files") if cached is not None else None)
+    xmls, _ = _refresh_xml(previous.get("xml") if cached is not None else None)
+    queries, _, queries_stat = _refresh_queries(cached if cached is not None else None)
+    return _assemble(files, xmls, queries, queries_stat)
+
+
+def _refresh_catalog(previous: dict[str, Any]) -> dict[str, Any] | None:
+    files, files_changed = _refresh_source_files(previous.get("files"))
+    xmls, xml_changed = _refresh_xml(previous.get("xml"))
+    queries, queries_changed, queries_stat = _refresh_queries(previous)
+    if not (files_changed or xml_changed or queries_changed):
+        return None
+    return _assemble(files, xmls, queries, queries_stat)
+
+
+def _load_cached_catalog(cache: Path) -> dict[str, Any] | None:
+    if not cache.is_file():
+        return None
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("gcam_root") != str(PATHS.root) or data.get("schema") != CACHE_SCHEMA:
+        return None
+    if not isinstance(data.get("files"), list):
+        return None
+    return data
+
+
+def _write_cached_catalog(cache: Path, data: dict[str, Any]) -> None:
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_name(f".{cache.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, cache)
+    except OSError:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def build_catalog(force: bool = False) -> dict[str, Any]:
+    """Return the catalog, refreshing only files whose path/mtime/size changed.
+
+    The directory tree is stat-ed on every call so additions, deletions and
+    edits surface without ``force``; unchanged files are never re-parsed.
+    """
+    key = _cache_key()
+    cache = PATHS.cache / "catalog.json"
+    with _CACHE_LOCK:
+        if not force:
+            catalog = _MEMORY_CATALOG.get(key)
+            if catalog is None:
+                catalog = _load_cached_catalog(cache)
+                if catalog is not None:
+                    _MEMORY_CATALOG[key] = catalog
+            if catalog is not None:
+                refreshed = _refresh_catalog(catalog)
+                if refreshed is None:
+                    return catalog
+                _MEMORY_CATALOG[key] = refreshed
+                _write_cached_catalog(cache, refreshed)
+                return refreshed
+        data = scan_catalog()
+        _MEMORY_CATALOG[key] = data
+        _write_cached_catalog(cache, data)
+        return data
 
 
 def parse_query_groups(node: etree._Element, path: list[str], out: list[dict[str, Any]], counter: list[int]) -> None:
