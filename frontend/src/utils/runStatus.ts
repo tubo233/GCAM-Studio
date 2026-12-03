@@ -166,6 +166,28 @@ export function exitReasonLabel(reason?: string | null): string {
   }
 }
 
+/**
+ * GCAM 只在正常收尾时写结果库：中途停掉的运行一份结果都没有，已算完的年份也查不到。
+ * 勾选项旁的提示与约定文档 B10 一节逐字一致。
+ */
+export const EARLY_STOP_NO_DB_NOTE = '提前停止的运行不会生成结果库。'
+export const EARLY_END_NO_DB_TITLE = '该运行提前结束，没有结果库'
+export const EARLY_END_NO_DB_DETAIL =
+  'GCAM 只在正常算完时写入结果，已算完的年份也查不到。需要截至某一年的结果，可以用同样的设置把停止年改成那一年重新运行。'
+
+/**
+ * 运行是否「提前结束、没有结果库」：自动停止、用户取消、进程异常退出（B10），
+ * 以及 B10 之前没有退出原因的已取消记录。已经能查结果的运行一律不算。
+ */
+export function endedEarlyWithoutResults(
+  run?: (RunLike & { exit_reason?: string | null }) | null,
+): boolean {
+  if (!run || run.results_available === true) return false
+  const reason = run.exit_reason
+  if (reason === 'nonconvergence_stop' || reason === 'user_cancelled' || reason === 'process_exit') return true
+  return !reason && run.status === 'cancelled'
+}
+
 /** 分期不收敛告警（后端 B9）的主文案：优先用后端 message，否则按期号拼。 */
 export function solverAlertText(alert?: SolverAlert | null): string {
   if (!alert) return ''

@@ -6,7 +6,14 @@ import { apiGet, apiPost } from '../api'
 import LogConsole from '../components/LogConsole'
 import { StepHeader } from '../components/WorkflowChrome'
 import { useProfiles } from '../context/ProfileContext'
-import { describeRunStatus, toneClass } from '../utils/runStatus'
+import {
+  EARLY_END_NO_DB_DETAIL,
+  EARLY_END_NO_DB_TITLE,
+  describeRunStatus,
+  endedEarlyWithoutResults,
+  exitReasonLabel,
+  toneClass,
+} from '../utils/runStatus'
 import Compare from './Compare'
 import type { Job, QueryItem, RunInfo } from '../types'
 
@@ -104,6 +111,15 @@ function PlayIcon() {
 function formatValue(value: number | null | undefined) {
   if (value == null || !Number.isFinite(value)) return '—'
   return value.toLocaleString('en-US', { maximumFractionDigits: 2 })
+}
+
+/** 链接指定、但不能用于分析的运行：提前结束的给出明确说明，其余沿用后端原因。 */
+function excludedRunNote(run: ResultRun): string {
+  if (endedEarlyWithoutResults(run)) {
+    const reason = exitReasonLabel(run.exit_reason) || '已取消'
+    return `${EARLY_END_NO_DB_TITLE}（${reason}）。${EARLY_END_NO_DB_DETAIL}`
+  }
+  return run.error || '该运行未完整求解或缺少有效 BaseX 结果数据库。'
 }
 
 function runLabelFor(run: ResultRun) {
@@ -536,7 +552,7 @@ export default function Results() {
             <Note
               tone="warn"
               title={`指定的运行 ${excludedUrlRun.run_id} 当前不可用于查询分析`}
-              description={excludedUrlRun.error || '该运行未完整求解或缺少有效 BaseX 结果数据库。'}
+              description={excludedRunNote(excludedUrlRun)}
             />
           )}
           <section className="gs-card gs-results__empty">
@@ -711,7 +727,7 @@ export default function Results() {
               <Note
                 tone="warn"
                 title={`链接指定的运行 ${excludedUrlRun.run_id} 不可用于结果分析，已切换至其他可用运行`}
-                description={excludedUrlRun.error || '该运行未完整求解或缺少有效 BaseX 结果数据库。'}
+                description={excludedRunNote(excludedUrlRun)}
               />
             )}
 

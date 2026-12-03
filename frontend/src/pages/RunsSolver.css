@@ -110,3 +110,26 @@
   margin-left: 6px;
   vertical-align: middle;
 }
+
+/* 勾选项旁的「提前停止的运行不会生成结果库。」（B10） */
+.gs-runs__opt:has(.gs-runs__opt-note) {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.gs-runs__opt-note {
+  flex-basis: 100%;
+  padding-left: 24px;
+  white-space: normal;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--gs-text-3);
+}
+
+/* 运行历史：提前结束、没有结果库的记录（代替「查看结果」，不可点） */
+.gs-runs__nodb {
+  font-size: 13px;
+  color: var(--gs-text-3);
+  cursor: help;
+  border-bottom: 1px dashed var(--gs-border);
+}

@@ -36,7 +36,11 @@ import { useWorkflowStatus } from '../context/WorkflowStatusContext'
 import LogConsole from '../components/LogConsole'
 import { StepHeader } from '../components/WorkflowChrome'
 import {
+  EARLY_END_NO_DB_DETAIL,
+  EARLY_END_NO_DB_TITLE,
+  EARLY_STOP_NO_DB_NOTE,
   describeRunStatus,
+  endedEarlyWithoutResults,
   exitReasonLabel,
   solverAlertDetail,
   solverAlertText,
@@ -291,6 +295,9 @@ function StopOnNonconvergenceHelp() {
             勾选后，同一次试算里连续两个计算期都没收敛，就自动停止这次运行，省下后面的时间。
           </p>
           <p className="gs-runs__tip-sub">不勾选也会在运行卡片上提示不收敛，只是不会自动停止。</p>
+          <p className="gs-runs__tip-sub">
+            {EARLY_STOP_NO_DB_NOTE}GCAM 只在正常算完时写入结果，已算完的年份也查不到。
+          </p>
         </div>
       }
     >
@@ -1060,6 +1067,7 @@ export default function Runs() {
                       <Checkbox>连续两期不收敛时自动停止</Checkbox>
                     </Form.Item>
                     <StopOnNonconvergenceHelp />
+                    <span className="gs-runs__opt-note">{EARLY_STOP_NO_DB_NOTE}</span>
                   </span>
                 )}
               </div>
@@ -1281,6 +1289,7 @@ export default function Runs() {
                   const note = exitLabel ? `${exitLabel}${failNote ? `：${failNote}` : ''}` : failNote
                   const alert = run.solver_alert || null
                   const canQuery = run.results_available ?? run.status === 'success'
+                  const noDb = !canQuery && endedEarlyWithoutResults(run)
                   const isDryRun = run.status === 'dry-run'
                   const solvedTo = run.calculated_through ?? run.stop_year
                   return (
@@ -1376,7 +1385,26 @@ export default function Runs() {
                                   {view.use?.key === 'diagnostic' ? '诊断查询' : '查看结果'}
                                 </button>
                               )}
-                              {canQuery && <span className="gs-runs__sep">|</span>}
+                              {noDb && (
+                                <Tooltip
+                                  overlayStyle={{ maxWidth: 320 }}
+                                  title={
+                                    <div className="gs-runs__tip">
+                                      <strong>{EARLY_END_NO_DB_TITLE}</strong>
+                                      <p className="gs-runs__tip-sub">{EARLY_END_NO_DB_DETAIL}</p>
+                                    </div>
+                                  }
+                                >
+                                  <span
+                                    className="gs-runs__nodb"
+                                    tabIndex={0}
+                                    aria-label={`${EARLY_END_NO_DB_TITLE}。${EARLY_END_NO_DB_DETAIL}`}
+                                  >
+                                    无结果库
+                                  </span>
+                                </Tooltip>
+                              )}
+                              {(canQuery || noDb) && <span className="gs-runs__sep">|</span>}
                               <button
                                 type="button"
                                 className="gs-linkbtn gs-runs__link-muted"
@@ -1461,6 +1489,7 @@ export default function Runs() {
                   <Checkbox>连续两期不收敛时自动停止</Checkbox>
                 </Form.Item>
                 <StopOnNonconvergenceHelp />
+                <span className="gs-runs__opt-note">{EARLY_STOP_NO_DB_NOTE}</span>
               </span>
             </Form.Item>
           )}
