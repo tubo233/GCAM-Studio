@@ -1,7 +1,7 @@
 """Functional model-module classification shared by catalog, overview and B6.
 
 The 12 module ids are the ones displayed by the 2.2 model-atlas page.  CSV
-source tables are classified by the frozen 909-key table imported from the
+source tables are classified by the frozen 920-key table imported from the
 frontend (``backend/app/data/gcamdataZh.json``); XML/configuration components
 are classified by a filename keyword table in this module.  Only files that
 are actually present and found in the table are counted; nothing is guessed

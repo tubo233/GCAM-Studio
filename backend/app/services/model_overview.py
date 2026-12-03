@@ -485,7 +485,22 @@ def _source_data(catalog: dict[str, Any]) -> dict[str, Any]:
     files = [item for item in catalog.get("files") or [] if item.get("file_type") == "csv"]
     groups: dict[str, dict[str, Any]] = {}
     statuses: dict[str, int] = {}
+    total_files = 0
+    total_rows = 0
     for item in files:
+        status, _ = model_modules.source_classification(str(item.get("path") or ""))
+        statuses[status] = statuses.get(status, 0) + 1
+        # gcam-usa/tests are reported separately as diagnostics; every other
+        # CSV (including an empty-m key or an unmapped path) stays in the
+        # China-scope totals so files/rows/by_module always reconcile.
+        if status == "excluded":
+            continue
+        try:
+            rows = int(item.get("rows") or 0)
+        except (TypeError, ValueError):
+            rows = 0
+        total_files += 1
+        total_rows += rows
         module = str(item.get("module") or "common")
         group = groups.setdefault(
             module,
@@ -497,12 +512,7 @@ def _source_data(catalog: dict[str, Any]) -> dict[str, Any]:
             },
         )
         group["files"] += 1
-        try:
-            group["rows"] += int(item.get("rows") or 0)
-        except (TypeError, ValueError):
-            pass
-        status, _ = model_modules.source_classification(str(item.get("path") or ""))
-        statuses[status] = statuses.get(status, 0) + 1
+        group["rows"] += rows
 
     order = {module: index for index, module in enumerate(catalog_svc.MODULE_ORDER)}
     by_module = sorted(
@@ -510,8 +520,8 @@ def _source_data(catalog: dict[str, Any]) -> dict[str, Any]:
         key=lambda group: (order.get(group["module"], len(order)), group["module"].casefold()),
     )
     return {
-        "files": len(files),
-        "rows": sum(group["rows"] for group in groups.values()),
+        "files": total_files,
+        "rows": total_rows,
         "by_module": by_module,
         "classification": {
             "keys": model_modules.csv_classification_key_count(),
