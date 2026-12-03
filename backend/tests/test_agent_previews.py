@@ -948,6 +948,335 @@ def test_region_and_sector_are_settled_before_unit(
         assert row["reason"] == expected
 
 
+# --------------------------------------------------------------------------- B7-polish province names
+@pytest.mark.parametrize(("source_region", "correction_region"), [
+    ("SC", "四川"),
+    ("SC", "四川省"),
+    ("四川", "SC"),
+    ("四川省", "SC"),
+    ("SC", "SC"),
+])
+def test_preview_and_agent_apply_share_exact_province_name_matching(
+    studio, local, source_region, correction_region,
+):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,region,Units,2020\n"
+        f"SSP3,{source_region},MtC,10\n",
+    )])
+    correction = _add_correction(
+        "metric,region,year,value,unit\n"
+        f"CO2 emissions,{correction_region},2020,15,MtC\n"
+    )
+
+    row = _preview(local, correction["id"], "run-1").json()["data"]["rows"][0]
+    assert row["matched"] is True and row["reason"] is None
+    assert row["region"] == correction_region
+    assert row["model"] == 10.0 and row["actual"] == 15.0
+
+    tool = chat._tool_preview_result({"result_id": "res-1", "_basis": "corrected"})
+    assert tool["rows"][0]["2020"] == 15.0
+    assert tool["corrections_applied"] == 1
+    hit, = tool["_correction_hits"]
+    assert hit.region == source_region
+    assert hit.region_level == "region"
+    assert hit.original == 10.0 and hit.corrected_value == 15.0
+
+
+@pytest.mark.parametrize(("name", "code"), [
+    ("北京", "BJ"),
+    ("北京市", "BJ"),
+    ("重庆", "CQ"),
+    ("重庆市", "CQ"),
+    ("山西省", "SX"),
+    ("陕西省", "SN"),
+    ("内蒙古自治区", "NM"),
+    ("广西壮族自治区", "GX"),
+    ("西藏自治区", "XZ"),
+    ("宁夏回族自治区", "NX"),
+    ("新疆维吾尔自治区", "XJ"),
+])
+def test_supported_province_short_and_full_names_match_authoritative_codes(
+    studio, local, name, code,
+):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,region,Units,2020\n"
+        f"SSP3,{code},MtC,10\n",
+    )])
+    correction = _add_correction(
+        "metric,region,year,value,unit\n"
+        f"CO2 emissions,{name},2020,15,MtC\n"
+    )
+
+    row = _preview(local, correction["id"], "run-1").json()["data"]["rows"][0]
+    assert row["matched"] is True and row["model"] == 10.0
+    assert row["region"] == name
+
+    patched, hits = _apply_first_cell(studio)
+    assert len(hits) == 1
+    assert hits[0].region == code
+    assert patched[0]["value"] == 15.0
+
+
+@pytest.mark.parametrize("name", ["四川市", "川", "蜀", "某未知省", "四川 省"])
+def test_unknown_or_approximate_chinese_province_names_are_region_mismatch(
+    studio, local, name,
+):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,region,Units,2020\nSSP3,SC,MtC,10\n",
+    )])
+    correction = _add_correction(
+        "metric,region,year,value,unit\n"
+        f"CO2 emissions,{name},2020,15,MtC\n"
+    )
+
+    row = _preview(local, correction["id"], "run-1").json()["data"]["rows"][0]
+    assert row["matched"] is False
+    assert row["reason"] == "region_mismatch"
+    assert row["model"] is None and row["diff_pct"] is None
+
+    patched, hits = _apply_first_cell(studio)
+    assert hits == []
+    assert patched[0]["value"] == 10.0
+
+
+def test_similar_province_names_use_their_own_codes_not_guesses(studio, local):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,region,Units,2020\n"
+        "SSP3,SX,MtC,10\n"
+        "SSP3,SN,MtC,20\n",
+    )])
+    correction = _add_correction(
+        "metric,region,year,value,unit\n"
+        "CO2 emissions,山西,2020,15,MtC\n"
+        "CO2 emissions,陕西,2020,25,MtC\n"
+    )
+
+    rows = _preview(local, correction["id"], "run-1").json()["data"]["rows"]
+    assert [row["matched"] for row in rows] == [True, True]
+    assert [row["model"] for row in rows] == [10.0, 20.0]
+
+    patched, hits = _apply_first_cell(studio)
+    assert {hit.region for hit in hits} == {"SX", "SN"}
+    assert sorted(cell["value"] for cell in patched) == [15.0, 25.0]
+
+
+def test_country_aggregate_and_international_names_stay_out_of_province_mapping(
+    studio, local,
+):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,region,Units,2020\n"
+        "SSP3,中国,MtC,100\n"
+        "SSP3,SC,MtC,10\n"
+        "SSP3,California,MtC,7\n",
+    )])
+    correction = _add_correction(
+        "metric,region,year,value,unit\n"
+        "CO2 emissions,中国,2020,101,MtC\n"
+        "CO2 emissions,四川省,2020,11,MtC\n"
+        "CO2 emissions,California,2020,8,MtC\n"
+        "CO2 emissions,全国,2020,102,MtC\n"
+    )
+
+    rows = _preview(local, correction["id"], "run-1").json()["data"]["rows"]
+    assert [row["matched"] for row in rows] == [True, True, True, False]
+    assert [row["model"] for row in rows[:3]] == [100.0, 10.0, 7.0]
+    assert rows[3]["reason"] == "region_mismatch"
+
+    patched, hits = _apply_first_cell(studio)
+    assert {hit.region for hit in hits} == {"中国", "SC", "California"}
+    assert len(hits) == 3
+
+
+def test_same_province_in_region_and_province_columns_is_one_source(studio, local):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,region,province,Units,2020\n"
+        "SSP3,SC,四川省,MtC,10\n",
+    )])
+    correction = _add_correction(
+        "metric,region,year,value,unit\nCO2 emissions,四川省,2020,15,MtC\n"
+    )
+
+    row = _preview(local, correction["id"], "run-1").json()["data"]["rows"][0]
+    assert row["matched"] is True and row["model"] == 10.0
+    assert row["region_level"] == "region"
+
+    patched, hits = _apply_first_cell(studio)
+    assert len(hits) == 1
+    assert hits[0].region == "SC" and hits[0].region_level == "region"
+    assert patched[0]["value"] == 15.0
+
+
+def test_country_and_province_levels_remain_isolated_with_chinese_names(studio, local):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,region,province,Units,2020\n"
+        "SSP3,中国,四川省,MtC,10\n",
+    )])
+    correction = _add_correction(
+        "metric,region,year,value,unit\nCO2 emissions,四川省,2020,15,MtC\n"
+    )
+
+    row = _preview(local, correction["id"], "run-1").json()["data"]["rows"][0]
+    assert row["matched"] is False
+    assert row["reason"] == "region_level_mismatch"
+
+    patched, hits = _apply_first_cell(studio)
+    assert hits == []
+    assert patched[0]["value"] == 10.0
+
+
+@pytest.mark.parametrize(("requested_level", "expected"), [
+    ("province", None),
+    ("region", "region_level_mismatch"),
+])
+def test_explicit_level_with_chinese_name_matches_only_the_same_level(
+    studio, local, requested_level, expected,
+):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,province,Units,2020\nSSP3,SC,MtC,10\n",
+    )])
+    correction = _add_correction(
+        "metric,region,region_level,year,value,unit\n"
+        f"CO2 emissions,四川省,{requested_level},2020,15,MtC\n"
+    )
+
+    row = _preview(local, correction["id"], "run-1").json()["data"]["rows"][0]
+    patched, hits = _apply_first_cell(studio)
+    if expected is None:
+        assert row["matched"] is True and row["model"] == 10.0
+        assert row["region_level"] == "province"
+        assert len(hits) == 1 and hits[0].region_level == "province"
+        assert patched[0]["value"] == 15.0
+    else:
+        assert row["matched"] is False and row["reason"] == expected
+        assert hits == []
+        assert patched[0]["value"] == 10.0
+
+
+@pytest.mark.parametrize(("correction_sector", "correction_unit", "expected"), [
+    ("Power", "EJ", "unit_mismatch"),
+    ("Industry", "MtC", "sector_mismatch"),
+])
+def test_chinese_province_name_keeps_unit_and_sector_reasons(
+    studio, local, correction_sector, correction_unit, expected,
+):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,region,sector,Units,2020\n"
+        "SSP3,AH,Power,MtC,10\n",
+    )])
+    correction = _add_correction(
+        "metric,region,sector,year,value,unit\n"
+        f"CO2 emissions,安徽省,{correction_sector},2020,15,{correction_unit}\n"
+    )
+
+    row = _preview(local, correction["id"], "run-1").json()["data"]["rows"][0]
+    assert row["matched"] is False
+    assert row["reason"] == expected
+    assert row["model"] is None
+
+    patched, hits = _apply_first_cell(studio)
+    assert hits == []
+    assert patched[0]["value"] == 10.0
+
+
+def test_correction_upload_accepts_same_province_in_region_and_province_columns(
+    studio, local,
+):
+    _seed_run(studio, results=[(
+        "res-1",
+        "CO2 emissions\nscenario,region,Units,2020\nSSP3,SC,MtC,10\n",
+    )])
+    correction = _add_correction(
+        "metric,region,province,year,value,unit\n"
+        "CO2 emissions,SC,四川省,2020,15,MtC\n"
+    )
+    assert correction["rows"]
+
+    row = _preview(local, correction["id"], "run-1").json()["data"]["rows"][0]
+    assert row["matched"] is True and row["model"] == 10.0
+    assert row["region"] == "SC"
+
+
+def test_chinese_name_uses_same_archive_source_in_preview_and_calculation(studio, local):
+    _seed_archive_run(studio, [{
+        "result_id": "res-arch",
+        "folder": "query-sc",
+        "query_xml": _query_xml(region="SC"),
+        "csv": _archive_csv(region="SC", sector="Power", unit="MtC", value=10.0),
+        "created_at": "2026-01-01T00:00:00+00:00",
+    }])
+    correction = _add_correction(
+        "metric,region,sector,year,value,unit\n"
+        "CO2 emissions,四川省,Power,2021,15,MtC\n"
+    )
+
+    row = _preview(local, correction["id"], "run-arch").json()["data"]["rows"][0]
+    assert row["matched"] is True and row["model"] == 10.0
+    assert row["source_result_id"] == "res-arch"
+    assert row["source_file"] == "results/query-sc/results.csv"
+    assert row["source_query_id"].startswith("query:")
+
+    calc = agent_metrics.calculate_metric({
+        "result_id": "res-arch",
+        "section": "CO2 emissions",
+        "operation": "value",
+        "year": 2021,
+        "filters": {"scenario": "SSP3", "sector": "Power"},
+        "_basis": "corrected",
+    })
+    assert calc["value"] == 15.0
+    assert calc["original_value"] == 10.0
+    assert calc["corrections_applied"] == 1
+    hit, = calc["correction_hits"]
+    assert hit["region"] == "SC"
+    assert hit["archive_result_id"] == "res-arch"
+
+
+def test_preview_with_chinese_full_name_is_read_only(studio, local):
+    _seed_run(studio)
+    correction = _add_correction(
+        "metric,region,year,value,unit\nCO2 emissions,四川省,2020,60,MtC\n"
+    )
+    result_path = studio / "profiles" / "prof-1" / "runs" / "run-1" / "results" / "res-1.csv"
+    parsed_path = agent_assets.corrections_dir() / "parsed" / f"{correction['id']}.json"
+    before = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_size)
+        for path in (result_path, parsed_path)
+    }
+
+    response = _preview(local, correction["id"], "run-1")
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["matched"] == 1
+
+    for path, (content, mtime_ns, size) in before.items():
+        stat = path.stat()
+        assert path.read_bytes() == content
+        assert stat.st_mtime_ns == mtime_ns
+        assert stat.st_size == size
+    assert not (agent_assets.agent_root() / "logs" / "corrections.log").exists()
+
+
+def test_province_table_covers_31_supported_units():
+    from backend.app.services import region_names
+
+    assert len(region_names.PROVINCE_CODES) == 31
+    assert region_names.province_code("四川省") == "sc"
+    assert region_names.province_code("重庆市") == "cq"
+    assert region_names.province_code("山西") == "sx"
+    assert region_names.province_code("陕西") == "sn"
+    assert region_names.province_code("新疆维吾尔自治区") == "xj"
+    assert region_names.province_code("香港") is None
+    assert region_names.province_code("四川市") is None
+
+
 # --------------------------------------------------------------------------- errors
 def test_preview_errors_are_explicit(studio, local):
     correction = _add_correction("metric,region,year,value,unit\nCO2 emissions,四川,2020,60,MtC\n")

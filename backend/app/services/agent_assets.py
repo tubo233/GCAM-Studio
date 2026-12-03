@@ -32,9 +32,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..config import PATHS, chat_template_file
+from .region_names import region_match_key
 
 LOG = logging.getLogger(__name__)
 
@@ -308,7 +309,10 @@ def _rows_from_table(header: list[str], body: list[list[Any]]) -> tuple[list[dic
             continue
         region_vals = {col: record.get(col) for col in region_cols}
         sector_vals = {col: record.get(col) for col in sector_cols}
-        region_scope = _axis_scope(region_vals, tuple(region_cols)) if region_cols else ("", "", "")
+        region_scope = (
+            _axis_scope(region_vals, tuple(region_cols), region_match_key)
+            if region_cols else ("", "", "")
+        )
         sector_scope = _axis_scope(sector_vals, tuple(sector_cols)) if sector_cols else ("", "", "")
         if region_scope is None or sector_scope is None:
             skipped_ambiguous += 1
@@ -623,7 +627,7 @@ def _metric_matches(section: str, metric: str) -> bool:
 
 
 def _region_matches(section_region: str, correction_region: str) -> bool:
-    return _norm_metric(section_region) == _norm_metric(correction_region)
+    return region_match_key(section_region) == region_match_key(correction_region)
 
 
 AGGREGATE_LABELS = {
@@ -1037,7 +1041,7 @@ def correction_identity(row: dict[str, Any]) -> CorrectionIdentity | None:
     metric = _norm_metric(row.get("metric"))
     if year is None or value is None or not metric or not unit:
         return None
-    return (metric, unit, _norm_metric(row.get("region")), _norm_metric(row.get("sector")), year)
+    return (metric, unit, region_match_key(row.get("region")), _norm_metric(row.get("sector")), year)
 
 
 def correction_levels(row: dict[str, Any]) -> AxisLevels:
@@ -1080,14 +1084,18 @@ def _finite_number(value: Any) -> float | None:
         return None
 
 
-def _axis_scope(dimensions: dict[str, Any], keys: tuple[str, ...]) -> tuple[str, str, str] | None:
+def _axis_scope(
+    dimensions: dict[str, Any],
+    keys: tuple[str, ...],
+    normalize: Callable[[Any], str] = _norm_metric,
+) -> tuple[str, str, str] | None:
     pairs = [
         (k, str(dimensions[k]).strip())
         for k in keys
         if dimensions.get(k) is not None and str(dimensions[k]).strip()
     ]
     detailed = [(k, value) for k, value in pairs if _norm_metric(value) not in AGGREGATE_LABELS]
-    if len({_norm_metric(v) for _, v in detailed}) > 1:
+    if len({normalize(v) for _, v in detailed}) > 1:
         # The correction schema can name one member per axis. Matching only
         # the first part of a hierarchy would broadcast a coarse correction.
         return None
@@ -1097,7 +1105,8 @@ def _axis_scope(dimensions: dict[str, Any], keys: tuple[str, ...]) -> tuple[str,
         level, shown = pairs[0]
     else:
         level, shown = "", ""
-    return shown, _norm_metric(shown), level
+    # The normalizer only supplies the match key; ``shown`` keeps the original spelling.
+    return shown, normalize(shown), level
 
 
 def _source_cell_scope(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -1122,7 +1131,7 @@ def _source_cell_scope(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str 
     if any(v and _norm_metric(v) not in AGGREGATE_LABELS for k, v in dimensions.items()
            if k not in (*_REGION_KEYS, *_SECTOR_KEYS, "scenario")):
         return None, "unsupported_dimension"
-    region = _axis_scope(dimensions, _REGION_KEYS)
+    region = _axis_scope(dimensions, _REGION_KEYS, region_match_key)
     if region is None:
         return None, "region_ambiguous"
     sector = _axis_scope(dimensions, _SECTOR_KEYS)
