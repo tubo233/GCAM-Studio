@@ -845,3 +845,9 @@
   line-height: 1.3;
   color: var(--gs-text-3);
 }
+
+/* 校正预览：模型值可悬停看来源（取自哪份已归档结果） */
+.gsagt-preview__src {
+  cursor: help;
+  border-bottom: 1px dotted var(--gs-text-3);
+}

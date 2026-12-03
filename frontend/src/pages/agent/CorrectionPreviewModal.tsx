@@ -4,7 +4,7 @@ import { apiGet } from '../../api'
 import { CorrectionItem } from '../../components/AgentAssetLists'
 import { isMissingEndpoint, serverError } from './sessions'
 import { reasonBreakdown, unmatchedReason } from './correctionReasons'
-import { cleanText, fmtNum, fmtSignedPct } from './format'
+import { cleanText, fmtLocalTime, fmtNum, fmtSignedPct } from './format'
 import type { RunInfo } from '../../types'
 
 type PreviewRow = {
@@ -18,6 +18,9 @@ type PreviewRow = {
   matched?: boolean
   /** 未匹配时的原因代码（B7），见 correctionReasons.ts */
   reason?: string | null
+  /** 模型值取自哪份已归档结果（B7-fix） */
+  source_result_name?: string | null
+  source_created_at?: string | null
 }
 
 type PreviewData = {
@@ -79,7 +82,7 @@ function unavailableHint(code: string): string {
 
 function runLabel(run: RunInfo): string {
   const name = cleanText(run.scenario_name || run.run_id)
-  const when = run.created_at ? ` · ${String(run.created_at).replace('T', ' ').slice(0, 16)}` : ''
+  const when = run.created_at ? ` · ${fmtLocalTime(run.created_at)}` : ''
   const noDb = run.results_available === false ? ' · 无结果库' : ''
   return `${name}${when}${noDb}`
 }
@@ -274,7 +277,26 @@ export default function CorrectionPreviewModal({
                 { title: '地区', dataIndex: 'region', width: 76, render: (value) => cleanText(value || '—') },
                 { title: '年份', dataIndex: 'year', width: 64, render: (value) => (value == null || value === '' ? '—' : String(value)) },
                 { title: '单位', dataIndex: 'unit', width: 84, render: (value) => cleanText(value || '—') },
-                { title: '模型预测', dataIndex: 'model', width: 110, align: 'right', render: (value) => fmtNum(value) },
+                {
+                  title: '模型预测',
+                  dataIndex: 'model',
+                  width: 110,
+                  align: 'right',
+                  render: (value, row) => {
+                    // 悬停说明模型值取自哪份已归档结果：「来自 查询 1 条 · 2026-11-11 17:12」
+                    const from = [cleanText(row.source_result_name || ''), fmtLocalTime(row.source_created_at)]
+                      .filter(Boolean)
+                      .join(' · ')
+                    if (!from || value == null) return fmtNum(value)
+                    return (
+                      <Tooltip title={`来自 ${from}`}>
+                        <span className="gsagt-preview__src" tabIndex={0}>
+                          {fmtNum(value)}
+                        </span>
+                      </Tooltip>
+                    )
+                  },
+                },
                 { title: '真实值', dataIndex: 'actual', width: 110, align: 'right', render: (value) => fmtNum(value) },
                 {
                   title: '差异 %',

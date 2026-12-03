@@ -23,6 +23,16 @@ export function fmtSignedPct(value: unknown): string {
   return `${n > 0 ? '+' : ''}${n.toFixed(1)}%`
 }
 
+/** 后端的 ISO 时间（带时区，多为 UTC）→ 本机时间「2026-11-11 16:05」；读不出来时原样截前 16 位 */
+export function fmtLocalTime(value: unknown): string {
+  const text = String(value ?? '').trim()
+  if (!text) return ''
+  const date = new Date(text)
+  if (Number.isNaN(date.getTime())) return text.replace('T', ' ').slice(0, 16)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 /** 年份列表 → 「2020–2025」/「2020」 */
 export function yearRange(years?: Array<number | string> | null): string {
   const list = (years || [])
