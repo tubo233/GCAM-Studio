@@ -1,0 +1,754 @@
+/* 2.5 配置文件与关联（设计说明 §6）：三栏工作台里的左栏（组件列表 + 全部运行设置）与右栏（关联链路）。
+   颜色只用 --gs-* 变量；卡片内部分组用分隔线，不再套卡片。 */
+
+.gs-cfg {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* ---------------------------------------------------------------- 6.1 顶部摘要卡 */
+.gs-cfg .gs-cfg__head {
+  padding: 16px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.gs-cfg__head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.gs-cfg .gs-cfg__head-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--gs-text);
+  word-break: break-all;
+}
+
+.gs-cfg__head-meta {
+  font-size: 12.5px;
+  color: var(--gs-text-2);
+}
+
+.gs-cfg__meta-warn {
+  color: var(--gs-warn-ink);
+  font-weight: 600;
+  font-style: normal;
+}
+
+.gs-cfg__meta-accent {
+  color: var(--gs-accent);
+  font-weight: 600;
+  font-style: normal;
+}
+
+.gs-cfg__btn {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.gs-cfg__btn:hover:not(:disabled) {
+  border-color: var(--gs-accent-mid);
+  color: var(--gs-accent-ink);
+}
+
+.gs-cfg__btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.gs-cfg__btn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.gs-cfg__placeholder {
+  padding: 22px 24px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.gs-cfg__placeholder-text {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--gs-text-3);
+}
+
+/* ---------------------------------------------------------------- 两栏 */
+.gs-cfg__cols {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.gs-cfg__main {
+  flex: 1 1 600px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ---------------------------------------------------------------- 6.2 组件列表卡 */
+.gs-cfg__comps {
+  padding: 14px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gs-cfg__filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px 4px;
+}
+
+.gs-cfg__comps-title {
+  margin: 0 8px 0 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--gs-text);
+}
+
+.gs-cfg__chip {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text-2);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.gs-cfg__chip:hover {
+  border-color: var(--gs-accent-mid);
+  color: var(--gs-text);
+}
+
+.gs-cfg__chip[aria-pressed='true'] {
+  background: var(--gs-text);
+  border-color: var(--gs-text);
+  color: var(--gs-card);
+  font-weight: 600;
+}
+
+.gs-cfg__chip:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.gs-cfg__search.ant-input-affix-wrapper,
+.gs-cfg__search.ant-input {
+  flex: 1 1 140px;
+  min-width: 120px;
+  height: 30px;
+  border-radius: 8px;
+  border-color: var(--gs-input-border);
+  font-size: 12.5px;
+}
+
+.gs-cfg__search.ant-input-affix-wrapper {
+  padding: 0 11px;
+}
+
+.gs-cfg__search .ant-input {
+  font-size: 12.5px;
+}
+
+.gs-cfg__group {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--gs-divider);
+}
+
+.gs-cfg__group-head {
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  text-align: left;
+}
+
+.gs-cfg__group-head:hover {
+  background: var(--gs-subtle);
+}
+
+.gs-cfg__group-head:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: -2px;
+}
+
+.gs-cfg__caret {
+  width: 12px;
+  font-size: 11px;
+  color: var(--gs-muted);
+}
+
+.gs-cfg__group-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.gs-cfg__group-count {
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-cfg__rows {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 6px;
+}
+
+.gs-cfg__row {
+  display: grid;
+  grid-template-columns: 34px 150px minmax(0, 1fr) auto 20px auto;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.gs-cfg__row:hover {
+  background: var(--gs-subtle);
+}
+
+.gs-cfg__row.is-selected {
+  background: var(--gs-accent-soft);
+}
+
+.gs-cfg__row:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: -2px;
+}
+
+.gs-cfg .gs-cfg__idx {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+}
+
+.gs-cfg__name {
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-cfg .gs-cfg__file {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-cfg__tag {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.gs-cfg__tag .gs-chip {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.gs-cfg__dup-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--gs-warn-ink);
+}
+
+.gs-cfg__acts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  visibility: hidden;
+}
+
+.gs-cfg__row:hover .gs-cfg__acts,
+.gs-cfg__row:focus-within .gs-cfg__acts,
+.gs-cfg__row.is-selected .gs-cfg__acts {
+  visibility: visible;
+}
+
+.gs-cfg__act {
+  appearance: none;
+  cursor: pointer;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--gs-text-3);
+  font-size: 12px;
+}
+
+.gs-cfg__act:hover:not(:disabled) {
+  background: var(--gs-card);
+  border-color: var(--gs-input-border);
+  color: var(--gs-accent-ink);
+}
+
+.gs-cfg__act--danger:hover:not(:disabled) {
+  color: var(--gs-err-ink);
+  border-color: var(--gs-err-border);
+}
+
+.gs-cfg__act:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.gs-cfg__act:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.gs-cfg__empty {
+  margin: 0;
+  padding: 10px;
+  font-size: 12.5px;
+  color: var(--gs-text-3);
+}
+
+/* ---------------------------------------------------------------- 6.3 全部运行设置 */
+.gs-cfg__settings {
+  padding: 16px 20px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gs-cfg__settings-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gs-cfg__settings-summary {
+  font-size: 12.5px;
+  color: var(--gs-text-3);
+}
+
+.gs-cfg__setgroup {
+  display: flex;
+  flex-direction: column;
+}
+
+.gs-cfg__setgroup-head {
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+
+.gs-cfg__setgroup-head:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.gs-cfg__setgroup-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gs-text-3);
+}
+
+.gs-cfg__set {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 220px;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--gs-divider);
+}
+
+.gs-cfg__set-label {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.gs-cfg__set-name {
+  font-size: 13px;
+}
+
+.gs-cfg .gs-cfg__set-key {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+  word-break: break-all;
+}
+
+.gs-cfg .gs-cfg__set-key--solo {
+  font-size: 13px;
+  color: var(--gs-text);
+}
+
+.gs-cfg__set-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.gs-cfg__inp {
+  box-sizing: border-box;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.gs-cfg__inp:focus {
+  outline: none;
+  border-color: var(--gs-accent);
+  box-shadow: 0 0 0 3px var(--gs-accent-soft);
+}
+
+.gs-cfg .gs-cfg__inp--mono {
+  font-family: var(--gs-font-mono);
+  font-size: 11.5px;
+}
+
+.gs-cfg__inp--num {
+  text-align: right;
+}
+
+.gs-cfg__switch {
+  appearance: none;
+  cursor: pointer;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--gs-input-border);
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.gs-cfg__switch.is-on {
+  background: var(--gs-accent);
+  justify-content: flex-end;
+}
+
+.gs-cfg__switch:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 2px;
+}
+
+.gs-cfg__knob {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--gs-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
+.gs-cfg__savebar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--gs-divider);
+}
+
+.gs-cfg__savebar-text {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--gs-warn-ink);
+}
+
+/* ---------------------------------------------------------------- 6.2 右栏：关联链路 */
+.gs-cfg__aside {
+  flex: 0 0 380px;
+  box-sizing: border-box;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  position: sticky;
+  top: 16px;
+}
+
+@media (max-width: 1180px) {
+  .gs-cfg__aside {
+    flex: 1 1 100%;
+    position: static;
+  }
+}
+
+.gs-cfg__aside-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.gs-cfg__aside-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.gs-cfg .gs-cfg__aside-file {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+  word-break: break-all;
+}
+
+.gs-cfg__aside-empty {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--gs-text-3);
+}
+
+.gs-cfg__aside-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--gs-text-3);
+}
+
+.gs-cfg__chain {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.gs-cfg__chain-item {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 10px;
+}
+
+.gs-cfg__chain-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.gs-cfg__badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.gs-cfg__badge--muted {
+  background: var(--gs-muted-soft);
+  color: var(--gs-text-2);
+}
+
+.gs-cfg__badge--accent {
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-ink);
+}
+
+.gs-cfg__badge--warn {
+  background: var(--gs-warn-soft);
+  color: var(--gs-warn-ink);
+}
+
+.gs-cfg__chain-line {
+  flex: 1 1 auto;
+  width: 2px;
+  min-height: 16px;
+  background: var(--gs-border);
+}
+
+.gs-cfg__chain-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 12px;
+  min-width: 0;
+}
+
+.gs-cfg__chain-kind {
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-cfg .gs-cfg__chain-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  word-break: break-all;
+}
+
+.gs-cfg button.gs-cfg__chain-name,
+.gs-cfg button.gs-cfg__chain-sub {
+  appearance: none;
+  cursor: pointer;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  color: var(--gs-accent-ink);
+}
+
+.gs-cfg button.gs-cfg__chain-name:hover,
+.gs-cfg button.gs-cfg__chain-sub:hover {
+  text-decoration: underline;
+}
+
+.gs-cfg button.gs-cfg__chain-name:focus-visible,
+.gs-cfg button.gs-cfg__chain-sub:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.gs-cfg__chain-subs {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.gs-cfg .gs-cfg__chain-sub {
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.gs-cfg__chain-more {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+}
+
+.gs-cfg__aside-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--gs-divider);
+}
+
+.gs-cfg__aside-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.gs-cfg__fieldchips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gs-cfg__fieldchip {
+  appearance: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-ink);
+}
+
+.gs-cfg__fieldchip:hover {
+  background: var(--gs-accent-mid);
+}
+
+.gs-cfg__fieldchip:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.gs-cfg__aside-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---------------------------------------------------------------- 只读摘要弹窗 */
+.gs-cfg__modal-note {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--gs-text-3);
+}
+
+.gs-cfg .gs-cfg__xml {
+  margin: 0;
+  max-height: 60vh;
+  overflow: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--gs-border);
+  border-radius: 10px;
+  background: var(--gs-subtle);
+  font-family: var(--gs-font-mono);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre;
+  color: var(--gs-text-2);
+}

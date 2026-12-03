@@ -115,7 +115,7 @@ export default function PathBrowser({
         <Typography.Text ellipsis style={{ maxWidth: 560 }}>{atDrives ? '此电脑' : current}</Typography.Text>
       </Space>
       <Spin spinning={loading}>
-        <div style={{ maxHeight: 420, overflow: 'auto', border: '1px solid #f0f0f0', borderRadius: 6 }}>
+        <div style={{ maxHeight: 420, overflow: 'auto', border: '1px solid var(--gs-divider)', borderRadius: 6 }}>
           {atDrives && drives.map((drive) => (
             <Button key={drive.path} type="text" block style={{ textAlign: 'left' }} icon={<FolderOpenOutlined />} onClick={() => loadDir(drive.path).catch((err) => message.error(errorText(err, '无法打开磁盘')))}>
               {drive.name}

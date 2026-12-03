@@ -13,19 +13,19 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       locale={zhCN}
       theme={{
         token: {
-          colorPrimary: '#0E7C6B',
-          colorSuccess: '#0E7C6B',
-          colorInfo: '#2563EB',
+          colorPrimary: '#1F4E8C',
+          colorSuccess: '#12805C',
+          colorInfo: '#2B66C2',
           colorWarning: '#D97706',
           colorError: '#D92D20',
-          colorLink: '#0B5D50',
+          colorLink: '#173A6A',
           colorText: '#111827',
           colorTextSecondary: '#3F4654',
           colorTextTertiary: '#5F6673',
-          colorBorder: '#D0D5DD',
-          colorBorderSecondary: '#E5E7EB',
-          colorSplit: '#EEF0F3',
-          colorBgLayout: '#F4F5F7',
+          colorBorder: '#CDD5DF',
+          colorBorderSecondary: '#E3E8EF',
+          colorSplit: '#EDF1F5',
+          colorBgLayout: '#F5F7FA',
           colorBgContainer: '#FFFFFF',
           borderRadius: 10,
           borderRadiusLG: 14,
@@ -39,21 +39,21 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         components: {
           Layout: {
             siderBg: '#FFFFFF',
-            bodyBg: '#F4F5F7',
+            bodyBg: '#F5F7FA',
             headerBg: '#FFFFFF',
           },
           Card: {
             headerFontSize: 15,
           },
           Menu: {
-            itemSelectedBg: '#E7F2F0',
-            itemSelectedColor: '#0B5D50',
+            itemSelectedBg: '#EDF2FA',
+            itemSelectedColor: '#173A6A',
             itemBorderRadius: 9,
           },
           Table: {
-            headerBg: '#F8F9FB',
+            headerBg: '#F9FAFB',
             headerColor: '#5F6673',
-            borderColor: '#EEF0F3',
+            borderColor: '#EDF1F5',
           },
           Button: {
             primaryShadow: 'none',

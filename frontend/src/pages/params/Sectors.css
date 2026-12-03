@@ -1,0 +1,569 @@
+/* ===== 2.3 部门与技术：三栏工作台（§4，尺寸按 Params23 画板） =====
+   三块各自是一张 .gs-card，外面不再包一层卡片，页面底色直接从 16px 的缝里露出来。
+   选择器带 .gs-param-page 前缀：styles.css 里场景设定页的同名 .gs-sct 是白卡片样式，
+   不这样做两边会互相覆盖（白卡套三栏 / 三栏被压成竖排）。 */
+
+.gs-param-page .gs-sct {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 16px;
+  min-width: 0;
+  /* 覆盖 styles.css 里 .gs-sct 的卡片外观：这一层只是排版用的容器 */
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* ---------- 左：部门树 ---------- */
+.gs-sct__rail {
+  flex: 0 0 250px;
+  box-sizing: border-box;
+  padding: 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  position: sticky;
+  top: 16px;
+  max-height: calc(100vh - 32px);
+  overflow: hidden;
+}
+
+.gs-sct__search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin: 0 4px 8px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+}
+
+.gs-sct__search svg {
+  flex: none;
+  color: var(--gs-text-3);
+  font-size: 14px;
+}
+
+.gs-sct__search input {
+  border: 0;
+  outline: 0;
+  font: inherit;
+  font-size: 12.5px;
+  width: 100%;
+  min-width: 0;
+  background: transparent;
+  color: var(--gs-text);
+}
+
+.gs-sct__search:focus-within {
+  border-color: var(--gs-accent);
+}
+
+.gs-sct__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.gs-sct__node {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--gs-text-2);
+  font-size: 13px;
+  min-width: 0;
+}
+
+.gs-sct__node--top {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--gs-text);
+}
+
+.gs-sct__node:hover {
+  background: var(--gs-muted-soft);
+}
+
+.gs-sct__node[aria-current='true'] {
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-ink);
+}
+
+.gs-sct__node:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: -2px;
+}
+
+.gs-sct__caret {
+  flex: none;
+  width: 12px;
+  font-size: 11px;
+  color: var(--gs-muted);
+  line-height: 1;
+}
+
+.gs-sct__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-sct__count {
+  flex: none;
+  font-family: var(--gs-font-mono);
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.gs-sct__railnote {
+  margin: 8px 6px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--gs-text-3);
+}
+
+/* ---------- 中：参数表 ---------- */
+.gs-sct__main {
+  flex: 1 1 520px;
+  min-width: 0;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gs-param-page .gs-sct__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.gs-sct__headbox {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.gs-param-page .gs-sct__title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--gs-text);
+}
+
+.gs-sct__crumb {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--gs-text-3);
+}
+
+.gs-sct__filebtn {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  max-width: 230px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gs-sct__filebtn:hover {
+  border-color: var(--gs-accent-mid);
+  color: var(--gs-accent-ink);
+}
+
+.gs-sct__filebtn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.gs-sct__filepick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gs-sct__filecount {
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-sct__fileitem {
+  display: inline-block;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+
+/* 参数类别切换（小号 gs-param__seg） */
+.gs-sct__cats {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--gs-seg-bg);
+}
+
+.gs-sct__cat {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  height: 30px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--gs-text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.gs-sct__cat[aria-pressed='true'] {
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.1);
+}
+
+.gs-sct__cat:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+/* 筛选行 */
+.gs-sct__filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.gs-sct__sel .ant-select-selector {
+  height: 32px !important;
+  border-radius: 8px !important;
+  border-color: var(--gs-input-border) !important;
+}
+
+.gs-sct__sel .ant-select-selection-item,
+.gs-sct__sel .ant-select-selection-placeholder {
+  line-height: 30px !important;
+  font-size: 12.5px !important;
+}
+
+.gs-sct__searchinput {
+  flex: 1 1 160px;
+  min-width: 140px;
+  max-width: 260px;
+  height: 32px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.gs-sct__searchinput .anticon {
+  color: var(--gs-text-3);
+}
+
+.gs-sct__changed {
+  margin-left: auto;
+  flex: none;
+}
+
+/* 表格 */
+.gs-sct__tblwrap {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.gs-sct__tbl .ant-table {
+  background: transparent;
+  font-size: 12.5px;
+}
+
+.gs-sct__tbl .ant-table-thead > tr > th {
+  background: var(--gs-subtle);
+  color: var(--gs-text-3);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  padding: 8px 10px !important;
+  border-bottom: 1px solid var(--gs-border);
+}
+
+.gs-sct__tbl .ant-table-thead > tr > th::before {
+  display: none !important;
+}
+
+.gs-sct__tbl .ant-table-tbody > tr > td {
+  height: 36px;
+  padding: 0 10px !important;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--gs-divider);
+  font-variant-numeric: tabular-nums;
+}
+
+.gs-sct__tbl .ant-table-cell {
+  border-inline-start: 0 !important;
+}
+
+.gs-sct__tbl .ant-table-tbody > tr {
+  cursor: pointer;
+}
+
+.gs-sct__tbl .ant-table-tbody > tr.is-selected > td {
+  background: var(--gs-accent-soft) !important;
+}
+
+.gs-sct__tbl .ant-table-tbody > tr.is-selected > td.is-changed {
+  background: var(--gs-warn-soft) !important;
+}
+
+.gs-sct__tbl .ant-table-tbody > tr > td.is-changed {
+  background: var(--gs-warn-soft) !important;
+}
+
+.gs-sct__tbl .ant-table-placeholder {
+  background: transparent;
+}
+
+.gs-sct__tbl .ant-table-placeholder > td {
+  border-bottom: 0 !important;
+}
+
+.gs-sct__tbl .ant-table-body {
+  min-height: 300px;
+}
+
+.gs-sct__tbl .gs-sct__tech {
+  font-size: 12px;
+}
+
+.gs-sct__orig {
+  color: var(--gs-text-3);
+}
+
+/* 可编辑的「当前值」 */
+.gs-sct__val {
+  width: 100%;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: right;
+  color: var(--gs-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.gs-sct__val:hover:not(:disabled) {
+  border-color: var(--gs-input-border);
+}
+
+.gs-sct__val:focus {
+  outline: none;
+  border-color: var(--gs-accent);
+  background: var(--gs-card);
+}
+
+.gs-sct__val:disabled {
+  color: var(--gs-muted);
+}
+
+.gs-sct__tbl tr > td.is-changed .gs-sct__val {
+  color: var(--gs-warn-ink);
+  font-weight: 600;
+}
+
+/* 底部：操作提示 + 批量修改 / 分页（尺寸按 Params23 画板）
+   表格与底部之间是一条 1px 分隔线 + 12px 上内边距，两行竖排、间距 10。 */
+.gs-sct__foot {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--gs-divider);
+}
+
+.gs-sct__hint {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--gs-text-3);
+}
+
+.gs-sct__footrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  font-size: 12.5px;
+  color: var(--gs-text-2);
+}
+
+/* 左侧这一组永不换行：控件一律 flex: none，窄屏时整组换到下一行 */
+.gs-sct__batch {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.gs-sct__batch > * {
+  flex: none;
+}
+
+.gs-sct__batch strong {
+  color: var(--gs-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.gs-sct__opsel {
+  width: 92px !important;
+  flex: none;
+}
+
+.gs-sct__opsel .ant-select-selector {
+  height: 32px !important;
+  border-radius: 8px !important;
+  border-color: var(--gs-input-border) !important;
+}
+
+.gs-sct__opsel .ant-select-selection-item {
+  line-height: 30px !important;
+  font-size: 12.5px !important;
+}
+
+.gs-sct__opinput.ant-input {
+  width: 80px;
+  flex: none;
+  height: 32px;
+  border-radius: 8px;
+  border-color: var(--gs-input-border);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gs-sct__apply.ant-btn {
+  flex: none;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.gs-sct__pager {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.gs-sct__range {
+  color: var(--gs-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.gs-sct__error {
+  margin: 0;
+  padding: 14px 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--gs-err-ink);
+}
+
+/* ---------- 右：图表 ---------- */
+/* 图表卡由 RowChart 里的 SeriesChartPanel 渲染（宽度写在内联样式里），这里按画板改成 330 */
+.gs-sct > .gs-seriespanel {
+  flex: 0 0 330px !important;
+  width: 330px !important;
+  box-sizing: border-box;
+  position: sticky;
+  top: 16px;
+}
+
+.gs-sct__src {
+  color: var(--gs-text-3);
+}
+
+.gs-sct__srclink {
+  margin-left: auto;
+}
+
+.gs-sct__notice {
+  padding: 24px;
+  font-size: 13px;
+  color: var(--gs-text-2);
+}
+
+/* 窄屏（< 1280）：图表卡换行到参数表下面；部门树占满一行并取消粘性 */
+@media (max-width: 1279.98px) {
+  .gs-param-page .gs-sct {
+    flex-wrap: wrap;
+  }
+
+  .gs-sct__rail {
+    position: static;
+    flex: 1 1 100%;
+    max-height: 320px;
+  }
+
+  .gs-sct__main {
+    flex: 1 1 100%;
+  }
+
+  .gs-sct > .gs-seriespanel {
+    position: static;
+    flex: 1 1 100% !important;
+    width: auto !important;
+    max-width: none;
+  }
+}

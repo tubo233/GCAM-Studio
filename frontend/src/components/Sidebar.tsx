@@ -10,11 +10,13 @@ import {
   SettingOutlined,
   SwapOutlined,
 } from '@ant-design/icons'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useProfiles } from '../context/ProfileContext'
 import { describeWorkflowSteps, useWorkflowStatus } from '../context/WorkflowStatusContext'
+import { useCapabilities } from '../context/CapabilitiesContext'
 import { isLocalConsole } from '../localAccess'
 import PeriodProgress, { periodInfo } from './PeriodProgress'
+import { PARAM_VIEWS, paramViewPath, parseParamView } from '../pages/params/SubNav'
 
 /** 步骤状态小字的色调 -> 样式修饰名 */
 function subMod(tone: string): string {
@@ -24,9 +26,14 @@ function subMod(tone: string): string {
 export default function Sidebar() {
   const nav = useNavigate()
   const { pathname } = useLocation()
+  const [searchParams] = useSearchParams()
   const { profiles, active, activeId, setActiveId, reload } = useProfiles()
   const status = useWorkflowStatus()
+  const { canUseAgent } = useCapabilities()
   const localConsole = isLocalConsole()
+
+  // 第 2 步的 5 个子页（与页头子导航同一份口径）
+  const paramView = parseParamView(searchParams.get('view'))
 
   const [pickerOpen, setPickerOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -198,26 +205,45 @@ export default function Sidebar() {
           const isActive = onPath(step.match)
           const isDone = !isActive && step.done
           return (
-            <button
-              key={step.num}
-              type="button"
-              className={`gs-side__step${isActive ? ' gs-side__step--active' : ''}`}
-              aria-current={isActive ? 'page' : undefined}
-              onClick={() => nav(step.to)}
-            >
-              <span
-                className={`gs-side__step-num${isActive ? ' gs-side__step-num--active' : isDone ? ' gs-side__step-num--done' : ''}`}
-                aria-hidden="true"
+            <React.Fragment key={step.num}>
+              <button
+                type="button"
+                className={`gs-side__step${isActive ? ' gs-side__step--active' : ''}`}
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => nav(step.to)}
               >
-                {isDone ? <CheckOutlined style={{ fontSize: 12 }} /> : step.num}
-              </span>
-              <span className="gs-side__step-body">
-                <span className="gs-side__step-title">{step.title}</span>
-                <span className={`gs-side__step-sub${subMod(step.subTone) ? ` ${subMod(step.subTone)}` : ''}`}>
-                  {step.sub}
+                <span
+                  className={`gs-side__step-num${isActive ? ' gs-side__step-num--active' : isDone ? ' gs-side__step-num--done' : ''}`}
+                  aria-hidden="true"
+                >
+                  {isDone ? <CheckOutlined style={{ fontSize: 12 }} /> : step.num}
                 </span>
-              </span>
-            </button>
+                <span className="gs-side__step-body">
+                  <span className="gs-side__step-title">{step.title}</span>
+                  <span className={`gs-side__step-sub${subMod(step.subTone) ? ` ${subMod(step.subTone)}` : ''}`}>
+                    {step.sub}
+                  </span>
+                </span>
+              </button>
+              {step.num === 2 && isActive && (
+                <div className="gs-side__sub" aria-label="参数与数据子页">
+                  {PARAM_VIEWS.map((entry) => (
+                    <button
+                      key={entry.key}
+                      type="button"
+                      className={`gs-side__subitem${paramView === entry.key ? ' is-active' : ''}`}
+                      aria-current={paramView === entry.key ? 'page' : undefined}
+                      onClick={() => nav(paramViewPath(entry.key))}
+                    >
+                      <span className="gs-side__subnum" aria-hidden="true">
+                        {entry.num}
+                      </span>
+                      {entry.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </React.Fragment>
           )
         })}
       </div>
@@ -236,7 +262,7 @@ export default function Sidebar() {
           <span>情景库</span>
           <span className="gs-side__item-meta">{profiles.length}</span>
         </button>
-        {localConsole && (
+        {canUseAgent && (
           <button
             type="button"
             className={`gs-side__item${agentActive ? ' gs-side__item--active' : ''}`}

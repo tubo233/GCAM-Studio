@@ -35,7 +35,9 @@ import { useWorkflowStatus } from '../context/WorkflowStatusContext'
 import LogConsole from '../components/LogConsole'
 import { StepHeader } from '../components/WorkflowChrome'
 import { describeRunStatus, toneClass } from '../utils/runStatus'
-import type { Job, PreflightReport, RunInfo } from '../types'
+import { fixToPath, issueFixes } from '../utils/fixTargets'
+import type { Job, PreflightFix, PreflightIssue, PreflightReport, RunInfo } from '../types'
+import '../components/PreflightPanel.css'
 
 type RunMode = 'full' | 'fast' | 'dry'
 
@@ -143,6 +145,92 @@ function preflightBasis(report?: PreflightReport | null) {
             : '本次运行配置'
   const when = relativeTime(report.checked_at)
   return `${kind}${source?.message ? ` · ${source.message}` : ''}${when ? ` · ${when}` : ''}`
+}
+
+/** 处理建议的原文：后端可能放在 hint 或 detail 里。 */
+function issueHint(issue: PreflightIssue) {
+  const raw = issue as PreflightIssue & { hint?: string }
+  return raw.hint || issue.detail || ''
+}
+
+/** 处理建议：默认只显示前两行，超出时给「展开 / 收起」（设计说明 §7）。 */
+function IssueHint({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  const [clipped, setClipped] = useState(false)
+  const ref = useRef<HTMLParagraphElement | null>(null)
+
+  useEffect(() => {
+    if (open) return
+    const el = ref.current
+    if (!el) return
+    const measure = () => {
+      if (el.scrollHeight - el.clientHeight > 1) setClipped(true)
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [open, text])
+
+  if (!text) return null
+  return (
+    <>
+      <p ref={ref} className={`pfx-hint${open ? '' : ' pfx-hint--clamp'}`}>
+        {text}
+      </p>
+      {(clipped || open) && (
+        <button
+          type="button"
+          className="pfx-hint__toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
+          {open ? '收起' : '展开'}
+        </button>
+      )}
+    </>
+  )
+}
+
+/** 「去修改」按钮行：主按钮对应 fixes[0]，其余 fixes 是次要文字按钮（§7）。 */
+function IssueFixButtons({ issue }: { issue: PreflightIssue }) {
+  const navigate = useNavigate()
+  const fixes = issueFixes(issue)
+  if (!fixes.length) return null
+  const go = (fix: PreflightFix) => {
+    const path = fixToPath(fix)
+    if (path) navigate(path)
+  }
+  const [primary, ...others] = fixes
+  return (
+    <div className="pfx-actions">
+      <button type="button" className="pfx-primary" onClick={() => go(primary)}>
+        去修改：{primary.label}
+      </button>
+      {others.map((fix, index) => (
+        <button
+          type="button"
+          key={`${fix.view}-${index}`}
+          className="pfx-link"
+          onClick={() => go(fix)}
+        >
+          {fix.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/** 提醒项右侧的「去看看」：只在有跳转目标时出现。 */
+function ReminderFixButton({ issue }: { issue: PreflightIssue }) {
+  const navigate = useNavigate()
+  const fix = issueFixes(issue)[0]
+  const path = fix ? fixToPath(fix) : ''
+  if (!path) return null
+  return (
+    <button type="button" className="pfx-look" onClick={() => navigate(path)}>
+      去看看
+    </button>
+  )
 }
 
 function failureNote(run: RunInfo) {
@@ -924,24 +1012,22 @@ export default function Runs() {
             </div>
 
             {pfBlocking ? (
-              <div className="gs-runs__pf-errors" role="alert">
+              <div className="pfx-issues" role="alert">
                 {pfErrors.map((issue, index) => (
                   <div key={`${issue.code}-${index}`}>
-                    <p className="gs-runs__pf-err-text">{issue.message}</p>
-                    {(issue.detail || (issue as PreflightReport['errors'][number] & { hint?: string }).hint) && (
-                      <p className="gs-runs__pf-err-hint">
-                        {issue.detail || (issue as PreflightReport['errors'][number] & { hint?: string }).hint}
-                      </p>
-                    )}
+                    <p className="pfx-issue__text">{issue.message}</p>
+                    <IssueHint text={issueHint(issue)} />
+                    <IssueFixButtons issue={issue} />
                   </div>
                 ))}
               </div>
             ) : pfReminders.length > 0 ? (
-              <ul className="gs-runs__pf-list">
+              <ul className="pfx-list">
                 {pfReminders.map((issue, index) => (
-                  <li key={`${issue.code}-${index}`}>
+                  <li className="pfx-warn" key={`${issue.code}-${index}`}>
                     <span className="gs-runs__pf-dot" aria-hidden="true" />
-                    <span>{issue.message}</span>
+                    <span className="pfx-warn__text">{issue.message}</span>
+                    <ReminderFixButton issue={issue} />
                   </li>
                 ))}
               </ul>

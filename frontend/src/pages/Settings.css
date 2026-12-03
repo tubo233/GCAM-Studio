@@ -187,11 +187,11 @@
 }
 
 .gs-set-status--ok {
-  color: var(--gs-accent-ink);
+  color: var(--gs-ok-ink);
 }
 
 .gs-set-status--ok .gs-set-status__dot {
-  background: var(--gs-accent);
+  background: var(--gs-ok);
 }
 
 .gs-set-status--err {
@@ -216,7 +216,7 @@
 
 .gs-set-status--run .gs-set-status__dot {
   background: var(--gs-run);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+  box-shadow: 0 0 0 3px rgba(43, 102, 194, 0.18);
 }
 
 .gs-set-status--plain {
@@ -243,8 +243,8 @@
 }
 
 .gs-set-note--ok {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-ink);
+  background: var(--gs-ok-soft);
+  color: var(--gs-ok-ink);
 }
 
 .gs-set-note--warn {
@@ -423,7 +423,7 @@
 }
 
 .gs-set-field:focus {
-  outline: 2px solid rgba(14, 124, 107, 0.18);
+  outline: 2px solid var(--gs-accent-soft);
   border-color: var(--gs-accent);
 }
 
@@ -600,7 +600,7 @@ select.gs-set-field {
 }
 
 .gs-set-check--ok .gs-set-check__icon {
-  color: var(--gs-accent);
+  color: var(--gs-ok);
 }
 
 .gs-set-check--err .gs-set-check__icon {
@@ -700,7 +700,7 @@ select.gs-set-field {
 }
 
 .gs-set-radio__status--ok {
-  color: var(--gs-accent-ink);
+  color: var(--gs-ok-ink);
 }
 
 .gs-set-radio__status--off {
@@ -955,7 +955,7 @@ select.gs-set-field {
 }
 
 .gs-set-probe__line--ok {
-  color: var(--gs-accent-ink);
+  color: var(--gs-ok-ink);
 }
 
 .gs-set-probe__line--warn {
@@ -1357,7 +1357,7 @@ select.gs-set-field {
 }
 
 .gs-set-summary__dot--ok {
-  background: var(--gs-accent);
+  background: var(--gs-ok);
 }
 
 .gs-set-summary__dot--warn {
@@ -1392,7 +1392,7 @@ select.gs-set-field {
 }
 
 .gs-set-summary__value--ok {
-  color: var(--gs-accent-ink);
+  color: var(--gs-ok-ink);
 }
 
 .gs-set-summary__value--warn {

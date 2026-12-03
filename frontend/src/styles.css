@@ -1,14 +1,21 @@
 /* ===== 设计令牌（颜色只用来表达状态） ===== */
+/* 0.3「深蓝学术」方案 B（设计说明 §10.1）：主色只用于主按钮 / 当前导航 / 选中态 /
+   单序列图表；表示“成功 / 已完成 / 通过 / 就绪 / 已收敛 / 已连接”一律用 ok 三个变量。 */
 :root {
-  /* 主色 / 完成 / 成功（teal） */
-  --gs-accent: #0E7C6B;
-  --gs-accent-soft: #E7F2F0;
-  --gs-accent-ink: #0B5D50;
+  /* 主色（深蓝学术） */
+  --gs-accent: #1F4E8C;
+  --gs-accent-soft: #EDF2FA;
+  --gs-accent-ink: #173A6A;
+  --gs-accent-mid: #A9BEDD;
   /* 运行中（蓝） */
-  --gs-run: #2563EB;
-  --gs-run-ink: #1D4ED8;
-  --gs-run-soft: #EFF4FF;
-  --gs-run-border: #D5E2FC;
+  --gs-run: #2B66C2;
+  --gs-run-ink: #1F4E8C;
+  --gs-run-soft: #EDF2FA;
+  --gs-run-border: #C9D7EE;
+  /* 成功 / 已收敛 / 通过 / 就绪 / 已连接（绿） */
+  --gs-ok: #12805C;
+  --gs-ok-ink: #0B6447;
+  --gs-ok-soft: #E8F5EF;
   /* 改动 / 提醒（琥珀） */
   --gs-warn: #D97706;
   --gs-warn-ink: #B45309;
@@ -22,14 +29,16 @@
   /* 未确认 / 无目标（中性灰） */
   --gs-muted: #98A2B3;
   --gs-muted-ink: #5F6673;
-  --gs-muted-soft: #F2F4F7;
+  --gs-muted-soft: #F1F4F8;
   /* 中性色 */
-  --gs-bg: #F4F5F7;
+  --gs-bg: #F5F7FA;
   --gs-card: #FFFFFF;
-  --gs-subtle: #F8F9FB;
-  --gs-border: #E5E7EB;
-  --gs-input-border: #D0D5DD;
-  --gs-divider: #EEF0F3;
+  --gs-subtle: #F9FAFB;
+  --gs-border: #E3E8EF;
+  --gs-input-border: #CDD5DF;
+  --gs-divider: #EDF1F5;
+  --gs-seg-bg: #E8ECF2;
+  --gs-agent-ev-border: #C9D7EE;
   --gs-text: #111827;
   --gs-text-2: #3F4654;
   --gs-text-3: #5F6673;
@@ -81,11 +90,11 @@ body {
 }
 
 .gs-status--ok {
-  color: var(--gs-accent-ink);
+  color: var(--gs-ok-ink);
 }
 
 .gs-status--ok .gs-status__dot {
-  background: var(--gs-accent);
+  background: var(--gs-ok);
 }
 
 .gs-status--run {
@@ -94,7 +103,7 @@ body {
 
 .gs-status--run .gs-status__dot {
   background: var(--gs-run);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+  box-shadow: 0 0 0 3px rgba(43, 102, 194, 0.18);
 }
 
 .gs-status--warn {
@@ -137,8 +146,8 @@ body {
 }
 
 .gs-chip--ok {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-ink);
+  background: var(--gs-ok-soft);
+  color: var(--gs-ok-ink);
 }
 
 .gs-chip--run {
@@ -314,13 +323,13 @@ body {
 }
 
 .workflow-step.done {
-  color: var(--gs-accent-ink);
+  color: var(--gs-ok-ink);
 }
 
 .workflow-step.done .step-badge {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-ink);
-  border-color: var(--gs-accent);
+  background: var(--gs-ok-soft);
+  color: var(--gs-ok-ink);
+  border-color: var(--gs-ok);
 }
 
 .workflow-step.active .step-badge {
@@ -391,6 +400,7 @@ body {
 
 .step-header-desc {
   margin: 0;
+  max-width: 760px;
   font-size: 13.5px;
   line-height: 1.5;
   color: var(--gs-text-2);
@@ -426,7 +436,7 @@ body {
 
 .flow-card:hover {
   border-color: var(--gs-accent);
-  box-shadow: 0 4px 12px rgba(14, 124, 107, 0.08);
+  box-shadow: 0 4px 12px rgba(31, 78, 140, 0.08);
   transform: translateY(-1px);
 }
 
@@ -604,7 +614,7 @@ body {
   color: var(--gs-text-3);
 }
 
-.gs-side__hint--ok { color: var(--gs-accent-ink); }
+.gs-side__hint--ok { color: var(--gs-ok-ink); }
 .gs-side__hint--run { color: var(--gs-run-ink); }
 .gs-side__hint--warn { color: var(--gs-warn-ink); }
 .gs-side__hint--err { color: var(--gs-err-ink); }
@@ -618,7 +628,7 @@ body {
   flex: none;
 }
 
-.gs-side__dot--ok { background: var(--gs-accent); }
+.gs-side__dot--ok { background: var(--gs-ok); }
 .gs-side__dot--run { background: var(--gs-run); }
 .gs-side__dot--warn { background: var(--gs-warn); }
 .gs-side__dot--err { background: var(--gs-err); }
@@ -695,7 +705,7 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.gs-side__item-meta--ok { color: var(--gs-accent-ink); }
+.gs-side__item-meta--ok { color: var(--gs-ok-ink); }
 .gs-side__item-meta--err { color: var(--gs-err-ink); }
 
 /* 工作流程步骤项 */
@@ -747,9 +757,9 @@ body {
 }
 
 .gs-side__step-num--done {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-ink);
-  border-color: var(--gs-accent-soft);
+  background: var(--gs-ok-soft);
+  color: var(--gs-ok-ink);
+  border-color: var(--gs-ok-soft);
 }
 
 .gs-side__step-body {
@@ -775,7 +785,7 @@ body {
   color: var(--gs-text-3);
 }
 
-.gs-side__step-sub--ok { color: var(--gs-accent-ink); }
+.gs-side__step-sub--ok { color: var(--gs-ok-ink); }
 .gs-side__step-sub--run { color: var(--gs-run-ink); }
 .gs-side__step-sub--warn { color: var(--gs-warn-ink); }
 .gs-side__step-sub--err { color: var(--gs-err-ink); }
@@ -880,7 +890,7 @@ body {
   height: 7px;
   border-radius: 999px;
   background: var(--gs-run);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+  box-shadow: 0 0 0 3px rgba(43, 102, 194, 0.18);
   flex: none;
 }
 
@@ -930,7 +940,7 @@ body {
 }
 
 /* 状态小字的通用色调（侧栏与总览共用） */
-.gs-tone--ok { color: var(--gs-accent-ink); }
+.gs-tone--ok { color: var(--gs-ok-ink); }
 .gs-tone--run { color: var(--gs-run-ink); }
 .gs-tone--warn { color: var(--gs-warn-ink); }
 .gs-tone--err { color: var(--gs-err-ink); }
@@ -1149,8 +1159,8 @@ body {
 }
 
 .gs-banner--ok {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-ink);
+  background: var(--gs-ok-soft);
+  color: var(--gs-ok-ink);
 }
 
 .gs-banner--muted {
@@ -1250,8 +1260,8 @@ body {
 
 .gs-flow__num--done {
   border-color: transparent;
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-ink);
+  background: var(--gs-ok-soft);
+  color: var(--gs-ok-ink);
 }
 
 .gs-flow__num--next {
@@ -1411,7 +1421,7 @@ body {
   height: 8px;
   border-radius: 999px;
   background: var(--gs-run);
-  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.16);
+  box-shadow: 0 0 0 4px rgba(43, 102, 194, 0.16);
   flex: none;
 }
 
@@ -1485,7 +1495,7 @@ body {
   background: var(--gs-border);
 }
 
-.gs-periods__cell--done { background: var(--gs-accent); }
+.gs-periods__cell--done { background: var(--gs-ok); }
 .gs-periods__cell--run { background: var(--gs-run); }
 
 .gs-periods__scale {
@@ -1575,9 +1585,6 @@ body {
 }
 
 /* ===== T5 情景设定页（gs- 前缀，只在本页使用） ===== */
-:root {
-  --gs-accent-mid: #92C4BC;
-}
 
 .gs-scenario__cols {
   display: flex;
@@ -1647,12 +1654,12 @@ body {
 }
 
 .gs-savepill--ok {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-ink);
+  background: var(--gs-ok-soft);
+  color: var(--gs-ok-ink);
 }
 
 .gs-savepill--ok .gs-savepill__dot {
-  background: var(--gs-accent);
+  background: var(--gs-ok);
 }
 
 /* 左栏卡片 */
@@ -2255,7 +2262,7 @@ body {
   flex: none;
 }
 
-.gs-cov__legend-item--ok { color: var(--gs-accent-ink); }
+.gs-cov__legend-item--ok { color: var(--gs-ok-ink); }
 .gs-cov__legend-item--warn { color: var(--gs-warn-ink); }
 .gs-cov__legend-item--err { color: var(--gs-err-ink); }
 
@@ -2284,8 +2291,8 @@ body {
 }
 
 .gs-cov__note--ok {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-ink);
+  background: var(--gs-ok-soft);
+  color: var(--gs-ok-ink);
 }
 
 .gs-cov__note-title {
@@ -2576,7 +2583,7 @@ body {
   white-space: nowrap;
 }
 
-.gs-change__plus { color: var(--gs-accent-ink); }
+.gs-change__plus { color: var(--gs-ok-ink); }
 .gs-change__minus { color: var(--gs-err-ink); }
 
 .gs-change__note {
@@ -2735,7 +2742,7 @@ body {
   border-radius: 12px;
   background: var(--gs-warn-soft);
   border: 1px solid var(--gs-warn-border);
-  color: #7A3E06;
+  color: var(--gs-warn-ink);
   font-size: 13px;
 }
 .gs-alert-warn__icon {
@@ -2934,7 +2941,7 @@ body {
   flex: none;
 }
 
-.gs-runs__swatch--ok { background: var(--gs-accent); }
+.gs-runs__swatch--ok { background: var(--gs-ok); }
 .gs-runs__swatch--run { background: var(--gs-run); }
 
 .gs-runs__log {
@@ -2995,7 +3002,7 @@ body {
   white-space: nowrap;
 }
 
-.gs-periods__year--done { color: var(--gs-accent-ink); }
+.gs-periods__year--done { color: var(--gs-ok-ink); }
 .gs-periods__year--run { color: var(--gs-run-ink); font-weight: 700; }
 
 /* 两栏 */
@@ -3311,7 +3318,7 @@ body {
 
 .gs-runs__pf--ok {
   border-color: var(--gs-border);
-  background: var(--gs-accent-soft);
+  background: var(--gs-ok-soft);
 }
 
 .gs-runs__pf--err {
@@ -3345,7 +3352,7 @@ body {
   color: var(--gs-text);
 }
 
-.gs-runs__pf-check { color: var(--gs-accent); font-size: 16px; }
+.gs-runs__pf-check { color: var(--gs-ok); font-size: 16px; }
 .gs-runs__pf-warn-icon { color: var(--gs-err); font-size: 16px; }
 .gs-runs__pf-remind { color: var(--gs-warn-ink); }
 .gs-runs__pf-basis { font-size: 12px; color: var(--gs-text-3); }
@@ -3645,9 +3652,6 @@ body {
 }
 
 /* ===== T7 结果与对比（Results.dc.html） ===== */
-:root {
-  --gs-seg-bg: #E9EBEF;
-}
 
 .gs-results {
   max-width: 1240px;
@@ -5031,12 +5035,12 @@ body {
 }
 .gs-libpage__import:hover { border-color: #C4C9D2; }
 
-/* ===== T9：AI 智能体（gs-agent 前缀，颜色只用 --gs-* 变量） ===== */
+/* ===== AI 智能体（gs-agent 前缀，颜色只用 --gs-* 变量） ===== */
+/* 0.3：三栏工作台、扁平消息流、独立资料卡；三栏骨架与资料卡样式在 pages/agent/Agent.css */
 .gs-agent {
-  --gs-agent-ev-border: #B7D8D3;
   --gs-agent-dash: #C4C9D2;
   --gs-agent-seg-shadow: 0 1px 2px rgba(16, 24, 40, 0.08);
-  max-width: 1160px;
+  max-width: 1360px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -5087,51 +5091,11 @@ body {
   gap: 8px;
 }
 
-.gs-agent__new {
-  appearance: none;
-  font: inherit;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 40px;
-  padding: 0 14px;
-  border-radius: 10px;
-  border: 1px solid var(--gs-input-border);
-  background: var(--gs-card);
-  color: var(--gs-text);
-  font-size: 13.5px;
-  font-weight: 500;
-}
-
-.gs-agent__new:hover:not(:disabled) {
-  border-color: var(--gs-agent-dash);
-}
-
-.gs-agent__new:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.gs-agent__cols {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 20px;
-  align-items: flex-start;
-}
-
-/* ---- 左栏：对话 ---- */
-.gs-agent__chat {
-  flex: 999 1 560px;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
+/* ---- 消息流容器（只有对话区这一层卡片） ---- */
 .gs-agent__stream {
   display: flex;
   flex-direction: column;
-  gap: 26px;
+  gap: 28px;
   padding: 24px 22px 22px;
   height: min(62vh, 620px);
   overflow-y: auto;
@@ -5189,23 +5153,14 @@ body {
   cursor: not-allowed;
 }
 
-.gs-agent__user {
-  align-self: flex-end;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 6px;
-  max-width: 76%;
-}
-
 .gs-agent__bubble {
   max-width: 100%;
-  padding: 11px 15px;
-  border-radius: 16px 16px 4px 16px;
-  background: var(--gs-accent);
-  color: var(--gs-on-accent);
+  padding: 10px 14px;
+  border-radius: 14px 14px 4px 14px;
+  background: var(--gs-accent-soft);
+  color: var(--gs-text);
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 1.7;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -5216,15 +5171,9 @@ body {
   text-align: right;
 }
 
-.gs-agent__assistant {
-  display: flex;
-  gap: 12px;
-  align-items: flex-start;
-}
-
 .gs-agent__avatar {
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   border-radius: 9px;
   background: var(--gs-accent-soft);
   color: var(--gs-accent-ink);
@@ -5234,50 +5183,13 @@ body {
   flex: none;
 }
 
-.gs-agent__report {
-  flex: 1;
-  min-width: 0;
-  border: 1px solid var(--gs-border);
-  border-radius: 14px;
-  overflow: hidden;
-  background: var(--gs-card);
-}
-
-.gs-agent__report-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--gs-divider);
-  background: var(--gs-subtle);
-}
-
-.gs-agent__report-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.gs-agent__report-id {
-  font-size: 11.5px;
-  color: var(--gs-text-3);
-  overflow-wrap: anywhere;
-}
-
 .gs-agent__diagpill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 0 8px;
-  line-height: 22px;
-  border-radius: 999px;
-  background: var(--gs-warn-soft);
-  color: var(--gs-warn-ink);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
+  color: var(--gs-warn-ink);
 }
 
 .gs-agent__diagpill i {
@@ -5285,46 +5197,6 @@ body {
   height: 6px;
   border-radius: 999px;
   background: var(--gs-warn);
-}
-
-.gs-agent__exports {
-  margin-left: auto;
-  display: inline-flex;
-  gap: 6px;
-}
-
-.gs-agent__ghost {
-  appearance: none;
-  font: inherit;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--gs-input-border);
-  background: var(--gs-card);
-  color: var(--gs-text);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.gs-agent__ghost:hover:not(:disabled) {
-  background: var(--gs-muted-soft);
-}
-
-.gs-agent__ghost:disabled {
-  color: var(--gs-text-3);
-  cursor: not-allowed;
-  opacity: 0.6;
-}
-
-.gs-agent__report-body {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 16px;
 }
 
 .gs-agent__loading {
@@ -5335,22 +5207,15 @@ body {
   color: var(--gs-text-3);
 }
 
+/* 提示 / 说明：左边 3px 色条，不加背景与边框（§8.3） */
 .gs-agent__note {
   display: flex;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--gs-warn-soft);
-  border: 1px solid var(--gs-warn-border);
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid var(--gs-warn);
   font-size: 12.5px;
   color: var(--gs-text-2);
-  line-height: 1.6;
-}
-
-.gs-agent__note > svg {
-  flex: none;
-  margin-top: 2px;
-  color: var(--gs-warn-ink);
+  line-height: 1.7;
 }
 
 .gs-agent__note strong {
@@ -5359,18 +5224,16 @@ body {
 }
 
 .gs-agent__note--info {
-  background: var(--gs-subtle);
-  border-color: var(--gs-border);
+  border-left-color: var(--gs-run);
 }
 
-.gs-agent__note--info > svg,
 .gs-agent__note--info strong {
   color: var(--gs-text-2);
 }
 
 .gs-agent__answer {
   font-size: 14px;
-  line-height: 1.9;
+  line-height: 1.75;
   color: var(--gs-text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -5418,11 +5281,11 @@ body {
   border-color: var(--gs-warn);
 }
 
-/* 表格 / 图表 */
+/* 表格 / 图表：只有横线，没有外框（§8.3） */
 .gs-agent__artifact {
-  border: 1px solid var(--gs-border);
-  border-radius: 12px;
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .gs-agent__artifact-head {
@@ -5430,8 +5293,6 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--gs-divider);
 }
 
 .gs-agent__artifact-title {
@@ -5459,6 +5320,10 @@ body {
   font-size: 12px;
 }
 
+.gs-agent__artifact-mode:hover {
+  text-decoration: underline;
+}
+
 .gs-agent__artifact-mode.is-on {
   color: var(--gs-text);
   font-weight: 600;
@@ -5469,16 +5334,13 @@ body {
 }
 
 .gs-agent__artifact-note {
-  padding: 14px;
   font-size: 12.5px;
   color: var(--gs-text-3);
 }
 
 .gs-agent__artifact-source {
-  padding: 8px 14px 10px;
   font-size: 12px;
   color: var(--gs-text-3);
-  border-top: 1px solid var(--gs-divider);
 }
 
 .gs-agent__artifact-source a {
@@ -5488,16 +5350,13 @@ body {
 }
 
 .gs-agent__chart {
-  padding: 12px 14px;
-}
-
-.gs-agent__tblscroll {
-  overflow: auto;
-  max-height: 360px;
+  padding: 0;
 }
 
 .gs-agent .gs-tbl {
   font-size: 12.5px;
+  border-collapse: collapse;
+  width: 100%;
 }
 
 .gs-agent .gs-tbl th {
@@ -5505,15 +5364,15 @@ body {
   font-weight: 500;
   color: var(--gs-text-3);
   font-size: 12px;
-  padding: 8px 12px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--gs-border);
   white-space: nowrap;
-  background: var(--gs-subtle);
+  background: transparent;
 }
 
 .gs-agent .gs-tbl td {
   text-align: right;
-  padding: 9px 12px;
+  padding: 9px 10px;
   border-bottom: 1px solid var(--gs-divider);
   white-space: nowrap;
   color: var(--gs-text);
@@ -5523,12 +5382,12 @@ body {
 .gs-agent .gs-tbl th:first-child,
 .gs-agent .gs-tbl td:first-child {
   text-align: left;
-  padding-left: 12px;
+  padding-left: 0;
 }
 
 .gs-agent .gs-tbl th:last-child,
 .gs-agent .gs-tbl td:last-child {
-  padding-right: 12px;
+  padding-right: 0;
   text-align: right;
 }
 
@@ -5540,7 +5399,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: var(--gs-accent-ink);
+  color: var(--gs-ok-ink);
   font-weight: 500;
 }
 
@@ -5548,7 +5407,7 @@ body {
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: var(--gs-accent);
+  background: var(--gs-ok);
 }
 
 .gs-agent__goal.is-warn {
@@ -5575,41 +5434,39 @@ body {
   background: var(--gs-muted);
 }
 
-/* 查证过程 */
+/* 查证过程：一行文字按钮，展开后是无框的编号列表（§8.3） */
 .gs-agent__tools {
-  border: 1px solid var(--gs-divider);
-  border-radius: 12px;
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .gs-agent__tools-toggle {
   appearance: none;
   font: inherit;
   cursor: pointer;
-  width: 100%;
-  display: flex;
+  align-self: flex-start;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
+  gap: 6px;
+  padding: 0;
   border: 0;
-  background: var(--gs-subtle);
-  color: var(--gs-text-2);
+  background: none;
+  color: var(--gs-text-3);
   font-size: 12.5px;
-  font-weight: 500;
   text-align: left;
 }
 
 .gs-agent__tools-toggle:hover {
-  background: var(--gs-muted-soft);
+  color: var(--gs-text-2);
 }
 
 .gs-agent__tools-check {
   display: inline-flex;
-  color: var(--gs-accent);
+  color: var(--gs-ok);
 }
 
 .gs-agent__chev {
-  margin-left: auto;
   display: inline-flex;
   color: var(--gs-text-3);
   transition: transform 0.15s ease;
@@ -5621,13 +5478,12 @@ body {
 
 .gs-agent__tools-list {
   margin: 0;
-  padding: 10px 14px 12px 36px;
+  padding-left: 22px;
   display: flex;
   flex-direction: column;
   gap: 6px;
   font-size: 12.5px;
   color: var(--gs-text-2);
-  border-top: 1px solid var(--gs-divider);
 }
 
 .gs-agent__tools-args {
@@ -5803,50 +5659,7 @@ body {
   border-color: var(--gs-agent-dash);
 }
 
-/* ---- 右栏 ---- */
-.gs-agent__rail {
-  flex: 1 1 320px;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  position: sticky;
-  top: 24px;
-}
-
-.gs-agent__panel {
-  background: var(--gs-card);
-  border: 1px solid var(--gs-border);
-  border-radius: 14px;
-  padding: 18px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  box-shadow: var(--gs-shadow-card);
-}
-
-.gs-agent__panel--warn {
-  border-color: var(--gs-warn-border);
-}
-
-.gs-agent__panel--lib {
-  gap: 14px;
-}
-
-.gs-agent__panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.gs-agent__panel-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--gs-text);
-}
-
+/* ---- 右栏（卡片外观在 pages/agent/Agent.css 的 .gsagt-card） ---- */
 .gs-agent__ev-id {
   font-size: 12.5px;
   font-weight: 500;
@@ -5874,12 +5687,12 @@ body {
 }
 
 .gs-agent__pill.is-ok {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-ink);
+  background: var(--gs-ok-soft);
+  color: var(--gs-ok-ink);
 }
 
 .gs-agent__pill.is-ok i {
-  background: var(--gs-accent);
+  background: var(--gs-ok);
 }
 
 .gs-agent__pill.is-warn {
@@ -5913,112 +5726,6 @@ body {
   font-size: 14px;
   font-weight: 500;
   color: var(--gs-text-2);
-}
-
-.gs-agent__ev-dl {
-  margin: 0;
-  display: grid;
-  grid-template-columns: 64px 1fr;
-  gap: 7px 12px;
-  font-size: 12.5px;
-}
-
-.gs-agent__ev-dl dt {
-  color: var(--gs-text-3);
-}
-
-.gs-agent__ev-dl dd {
-  margin: 0;
-  font-size: 12px;
-  overflow-wrap: anywhere;
-  font-family: var(--gs-font-mono);
-}
-
-.gs-agent__run {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 12px;
-  border-radius: 10px;
-  background: var(--gs-subtle);
-  font-size: 12.5px;
-}
-
-.gs-agent__run-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.gs-agent__run-row > span:first-child {
-  color: var(--gs-text-3);
-}
-
-.gs-agent__run-row > span:last-child {
-  font-weight: 500;
-  text-align: right;
-}
-
-.gs-agent__run-id {
-  font-size: 11.5px;
-  color: var(--gs-text-3);
-  overflow-wrap: anywhere;
-  font-family: var(--gs-font-mono);
-}
-
-.gs-agent__metas {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.gs-agent__meta {
-  padding: 0 7px;
-  line-height: 20px;
-  border-radius: 6px;
-  background: var(--gs-card);
-  border: 1px solid var(--gs-border);
-  font-size: 11.5px;
-  color: var(--gs-text-2);
-}
-
-.gs-agent__meta.is-warn {
-  background: var(--gs-warn-soft);
-  border-color: transparent;
-  color: var(--gs-warn-ink);
-  font-weight: 500;
-}
-
-.gs-agent__meta.is-ok {
-  background: var(--gs-accent-soft);
-  border-color: transparent;
-  color: var(--gs-accent-ink);
-  font-weight: 500;
-}
-
-.gs-agent__meta.is-err {
-  background: var(--gs-err-soft);
-  border-color: transparent;
-  color: var(--gs-err-ink);
-  font-weight: 500;
-}
-
-.gs-agent__run-result {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 4px;
-  border-top: 1px solid var(--gs-divider);
-}
-
-.gs-agent__run-result > span:first-child,
-.gs-agent__run-file-label {
-  color: var(--gs-text-3);
-}
-
-.gs-agent__run-file {
-  font-size: 11.5px;
-  overflow-wrap: anywhere;
 }
 
 .gs-agent__actions {
@@ -6064,126 +5771,6 @@ body {
   color: var(--gs-text-3);
 }
 
-/* 分析资料库 */
-.gs-agent__lib-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.gs-agent__lib-links {
-  display: inline-flex;
-  gap: 12px;
-}
-
-.gs-agent__lib-links button {
-  appearance: none;
-  font: inherit;
-  cursor: pointer;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--gs-accent-ink);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.gs-agent__lib-links button:hover {
-  text-decoration: underline;
-}
-
-.gs-agent__libgroup {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.gs-agent__libgroup-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12.5px;
-}
-
-.gs-agent__libgroup-head strong {
-  font-weight: 600;
-}
-
-.gs-agent__libgroup-head span {
-  color: var(--gs-text-3);
-}
-
-.gs-agent__liblist {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.gs-agent__libitem {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--gs-divider);
-}
-
-.gs-agent__libtext {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  flex: 1;
-}
-
-.gs-agent__libname {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--gs-text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.gs-agent__libsub {
-  font-size: 11.5px;
-  color: var(--gs-text-3);
-}
-
-.gs-agent__libitem.is-off .gs-agent__libname {
-  color: var(--gs-text-3);
-}
-
-.gs-agent__libitem--template {
-  background: var(--gs-card);
-}
-
-.gs-agent__libitem--template.is-active {
-  background: var(--gs-accent-soft);
-  border-color: transparent;
-}
-
-.gs-agent__libitem--template.is-active .gs-agent__libname,
-.gs-agent__libitem--template.is-active .gs-agent__docicon {
-  color: var(--gs-accent-ink);
-}
-
-.gs-agent__docicon {
-  flex: none;
-  color: var(--gs-text-3);
-}
-
-.gs-agent__using {
-  flex: none;
-  font-size: 11.5px;
-  color: var(--gs-accent-ink);
-}
-
-.gs-agent__libempty {
-  font-size: 12px;
-  color: var(--gs-text-3);
-}
-
 .gs-agent-switch {
   appearance: none;
   cursor: pointer;
@@ -6222,78 +5809,7 @@ body {
   cursor: not-allowed;
 }
 
-.gs-agent__del {
-  appearance: none;
-  border: 0;
-  background: none;
-  cursor: pointer;
-  color: var(--gs-text-3);
-  padding: 2px;
-  display: inline-flex;
-  opacity: 0;
-  flex: none;
-  border-radius: 6px;
-}
-
-.gs-agent__libitem:hover .gs-agent__del,
-.gs-agent__del:focus-visible {
-  opacity: 1;
-}
-
-.gs-agent__del:hover:not(:disabled) {
-  color: var(--gs-err-ink);
-}
-
-.gs-agent__del:disabled {
-  cursor: not-allowed;
-}
-
-.gs-agent__upload {
-  appearance: none;
-  font: inherit;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  height: 40px;
-  border-radius: 10px;
-  border: 1.5px dashed var(--gs-agent-dash);
-  background: var(--gs-card);
-  color: var(--gs-text-2);
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.gs-agent__upload:hover {
-  border-color: var(--gs-text-3);
-}
-
 /* 模型服务 */
-.gs-agent__model {
-  border: 1px solid var(--gs-border);
-  border-radius: 14px;
-  padding: 16px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  background: var(--gs-subtle);
-}
-
-.gs-agent__model-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.gs-agent__model-title {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--gs-text);
-}
-
 .gs-agent__model-status {
   display: inline-flex;
   align-items: center;
@@ -6311,28 +5827,11 @@ body {
 }
 
 .gs-agent__model-status.is-on {
-  color: var(--gs-accent-ink);
+  color: var(--gs-ok-ink);
 }
 
 .gs-agent__model-status.is-on i {
-  background: var(--gs-accent);
-}
-
-.gs-agent__model p {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--gs-text-2);
-  line-height: 1.6;
-}
-
-.gs-agent__model a {
-  color: var(--gs-accent-ink);
-  text-decoration: none;
-  font-weight: 500;
-}
-
-.gs-agent__model a:hover {
-  text-decoration: underline;
+  background: var(--gs-ok);
 }
 
 .gs-agent__model-warn {
@@ -6341,7 +5840,7 @@ body {
   line-height: 1.6;
 }
 
-/* 弹窗与上传 */
+/* 弹窗 */
 .gs-agent__modal-text {
   margin: 0 0 12px;
   font-size: 12.5px;
@@ -6349,84 +5848,7 @@ body {
   line-height: 1.7;
 }
 
-.gs-agent__template-tools {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
-
-.gs-agent__uploadgrid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 24px;
-}
-
-.gs-agent-drop__title {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 6px;
-}
-
-.gs-agent-drop .ant-upload-drag {
-  background: var(--gs-subtle) !important;
-  border-color: var(--gs-input-border) !important;
-  border-radius: 10px !important;
-  padding: 10px 0 !important;
-}
-
-.gs-agent-drop .ant-upload-drag:hover {
-  border-color: var(--gs-accent) !important;
-}
-
-.gs-agent-drop__icon {
-  margin: 0;
-  font-size: 26px;
-  color: var(--gs-accent);
-}
-
-.gs-agent-drop__text {
-  margin: 6px 0 2px;
-  font-size: 13px;
-  color: var(--gs-text);
-}
-
-.gs-agent-drop__link {
-  color: var(--gs-accent-ink);
-  font-weight: 500;
-}
-
-.gs-agent-drop__hint {
-  margin: 0;
-  font-size: 12px;
-  color: var(--gs-text-3);
-}
-
-.gs-agent-drop__desc {
-  font-size: 12px;
-  color: var(--gs-text-3);
-  margin-top: 8px;
-  line-height: 1.7;
-}
-
-.gs-agent-drop__tip {
-  font-size: 12px;
-  color: var(--gs-text-2);
-  background: var(--gs-subtle);
-  border-radius: 8px;
-  padding: 8px 10px;
-  margin-top: 8px;
-  line-height: 1.6;
-}
-
-@media (max-width: 1080px) {
-  .gs-agent__rail {
-    position: static;
-  }
-}
-
-/* T9 审查：AI 报告里的大表格限高滚动（原版分页 20 行/页，改为容器内滚动） */
+/* AI 报告里的大表格限高滚动（原版分页 20 行/页，改为容器内滚动） */
 .gs-agent__tblscroll { max-height: 420px; overflow: auto; }
 
 /* ===== T10 参数与数据 / 数据文件 / XML 浏览（沿用 Scenario.dc.html 视觉） ===== */

@@ -1,27 +1,23 @@
 import React, { useState } from 'react'
 import { Upload, message } from 'antd'
-import { InboxOutlined } from '@ant-design/icons'
+import { UploadOutlined } from '@ant-design/icons'
 
-const ACCEPT = '.xlsx,.xlsm,.xls,.csv,.tsv,.docx,.pdf,.txt,.md'
-
+/**
+ * 智能体资料卡底部的上传按钮（校正数据 / 报告模板各一个）。
+ *
+ * 0.3 去掉了原来「分析资料库」里的拖拽区与合并上传弹窗，改为每张卡片一个按钮；
+ * 上传逻辑（multipart → 后端解析 → 回调刷新）沿用原来的 AssetDropzone，文件名保留不变。
+ */
 type Props = {
-  title: string
-  description: React.ReactNode
-  hint?: React.ReactNode
   endpoint: string
-  buttonText: string
+  accept: string
+  label: string
   onUploaded: (payload: any) => void
   disabled?: boolean
 }
 
-/**
- * A reusable drag-and-drop upload zone for the two agent libraries.
- *
- * The upload goes straight to the backend, which parses the file and reports
- * back how many rows it found; the parent then refreshes the list.
- */
-export default function AssetDropzone({
-  title, description, hint, endpoint, buttonText, onUploaded, disabled,
+export default function AssetUploadButton({
+  endpoint, accept, label, onUploaded, disabled,
 }: Props) {
   const [busy, setBusy] = useState(false)
 
@@ -55,24 +51,17 @@ export default function AssetDropzone({
   }
 
   return (
-    <div className="gs-agent-drop">
-      <div className="gs-agent-drop__title">{title}</div>
-      <Upload.Dragger
-        accept={ACCEPT}
-        multiple={false}
-        showUploadList={false}
-        disabled={disabled || busy}
-        customRequest={upload}
-      >
-        <p className="gs-agent-drop__icon"><InboxOutlined /></p>
-        <p className="gs-agent-drop__text">
-          将文件拖到此处，或 <span className="gs-agent-drop__link">点击选择</span>
-          {busy ? '（上传中…）' : ''}
-        </p>
-        <p className="gs-agent-drop__hint">支持 Excel / Word / CSV / PDF / TXT，单个文件不超过 20 MB</p>
-      </Upload.Dragger>
-      <div className="gs-agent-drop__desc">{description}</div>
-      {hint && <div className="gs-agent-drop__tip">{hint}</div>}
-    </div>
+    <Upload
+      accept={accept}
+      multiple={false}
+      showUploadList={false}
+      disabled={disabled || busy}
+      customRequest={upload}
+    >
+      <button type="button" className="gsagt-upload" disabled={disabled || busy}>
+        <UploadOutlined />
+        {busy ? '上传中…' : label}
+      </button>
+    </Upload>
   )
 }

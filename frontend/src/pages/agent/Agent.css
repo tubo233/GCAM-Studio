@@ -1,0 +1,832 @@
+/* ===== AI 智能体 0.3：三栏、扁平消息流、独立资料卡（§8） ===== */
+
+/* ---- 三栏骨架 ---- */
+.gsagt-cols {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.gsagt-chat {
+  flex: 1 1 420px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.gsagt-rail {
+  flex: 0 0 340px;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.gsagt-rail > * {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+/* ---- 历史对话栏 ---- */
+.gsagt-history-rail {
+  flex: 0 0 248px;
+  min-width: 0;
+  padding: 12px 10px;
+  position: sticky;
+  top: 16px;
+  height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+}
+
+.gsagt-history {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  height: 100%;
+}
+
+.gsagt-history--drawer {
+  height: auto;
+}
+
+.gsagt-history__new {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  width: 100%;
+  height: 36px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 9px;
+  border: 1px solid var(--gs-accent);
+  background: var(--gs-card);
+  color: var(--gs-accent-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.gsagt-history__new:hover:not(:disabled) {
+  background: var(--gs-accent-soft);
+}
+
+.gsagt-history__new:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.gsagt-history__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gsagt-history--drawer .gsagt-history__scroll {
+  overflow: visible;
+}
+
+.gsagt-history__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gsagt-history__label {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+  padding: 4px 8px 2px;
+}
+
+.gsagt-history__row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 9px;
+}
+
+.gsagt-history__row:hover {
+  background: var(--gs-subtle);
+}
+
+.gsagt-history__row.is-on {
+  background: var(--gs-accent-soft);
+}
+
+.gsagt-history__open {
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px 4px 8px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.gsagt-history__title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--gs-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gsagt-history__row.is-on .gsagt-history__title {
+  color: var(--gs-accent-ink);
+}
+
+.gsagt-history__preview {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--gs-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 每行右侧的红色垃圾桶：平时藏着，指针进入这一行或键盘焦点落在行内才出现 */
+.gsagt-history__del {
+  appearance: none;
+  flex: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-right: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--gs-err);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.gsagt-history__row:hover .gsagt-history__del,
+.gsagt-history__row:focus-within .gsagt-history__del {
+  opacity: 0.8;
+}
+
+.gsagt-history__del:hover,
+.gsagt-history__del:focus-visible {
+  background: var(--gs-err-soft);
+  opacity: 1 !important;
+}
+
+/* 双击标题就地改名 */
+.gsagt-history__rename {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 6px 4px 6px 6px;
+  font-size: 13px;
+}
+
+/* 就地删除确认块（替掉原来的弹窗） */
+.gsagt-history__confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 9px;
+  background: var(--gs-err-soft);
+  border: 1px solid var(--gs-err-border);
+}
+
+.gsagt-history__confirm-q {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--gs-err-ink);
+  overflow-wrap: anywhere;
+}
+
+.gsagt-history__confirm-warn {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--gs-text-2);
+}
+
+.gsagt-history__confirm-err {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--gs-err-ink);
+}
+
+.gsagt-history__confirm-acts {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.gsagt-history__confirm-cancel {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.gsagt-history__confirm-cancel:hover:not(:disabled) {
+  border-color: var(--gs-accent-mid);
+}
+
+.gsagt-history__confirm-ok {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 0;
+  background: var(--gs-err);
+  color: var(--gs-card);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.gsagt-history__confirm-ok:hover:not(:disabled) {
+  background: var(--gs-err-ink);
+}
+
+.gsagt-history__confirm-cancel:disabled,
+.gsagt-history__confirm-ok:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.gsagt-history__empty {
+  margin: 0;
+  padding: 10px 8px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--gs-text-3);
+}
+
+/* 页头里的「历史对话（N）」按钮：只在窄屏出现 */
+.gsagt-history-btn {
+  display: none;
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.gsagt-history-btn:hover {
+  border-color: var(--gs-accent-mid);
+}
+
+/* ---- 右栏卡片（卡里不再套卡） ---- */
+.gsagt-card {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gsagt-card.is-warn {
+  border-color: var(--gs-warn-border);
+}
+
+.gsagt-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gsagt-card__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--gs-text);
+}
+
+.gsagt-card__note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--gs-text-3);
+}
+
+.gsagt-empty {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--gs-text-3);
+}
+
+/* 资料行 */
+.gsagt-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.gsagt-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  border-top: 1px solid var(--gs-divider);
+}
+
+.gsagt-row:first-child {
+  border-top: 0;
+}
+
+.gsagt-row__icon {
+  flex: none;
+  color: var(--gs-text-3);
+}
+
+.gsagt-row.is-on .gsagt-row__icon,
+.gsagt-row.is-on .gsagt-row__name {
+  color: var(--gs-accent-ink);
+}
+
+.gsagt-row__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gsagt-row__name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--gs-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gsagt-row.is-off .gsagt-row__name {
+  color: var(--gs-text-3);
+}
+
+.gsagt-row__sub {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--gs-text-3);
+  overflow-wrap: anywhere;
+}
+
+.gsagt-row__badge {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--gs-accent-ink);
+}
+
+.gsagt-more {
+  appearance: none;
+  cursor: pointer;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--gs-text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.7;
+}
+
+.gsagt-more:hover:not(:disabled) {
+  background: var(--gs-muted-soft);
+  color: var(--gs-text);
+  opacity: 1;
+}
+
+.gsagt-more:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+/* 上传与卡底 */
+.gsagt-card .ant-upload-wrapper,
+.gsagt-card .ant-upload-select {
+  display: block;
+  width: 100%;
+}
+
+.gsagt-upload {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  width: 100%;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 9px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.gsagt-upload:hover:not(:disabled) {
+  background: var(--gs-muted-soft);
+}
+
+.gsagt-upload:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.gsagt-foot {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gsagt-uploadhint {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--gs-text-3);
+}
+
+/* 局域网同事没有上传按钮时，「替换记录」单独一行靠右（与有上传时同一位置） */
+.gsagt-foot--solo {
+  justify-content: flex-end;
+}
+
+.gsagt-textlink {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--gs-accent-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.gsagt-textlink:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.gsagt-textlink:disabled {
+  color: var(--gs-text-3);
+  cursor: not-allowed;
+}
+
+.gsagt-dot {
+  color: var(--gs-muted);
+}
+
+/* ---- 消息流（只有对话区这一层卡片）---- */
+.gsagt-stream {
+  min-height: 0;
+}
+
+.gsagt-turn {
+  display: flex;
+  flex-direction: column;
+}
+
+.gsagt-turn--user {
+  align-items: flex-end;
+  width: 100%;
+  padding-top: 24px;
+  border-top: 1px solid transparent;
+}
+
+.gsagt-turn__wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: 75%;
+}
+
+/* 助手回答和下一条提问之间一条细线 */
+.gsagt-stream > .gsagt-turn--assistant + .gsagt-turn--user {
+  border-top-color: var(--gs-divider);
+}
+
+.gsagt-stream > .gsagt-turn--user:first-child {
+  padding-top: 0;
+}
+
+.gsagt-turn--assistant {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.gsagt-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gsagt-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gsagt-meta__title {
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gsagt-meta__exports {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 表格：只有横线，没有外框；超过 12 行限高滚动 + 底部渐隐 */
+.gsagt-tblwrap {
+  position: relative;
+}
+
+.gsagt-tblwrap.is-scroll .gs-agent__tblscroll {
+  max-height: 420px;
+  overflow: auto;
+}
+
+.gsagt-tblwrap.is-scroll::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 12px;
+  background: linear-gradient(to bottom, rgba(255, 255, 255, 0), var(--gs-card));
+  pointer-events: none;
+}
+
+.gsagt-num--warn {
+  color: var(--gs-warn-ink);
+  font-weight: 600;
+}
+
+/* ---- 数据来源卡：dl 两列定义表 + 分隔线 ---- */
+.gsagt-dl {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.gsagt-dl__row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--gs-divider);
+  font-size: 12.5px;
+}
+
+.gsagt-dl__row:first-child {
+  border-top: 0;
+}
+
+.gsagt-dl__row dt {
+  color: var(--gs-text-3);
+}
+
+.gsagt-dl__row dd {
+  margin: 0;
+  color: var(--gs-text);
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.gsagt-dl__row dd.is-ok {
+  color: var(--gs-ok-ink);
+  font-weight: 500;
+}
+
+.gsagt-dl__row dd.is-warn {
+  color: var(--gs-warn-ink);
+  font-weight: 500;
+}
+
+.gsagt-dl__row dd.is-err {
+  color: var(--gs-err-ink);
+  font-weight: 500;
+}
+
+/* ---- 校正预览弹窗 ---- */
+.gsagt-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gsagt-preview__top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.gsagt-preview__label {
+  font-size: 12.5px;
+  color: var(--gs-text-3);
+}
+
+.gsagt-preview__run {
+  width: 360px;
+  max-width: 100%;
+}
+
+.gsagt-preview__hint {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+  line-height: 1.6;
+}
+
+.gsagt-preview__loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gsagt-preview__summary {
+  margin: 0;
+  font-size: 13px;
+  color: var(--gs-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.gsagt-preview__summary b {
+  color: var(--gs-text);
+  font-weight: 700;
+}
+
+.gsagt-preview__unmatched {
+  color: var(--gs-warn-ink);
+}
+
+/* ---- 模板预览弹窗 ---- */
+.gsagt-tpl {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gsagt-tpl__meta {
+  margin: 0;
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gsagt-tpl__block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gsagt-tpl__label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gs-text-2);
+}
+
+.gsagt-tpl__sections {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--gs-text);
+}
+
+.gsagt-tpl__columns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gsagt-tpl__text {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--gs-subtle);
+  font-family: var(--gs-font);
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--gs-text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 420px;
+  overflow: auto;
+}
+
+/* ---- 模型服务卡的文字 ---- */
+.gsagt-model-text {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--gs-text-2);
+  line-height: 1.6;
+}
+
+.gsagt-model-text a {
+  color: var(--gs-accent-ink);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.gsagt-model-text a:hover {
+  text-decoration: underline;
+}
+
+/* ---- 响应式 ---- */
+/* 1280–1383px：三栏都保留，但右两栏收窄，保证视口 ≥1280px 时历史栏仍是一列 */
+@media (min-width: 1280px) and (max-width: 1383px) {
+  .gsagt-history-rail {
+    flex-basis: 232px;
+  }
+
+  .gsagt-rail {
+    flex-basis: 296px;
+  }
+
+  .gsagt-chat {
+    flex-basis: 356px;
+  }
+}
+
+/* 视口 <1280px：历史栏收进页头「历史对话（N）」按钮 + 抽屉 */
+@media (max-width: 1279px) {
+  .gsagt-history-rail {
+    display: none;
+  }
+
+  .gsagt-history-btn {
+    display: inline-flex;
+  }
+
+  .gsagt-chat {
+    flex: 1 1 100%;
+  }
+
+  .gsagt-rail {
+    flex: 1 1 100%;
+  }
+}
+
+@media (max-width: 760px) {
+  .gsagt-turn__wrap {
+    max-width: 92%;
+  }
+}

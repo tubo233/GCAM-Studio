@@ -54,7 +54,7 @@ const CHANGE_TONES: Record<string, string> = {
 }
 
 const TONE_STYLE: Record<string, React.CSSProperties> = {
-  ok: { background: 'var(--gs-accent-soft)', color: 'var(--gs-accent-ink)', borderColor: 'transparent' },
+  ok: { background: 'var(--gs-ok-soft)', color: 'var(--gs-ok-ink)', borderColor: 'transparent' },
   run: { background: 'var(--gs-run-soft)', color: 'var(--gs-run-ink)', borderColor: 'transparent' },
   warn: { background: 'var(--gs-warn-soft)', color: 'var(--gs-warn-ink)', borderColor: 'transparent' },
   err: { background: 'var(--gs-err-soft)', color: 'var(--gs-err-ink)', borderColor: 'transparent' },

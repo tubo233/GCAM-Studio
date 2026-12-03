@@ -115,6 +115,13 @@ export interface ProvincialCoverage {
   generation_validation?: Record<string, any>
 }
 
+/** 运行前检查问题附带的「去修改」目标（后端约定 B2）。 */
+export interface PreflightFix {
+  label: string
+  view: 'scenario' | 'policy' | 'config' | 'xml' | 'csv' | 'parameter'
+  params?: Record<string, string | number | null | undefined>
+}
+
 export interface PreflightIssue {
   severity: 'error' | 'warning'
   code: string
@@ -124,6 +131,7 @@ export interface PreflightIssue {
   certainty?: 'definite' | 'uncertain'
   counts?: ProvincialCoverageCounts
   missing?: string[]
+  fixes?: PreflightFix[]
 }
 
 export interface PreflightReport {

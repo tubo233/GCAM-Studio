@@ -6,7 +6,8 @@ import { useProfiles } from '../context/ProfileContext'
 import { describeRunStatus, toneClass } from '../utils/runStatus'
 import type { RunInfo } from '../types'
 
-const CHART_COLORS = ['#0E7C6B', '#D9622B', '#4F5BD5', '#B54A9C', '#2F8FBF', '#8A6D1E']
+/** §10.1：多序列图表的固定分类色顺序 */
+const CHART_COLORS = ['#257DE0', '#F47230', '#00B894', '#F2A600', '#EE7FAC', '#008A17', '#6A4CE2', '#EC4647']
 const CHART_FONT = '"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif'
 
 function RunCheckbox({
@@ -219,7 +220,7 @@ export default function Compare({
       xAxis: {
         type: 'category',
         data: years.map(String),
-        axisLine: { lineStyle: { color: '#D0D5DD' } },
+        axisLine: { lineStyle: { color: '#CDD5DF' } },
         axisTick: { show: false },
         axisLabel: { color: '#5F6673', fontFamily: CHART_FONT, fontSize: 11 },
       },
@@ -228,7 +229,7 @@ export default function Compare({
         axisLine: { show: false },
         axisTick: { show: false },
         axisLabel: { color: '#5F6673', fontFamily: CHART_FONT, fontSize: 11 },
-        splitLine: { lineStyle: { color: '#EEF0F3' } },
+        splitLine: { lineStyle: { color: '#EDF1F5' } },
       },
       series: entries.map(([name, vals]) => ({
         name,

@@ -6,11 +6,92 @@ import { DiffOutlined, DownOutlined, DownloadOutlined, EditOutlined, ReloadOutli
 import { changed } from '../components/InputChanges'
 import { apiGet, apiPatch, apiPost, fmtSize } from '../api'
 import { useProfiles } from '../context/ProfileContext'
+import SeriesChartPanel, { type Series } from '../components/SeriesChartPanel'
 import type { CatalogFile, FileInfo } from '../types'
+import './params/QuickChart.css'
 
 const { Title, Text } = Typography
 
 type DataContext = { key: string; profileId: string; path: string; page: number; pageSize: number }
+
+/** 数值或 null（空串、非数字都当缺测） */
+function toNumber(raw: unknown): number | null {
+  if (raw == null) return null
+  const text = String(raw).replace(/,/g, '').trim()
+  if (!text) return null
+  const value = Number(text)
+  return Number.isFinite(value) ? value : null
+}
+
+function cellText(row: string[] | undefined, columns: string[], name: string): string {
+  if (!row) return ''
+  const idx = columns.indexOf(name)
+  return idx < 0 ? '' : String(row[idx] ?? '').trim()
+}
+
+/** 年份列名 → 公历年（"2015"、"X2015" 都认） */
+function yearOf(name: string): number {
+  return Number(String(name).replace(/[^\d]/g, ''))
+}
+
+type FileChart = { series: Series[]; title?: string; subtitle?: string; emptyHint?: string }
+
+/**
+ * §2.1.1 CSV 页签的画图数据（都在前端算）：
+ * 宽表（有年份列）直接取该行的年份列；长表（有 year、value 列）把维度相同的已加载行合成一条线。
+ */
+function fileChart(info: FileInfo | null, rows: string[][], index: number | null): FileChart | null {
+  if (!info || index == null || !rows[index]) return null
+  const row = rows[index]
+  const units = (info.units || '').trim()
+  const yearColumns = info.year_columns || []
+  if (yearColumns.length) {
+    const points = yearColumns
+      .map((column) => ({ year: yearOf(column), value: toNumber(cellText(row, info.columns, column)) }))
+      .filter((point) => Number.isFinite(point.year) && point.year > 0)
+      .sort((a, b) => a.year - b.year)
+    const keys =
+      info.key_columns && info.key_columns.length
+        ? info.key_columns
+        : info.columns.filter((column) => !yearColumns.includes(column)).slice(0, 3)
+    return {
+      series: [{ name: '当前值', points }],
+      title: keys.map((column) => cellText(row, info.columns, column)).filter(Boolean).join(' · '),
+      subtitle: units,
+      emptyHint: '这一行没有可画的年份数值',
+    }
+  }
+  const yearIdx = info.columns.findIndex((column) => column.trim().toLowerCase() === 'year')
+  const valueIdx = info.columns.findIndex((column) => column.trim().toLowerCase() === 'value')
+  if (yearIdx >= 0 && valueIdx >= 0) {
+    const dimIdx = info.columns.map((_, i) => i).filter((i) => i !== yearIdx && i !== valueIdx)
+    const keyOf = (cells: string[]) => dimIdx.map((i) => String(cells[i] ?? '').trim()).join('\u0001')
+    const key = keyOf(row)
+    const points = rows
+      .filter((cells) => keyOf(cells) === key)
+      .map((cells) => ({
+        year: toNumber(cells[yearIdx]),
+        value: toNumber(cells[valueIdx]),
+      }))
+      .filter((point) => point.year != null && Number.isFinite(point.year))
+      .map((point) => ({ year: point.year as number, value: point.value }))
+      .sort((a, b) => a.year - b.year)
+    return {
+      series: [{ name: '当前值', points }],
+      title: dimIdx.map((i) => String(row[i] ?? '').trim()).filter(Boolean).join(' · '),
+      subtitle: units,
+      emptyHint: '这一行没有可画的年份数值',
+    }
+  }
+  const keys =
+    info.key_columns && info.key_columns.length ? info.key_columns : info.columns.slice(0, 3)
+  return {
+    series: [],
+    title: keys.map((column) => cellText(row, info.columns, column)).filter(Boolean).join(' · '),
+    subtitle: units,
+    emptyHint: '这张表没有按年份排列的数值',
+  }
+}
 
 function EditableCell({ value, onSave, disabled }: { value: string; onSave: (v: string) => void; disabled: boolean }) {
   const [editing, setEditing] = useState(false)
@@ -95,6 +176,8 @@ export default function DataFiles({
   const [rowSearch, setRowSearch] = useState('')
   const [searchDraft, setSearchDraft] = useState('')
   const [yearColumn, setYearColumn] = useState<string>()
+  // §2.1.1 点一行 → 右侧画这一行的年份曲线
+  const [pickedRow, setPickedRow] = useState<number | null>(null)
   const [loaded, setLoaded] = useState<DataContext | null>(null)
   const [writing, setWriting] = useState(false)
   const writingRef = useRef(false)
@@ -169,6 +252,7 @@ export default function DataFiles({
     setRowSearch('')
     setSearchDraft('')
     setYearColumn(undefined)
+    setPickedRow(null)
     setBulkOpen(false)
     setDiffOpen(false)
   }, [activeId, selected?.path])
@@ -217,6 +301,7 @@ export default function DataFiles({
   }, [activeId, selected?.path, page, pageSize, rowSearch, revision])
 
   const loadPage = (p = page, ps = pageSize) => {
+    setPickedRow(null)
     setPage(p)
     setPageSize(ps)
     setRevision((value) => value + 1)
@@ -301,6 +386,10 @@ export default function DataFiles({
   }, [info, rows, rowIds, loaded, ready, writing, contextKey, saveCell, yearColumn])
 
   const dataSource = rows.map((r, i) => ({ key: rowIds[i] ?? i, ...Object.fromEntries(info?.columns.map((c, j) => [c, r[j]]) || []) }))
+  const chart = useMemo(() => (ready ? fileChart(info, rows, pickedRow) : null), [ready, info, rows, pickedRow])
+  const chartHint =
+    chart?.emptyHint ??
+    (selected?.file_type === 'xlsx' ? 'Excel 文件暂以原文件方式管理，没有可画的年份数值' : undefined)
 
   return (
     <div className={embedded ? 'gs-data' : 'gs-page gs-data'}>
@@ -377,118 +466,140 @@ export default function DataFiles({
         </Card>
 
         <div style={{ flex: 1, minWidth: 0 }}>
-          {!selected ? (
-            <Card><Empty description="选择左侧文件开始" /></Card>
-          ) : (
-            <Card
-              title={<Space><span className="gs-mono" style={{ fontSize: 14, fontWeight: 600 }}>{selected.name}</span><span className="gs-chip gs-chip--muted">{selected.module_label}</span>{info?.is_overlay && <span className="gs-chip gs-chip--warn">已修改</span>}</Space>}
-              extra={
-                <Space>
-                  <Button icon={<EditOutlined />} onClick={() => { setBulkCol(info?.columns[0] || ''); setBulkOpen(true) }} disabled={!ready || writing || selected.file_type === 'xlsx'}>批量修改</Button>
-                  <Button icon={<UndoOutlined />} onClick={revert} disabled={!ready || writing || !info?.is_overlay}>恢复基线</Button>
-                  <Dropdown
-                    menu={{
-                      items: [
-                        {
-                          key: 'diff',
-                          icon: <DiffOutlined />,
-                          label: '查看与基线差异',
-                          disabled: !ready || writing || !info?.diff_count,
-                          onClick: openDiff,
-                        },
-                        {
-                          key: 'reload',
-                          icon: <ReloadOutlined />,
-                          label: '刷新当前页',
-                          disabled: writing || loading,
-                          onClick: () => loadPage(page, pageSize),
-                        },
-                        {
-                          key: 'export',
-                          icon: <DownloadOutlined />,
-                          label: (
-                            <a href={`/api/files/export?profile_id=${activeId}&kind=data&path=${encodeURIComponent(selected.path)}`}>
-                              下载当前 CSV
-                            </a>
-                          ),
-                        },
-                      ],
-                    }}
-                  >
-                    <Button>
-                      更多操作 <DownOutlined />
-                    </Button>
-                  </Dropdown>
-                </Space>
-              }
-            >
-              {activeId && (!ready || loading) && <Alert type={loadError ? 'error' : 'info'} showIcon message={loadError || '正在读取所选数据，请等待加载完成'} />}
-              {ready && info && (
-                <>
-                  <Descriptions size="small" column={4} className="gs-data__meta" style={{ marginBottom: 12 }}>
-                    <Descriptions.Item label="标题" span={2}>{info.title || '-'}</Descriptions.Item>
-                    <Descriptions.Item label="单位">{info.units || '-'}</Descriptions.Item>
-                    <Descriptions.Item label="行数">{info.rows.toLocaleString()}</Descriptions.Item>
-                    <Descriptions.Item label="列数">{info.columns.length}</Descriptions.Item>
-                    <Descriptions.Item label="格式">{info.long_format ? '长表（year 列）' : '宽表（年份列）'}</Descriptions.Item>
-                    <Descriptions.Item label="改动">{info.diff_count ? <a onClick={openDiff}>{info.diff_count} 处</a> : '无'}</Descriptions.Item>
-                  </Descriptions>
-                  <div className="gs-data__path">路径：<span className="gs-mono">{selected.path}</span></div>
-                  {info.description && <p className="gs-help" style={{ margin: '0 0 12px' }}>{info.description}</p>}
-                  {selected.file_type === 'xlsx' ? (
-                    <Alert type="warning" showIcon message="Excel 文件暂以原文件方式管理：可下载、替换，不支持表格内编辑。" />
-                  ) : (
-                    <>
-                      <Space wrap style={{ marginBottom: 8 }}>
-                        <Input.Search
-                          aria-label="筛选数据行"
-                          placeholder="搜地区、部门等行内容"
-                          style={{ width: 230 }}
-                          allowClear
-                          disabled={writing}
-                          value={searchDraft}
-                          onChange={e => setSearchDraft(e.target.value)}
-                          onSearch={value => { setPage(1); setRowSearch(value.trim()) }}
-                        />
-                        {!!info.year_columns.length && (
-                          <Select
-                            aria-label="显示年份"
-                            style={{ width: 150 }}
-                            allowClear
-                            showSearch
-                            placeholder="显示全部年份"
-                            value={yearColumn}
-                            onChange={setYearColumn}
-                            options={info.year_columns.map(value => ({ value, label: value }))}
-                          />
-                        )}
-                        <Text type="secondary">双击单元格编辑</Text>
-                        {dirty > 0 && <span className="gs-chip gs-chip--ok">本次会话已保存 {dirty} 次</span>}
-                      </Space>
-                      <Table
-                        className="gs-data__tbl gs-param-tbl"
-                        size="small"
-                        key={contextKey}
-                        loading={loading || writing}
-                        dataSource={dataSource}
-                        columns={columns as any}
-                        scroll={{ x: 'max-content', y: 'calc(100vh - 470px)' }}
-                        pagination={{
-                          current: page,
-                          pageSize,
-                          total,
-                          showSizeChanger: true,
-                          pageSizeOptions: [40, 80, 200, 500],
-                          showTotal: (t) => `共 ${t.toLocaleString()} 行`,
-                          onChange: (p, ps) => { if (!writingRef.current) loadPage(p, ps) },
+          <div className="gs-quickchart">
+            <div className="gs-quickchart__main">
+              {!selected ? (
+                <Card><Empty description="选择左侧文件开始" /></Card>
+              ) : (
+                <Card
+                  title={<Space><span className="gs-mono" style={{ fontSize: 14, fontWeight: 600 }}>{selected.name}</span><span className="gs-chip gs-chip--muted">{selected.module_label}</span>{info?.is_overlay && <span className="gs-chip gs-chip--warn">已修改</span>}</Space>}
+                  extra={
+                    <Space>
+                      <Button icon={<EditOutlined />} onClick={() => { setBulkCol(info?.columns[0] || ''); setBulkOpen(true) }} disabled={!ready || writing || selected.file_type === 'xlsx'}>批量修改</Button>
+                      <Button icon={<UndoOutlined />} onClick={revert} disabled={!ready || writing || !info?.is_overlay}>恢复基线</Button>
+                      <Dropdown
+                        menu={{
+                          items: [
+                            {
+                              key: 'diff',
+                              icon: <DiffOutlined />,
+                              label: '查看与基线差异',
+                              disabled: !ready || writing || !info?.diff_count,
+                              onClick: openDiff,
+                            },
+                            {
+                              key: 'reload',
+                              icon: <ReloadOutlined />,
+                              label: '刷新当前页',
+                              disabled: writing || loading,
+                              onClick: () => loadPage(page, pageSize),
+                            },
+                            {
+                              key: 'export',
+                              icon: <DownloadOutlined />,
+                              label: (
+                                <a href={`/api/files/export?profile_id=${activeId}&kind=data&path=${encodeURIComponent(selected.path)}`}>
+                                  下载当前 CSV
+                                </a>
+                              ),
+                            },
+                          ],
                         }}
-                      />
+                      >
+                        <Button>
+                          更多操作 <DownOutlined />
+                        </Button>
+                      </Dropdown>
+                    </Space>
+                  }
+                >
+                  {activeId && (!ready || loading) && <Alert type={loadError ? 'error' : 'info'} showIcon message={loadError || '正在读取所选数据，请等待加载完成'} />}
+                  {ready && info && (
+                    <>
+                      <Descriptions size="small" column={4} className="gs-data__meta" style={{ marginBottom: 12 }}>
+                        <Descriptions.Item label="标题" span={2}>{info.title || '-'}</Descriptions.Item>
+                        <Descriptions.Item label="单位">{info.units || '-'}</Descriptions.Item>
+                        <Descriptions.Item label="行数">{info.rows.toLocaleString()}</Descriptions.Item>
+                        <Descriptions.Item label="列数">{info.columns.length}</Descriptions.Item>
+                        <Descriptions.Item label="格式">{info.long_format ? '长表（year 列）' : '宽表（年份列）'}</Descriptions.Item>
+                        <Descriptions.Item label="改动">{info.diff_count ? <a onClick={openDiff}>{info.diff_count} 处</a> : '无'}</Descriptions.Item>
+                      </Descriptions>
+                      <div className="gs-data__path">路径：<span className="gs-mono">{selected.path}</span></div>
+                      {info.description && <p className="gs-help" style={{ margin: '0 0 12px' }}>{info.description}</p>}
+                      {selected.file_type === 'xlsx' ? (
+                        <Alert type="warning" showIcon message="Excel 文件暂以原文件方式管理：可下载、替换，不支持表格内编辑。" />
+                      ) : (
+                        <>
+                          <Space wrap style={{ marginBottom: 8 }}>
+                            <Input.Search
+                              aria-label="筛选数据行"
+                              placeholder="搜地区、部门等行内容"
+                              style={{ width: 230 }}
+                              allowClear
+                              disabled={writing}
+                              value={searchDraft}
+                              onChange={e => setSearchDraft(e.target.value)}
+                              onSearch={value => { setPickedRow(null); setPage(1); setRowSearch(value.trim()) }}
+                            />
+                            {!!info.year_columns.length && (
+                              <Select
+                                aria-label="显示年份"
+                                style={{ width: 150 }}
+                                allowClear
+                                showSearch
+                                placeholder="显示全部年份"
+                                value={yearColumn}
+                                onChange={setYearColumn}
+                                options={info.year_columns.map(value => ({ value, label: value }))}
+                              />
+                            )}
+                            <Text type="secondary">双击单元格编辑</Text>
+                            {dirty > 0 && <span className="gs-chip gs-chip--ok">本次会话已保存 {dirty} 次</span>}
+                          </Space>
+                          <Table
+                            className="gs-data__tbl gs-param-tbl"
+                            size="small"
+                            key={contextKey}
+                            loading={loading || writing}
+                            dataSource={dataSource}
+                            columns={columns as any}
+                            scroll={{ x: 'max-content', y: 'calc(100vh - 470px)' }}
+                            rowClassName={(_, index) =>
+                              index === pickedRow ? 'gs-quickchart__row gs-quickchart__row--picked' : 'gs-quickchart__row'
+                            }
+                            onRow={(_, index) => ({
+                              onClick: () => {
+                                if (!writingRef.current) setPickedRow(index)
+                              },
+                            })}
+                            pagination={{
+                              current: page,
+                              pageSize,
+                              total,
+                              showSizeChanger: true,
+                              pageSizeOptions: [40, 80, 200, 500],
+                              showTotal: (t) => `共 ${t.toLocaleString()} 行`,
+                              onChange: (p, ps) => { if (!writingRef.current) loadPage(p, ps) },
+                            }}
+                          />
+                          <p className="gs-quickchart__hint">点击任一行在右侧查看随年份的变化</p>
+                        </>
+                      )}
                     </>
                   )}
-                </>
+                </Card>
               )}
-            </Card>
-          )}
+            </div>
+            <aside className="gs-quickchart__aside" aria-label="所选行的年份变化">
+              <SeriesChartPanel
+                sticky
+                title={chart?.title || undefined}
+                subtitle={chart?.subtitle || undefined}
+                series={chart?.series || []}
+                emptyHint={chartHint}
+              />
+            </aside>
+          </div>
         </div>
       </div>
 
