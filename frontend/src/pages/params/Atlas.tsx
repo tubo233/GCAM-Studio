@@ -43,6 +43,18 @@ import {
 import { PROVINCES } from './sectors/regions'
 import './Atlas.css'
 
+/** 技术数来自前端的静态技术清单；没有单独清单的模块显示「—」，不写 0（免得以为这个模块没有技术）。 */
+function techLabel(count: number): string {
+  return count > 0 ? count.toLocaleString() : '—'
+}
+
+const NO_TECH_LIST = '该模块没有单独的技术清单'
+
+/** 让一段文字整体换行（中间不断开）：规模卡的说明只有约 100px 宽，免得断成「（前 6」「期）」 */
+function keepTogether(text: string): string {
+  return Array.from(text.replace(/ /g, '\u00A0')).join('\u2060')
+}
+
 const MODULE_ICONS: Record<AtlasIconName, React.ReactNode> = {
   TeamOutlined: <TeamOutlined />,
   GoldOutlined: <GoldOutlined />,
@@ -531,6 +543,10 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
       basins: numOr(regions.basins_china, SCALE_DEFAULTS.basins),
       periods: periodYears.length || numOr(time.periods, SCALE_DEFAULTS.periods),
       calibYear: numOr(time.final_calibration_year, SCALE_DEFAULTS.calibYear),
+      // 22 期里前几期是历史校准期（到 final_calibration_year 为止），在说明里写明
+      calibPeriods: periodYears.length
+        ? periodYears.filter((year) => year <= numOr(time.final_calibration_year, SCALE_DEFAULTS.calibYear)).length
+        : SCALE_DEFAULTS.calibPeriods,
       finalYear: numOr(time.final_year, SCALE_DEFAULTS.finalYear),
       components: numOr(overview?.components?.total, components.length || SCALE_DEFAULTS.components),
       xmlFiles: numOr(overview?.xml?.total, xmlItems.length || SCALE_DEFAULTS.xmlFiles),
@@ -551,7 +567,11 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
         ...bigNumberParts(scale.periods),
         suffix: ' 期',
         label: '求解期',
-        note: `校准至 ${scale.calibYear} · 至 ${scale.finalYear}`,
+        // 窄格里断成两行：「校准至 2021」/「（前 6 期）· 至 2100」
+        note:
+          scale.calibPeriods > 0
+            ? `校准至 ${scale.calibYear}${keepTogether(`（前 ${scale.calibPeriods} 期）· 至 ${scale.finalYear}`)}`
+            : `校准至 ${scale.calibYear} · 至 ${scale.finalYear}`,
       },
       { ...bigNumberParts(scale.components), label: '情景组件', note: 'configuration.xml' },
       { ...bigNumberParts(scale.xmlFiles), label: 'XML 输入文件', note: 'gcamdata 生成' },
@@ -1247,8 +1267,8 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                   <span>
                     组件 <strong>{stats.components.toLocaleString()}</strong>
                   </span>
-                  <span>
-                    技术 <strong>{stats.technologies.toLocaleString()}</strong>
+                  <span title={stats.technologies > 0 ? undefined : NO_TECH_LIST}>
+                    技术 <strong>{techLabel(stats.technologies)}</strong>
                   </span>
                 </span>
                 <span className="gs-atlas__module-keys">
@@ -1286,7 +1306,9 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                     <span className="gs-atlas__panel-counts">
                       数据表 <strong>{moduleFiles.length.toLocaleString()}</strong> · 组件{' '}
                       <strong>{activeStats.components.toLocaleString()}</strong> · 技术{' '}
-                      <strong>{activeStats.technologies.toLocaleString()}</strong>
+                      <strong title={activeStats.technologies > 0 ? undefined : NO_TECH_LIST}>
+                        {techLabel(activeStats.technologies)}
+                      </strong>
                     </span>
                   </div>
                   <p className="gs-atlas__panel-desc">{activeModule.desc}</p>
@@ -1332,7 +1354,9 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                         }}
                       >
                         {tab.label}
-                        <span className="gs-atlas__panel-tabcount">{count.toLocaleString()}</span>
+                        <span className="gs-atlas__panel-tabcount">
+                          {tab.key === 'tech' ? techLabel(count) : count.toLocaleString()}
+                        </span>
                       </button>
                     )
                   })}

@@ -403,8 +403,12 @@ export const SCALE_DEFAULTS = {
   globalRegions: 32,
   grids: 6,
   basins: 22,
-  /** 求解期：校准至 2021，求解到 2100，共 17 期（期长不等距，接口给 period_years 时以它为准） */
-  periods: 17,
+  /**
+   * 模型期：1975、1990、2005、2010、2015、2021 六个历史校准期 + 2025–2100 每 5 年 16 期，共 22 期
+   * （与 B3 的 time.period_years 一致；接口给 period_years 时以它为准）
+   */
+  periods: 22,
+  calibPeriods: 6,
   calibYear: 2021,
   finalYear: 2100,
   components: 125,
