@@ -48,7 +48,7 @@ import {
 } from '../utils/runStatus'
 import { fixToPath, issueFixes, splitIssueMessage } from '../utils/fixTargets'
 import type { Job, PreflightFix, PreflightIssue, PreflightReport, RunInfo } from '../types'
-import CcsStorageDetail from '../components/CcsStorageDetail'
+import CcsStorageDetail, { ccsReminderText } from '../components/CcsStorageDetail'
 import '../components/PreflightPanel.css'
 import './RunsSolver.css'
 
@@ -1124,7 +1124,7 @@ export default function Runs() {
                     {pfWarnings.map((issue, index) => (
                       <li className="pfx-warn" key={`${issue.code}-${index}`}>
                         <span className="gs-runs__pf-dot" aria-hidden="true" />
-                        <span className="pfx-warn__text">{issue.message}</span>
+                        <span className="pfx-warn__text">{ccsReminderText(issue, report?.ccs_storage)}</span>
                         <ReminderFixButton issue={issue} />
                       </li>
                     ))}
@@ -1136,7 +1136,7 @@ export default function Runs() {
                 {pfReminders.map((issue, index) => (
                   <li className="pfx-warn" key={`${issue.code}-${index}`}>
                     <span className="gs-runs__pf-dot" aria-hidden="true" />
-                    <span className="pfx-warn__text">{issue.message}</span>
+                    <span className="pfx-warn__text">{ccsReminderText(issue, report?.ccs_storage)}</span>
                     <ReminderFixButton issue={issue} />
                   </li>
                 ))}

@@ -3,6 +3,7 @@ import { Alert, Space, Typography } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import type { PreflightFix, PreflightIssue, PreflightReport } from '../types'
 import { fixToPath, issueFixes, splitIssueMessage } from '../utils/fixTargets'
+import { ccsReminderText } from './CcsStorageDetail'
 import './PreflightPanel.css'
 
 const { Text } = Typography
@@ -106,14 +107,14 @@ function ErrorIssue({ issue }: { issue: PreflightIssue }) {
 }
 
 /** 提醒项：正文 + 右侧「去看看」。 */
-function WarningIssue({ issue }: { issue: PreflightIssue }) {
+function WarningIssue({ issue, report }: { issue: PreflightIssue; report?: PreflightReport | null }) {
   const navigate = useNavigate()
   const fix = issueFixes(issue)[0]
   const path = fix ? fixToPath(fix) : ''
   return (
     <li className="pfx-warn">
       <span className="gs-pf__dot" />
-      <span className="pfx-warn__text">{issue.message}</span>
+      <span className="pfx-warn__text">{ccsReminderText(issue, report?.ccs_storage)}</span>
       {path && (
         <button type="button" className="pfx-look" onClick={() => navigate(path)}>
           去看看
@@ -168,7 +169,7 @@ function AsidePanel({ report, titleId }: { report?: PreflightReport | null; titl
       {reminderList.length > 0 && (
         <ul className="pfx-list">
           {reminderList.map((issue, index) => (
-            <WarningIssue key={`${issue.code}-${index}`} issue={issue} />
+            <WarningIssue key={`${issue.code}-${index}`} issue={issue} report={report} />
           ))}
         </ul>
       )}
@@ -224,7 +225,7 @@ export default function PreflightPanel({
           description={
             <ul className="pfx-list">
               {warnings.map((issue, index) => (
-                <WarningIssue key={`${issue.code}-${index}`} issue={issue} />
+                <WarningIssue key={`${issue.code}-${index}`} issue={issue} report={report} />
               ))}
             </ul>
           }
