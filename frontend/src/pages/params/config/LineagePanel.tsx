@@ -177,9 +177,9 @@ export default function LineagePanel({
       to: row.file ? XML_LINK(row.file) : undefined,
     })
     chain.push({
-      kind: `情景组件 · 第 ${row.ordinal} 个加载`,
+      kind: row.ordinal ? `情景组件 · 第 ${row.ordinal} 个加载` : '情景组件 · 已注释，不加载',
       name: row.name,
-      badge: String(row.ordinal),
+      badge: row.ordinal ? String(row.ordinal) : '—',
       tone: 'warn',
     })
     chain.push({ kind: '运行配置', name: configFile, badge: 'CFG', tone: 'muted' })

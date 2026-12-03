@@ -67,14 +67,13 @@ const RUN_NO_DB_HINT = '请换一个正常算完、有结果库的运行。'
 const RUN_NO_QUERY_HINT = '可以换一个运行，或先在结果页对这个运行做一次查询。'
 
 /**
- * 这个运行没法对比时给的建议。B7-fix 起后端分成两个代码：
- * run_results_missing（运行没有结果库）、no_archived_results（有结果库但还没做过查询）；
- * 旧代码 results_unavailable 两种情况都用，按运行本身有没有结果库来分。
+ * 这个运行没法对比时给的建议（B7-fix 的三个代码）：
+ * run_results_missing（运行没有结果库）、no_archived_results（有结果库但还没做过查询）、
+ * results_unavailable（有结果但这次运行的结果不能用于诊断，比如没正常算完）。
  */
-function unavailableHint(code: string, run?: RunInfo): string {
-  if (code === 'run_results_missing') return RUN_NO_DB_HINT
+function unavailableHint(code: string): string {
+  if (code === 'run_results_missing' || code === 'results_unavailable') return RUN_NO_DB_HINT
   if (code === 'no_archived_results') return RUN_NO_QUERY_HINT
-  if (code === 'results_unavailable') return run?.results_available === false ? RUN_NO_DB_HINT : RUN_NO_QUERY_HINT
   return ''
 }
 
@@ -186,7 +185,7 @@ export default function CorrectionPreviewModal({
         }
         if (known) {
           // 如「该运行没有已归档的查询结果」：说明原因、给出建议，再列校正集本身的数据
-          const hint = unavailableHint(known.code, runs.find((run) => run.run_id === runId))
+          const hint = unavailableHint(known.code)
           await loadDetail(`${known.detail}${hint}下面先列出校正集本身的数据。`, false)
           return
         }

@@ -64,7 +64,9 @@ function buildRows(config: ConfigData | null, detail: ComponentDetail[] | null):
     const configIndex = muted ? null : queue.shift() ?? null
     return {
       key: `d${position}`,
-      ordinal: configIndex !== null ? configIndex + 1 : position + 1,
+      // 已注释 / 已停用的组件不加载，没有加载序号（记 0，列表显示「—」）；
+      // 不能用它在明细里的位置，否则会和真正第 n 个加载的组件撞号
+      ordinal: configIndex !== null ? configIndex + 1 : muted ? 0 : position + 1,
       configIndex,
       name,
       file,
@@ -80,12 +82,14 @@ function buildRows(config: ConfigData | null, detail: ComponentDetail[] | null):
 
   const ordinalByKey = new Map(rows.map((row) => [row.key, row.ordinal]))
   rows.forEach((row) => {
+    // 同名只在真正加载的组件之间算：不加载的那一行自己不算，也不算进别人的同名列表
+    if (!row.ordinal) return
     const source = detail[Number(row.key.slice(1))]
     const duplicateOf = Array.isArray(source?.duplicate_of) ? source!.duplicate_of! : []
     if (!duplicateOf.length) return
     row.duplicates = duplicateOf
       .map((index) => ordinalByKey.get(`d${index}`) ?? index + 1)
-      .filter((ordinal) => ordinal !== row.ordinal)
+      .filter((ordinal) => ordinal > 0 && ordinal !== row.ordinal)
   })
   return rows
 }

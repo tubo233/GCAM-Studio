@@ -198,7 +198,7 @@ export default function ComponentList({
                         }
                       }}
                     >
-                      <span className="gs-cfg__idx gs-mono gs-num">{row.ordinal}</span>
+                      <span className="gs-cfg__idx gs-mono gs-num">{row.ordinal || '—'}</span>
                       <span className="gs-cfg__name" title={row.name}>
                         {row.name}
                       </span>
