@@ -1143,7 +1143,12 @@ export default function Runs() {
               </ul>
             ) : null}
 
-            {report && <CcsStorageDetail storage={report.ccs_storage} />}
+            {report && (
+              <CcsStorageDetail
+                storage={report.ccs_storage}
+                alert={[...pfErrors, ...pfWarnings].some((issue) => issue.code === 'ccs_storage_capacity_risk')}
+              />
+            )}
 
             <span className="gs-runs__pf-note">
               有「必须处理」的问题时，开始按钮会变灰并写明原因；「仅检查配置」始终可用。

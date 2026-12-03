@@ -88,35 +88,42 @@ function Rows({ items }: { items: CcsStorageProvince[] }) {
   )
 }
 
-export default function CcsStorageDetail({ storage }: { storage?: CcsStorage | null }) {
+export default function CcsStorageDetail({
+  storage,
+  alert = false,
+}: {
+  storage?: CcsStorage | null
+  /** 后端这次是否发了 ccs_storage_capacity_risk 提醒；没发时只留一行概况，点开才看明细。 */
+  alert?: boolean
+}) {
   const [showAll, setShowAll] = useState(false)
   const provinces = storage?.provinces || []
   if (!storage || !provinces.length) return null
   const exhausted = provinces.filter((p) => p.risk === 'historical_exhaustion')
   const zero = provinces.filter((p) => p.risk === 'zero_capacity')
-  const flagged = exhausted.length + zero.length
+  const summary = [`${provinces.length} 个省份`]
+  if (exhausted.length) summary.push(`${exhausted.length} 个曾有耗尽记录`)
+  if (zero.length) summary.push(`${zero.length} 个零容量`)
+  if (!exhausted.length && !zero.length) summary.push('未发现容量风险')
+  if (storage.status === 'partial') summary.push('部分省份无法可靠合计')
+  const showFlagged = alert && !showAll && (exhausted.length > 0 || zero.length > 0)
 
   return (
-    <div className="gs-ccs" aria-label="省级陆上 CO₂ 封存容量">
+    <div className={`gs-ccs${alert ? '' : ' gs-ccs--quiet'}`} aria-label="省级陆上 CO₂ 封存容量">
       <div className="gs-ccs__head">
         <span className="gs-ccs__title">陆上 CO₂ 封存容量</span>
-        <span className="gs-ccs__sum">
-          {provinces.length} 个省份
-          {flagged > 0 ? ` · ${flagged} 个需留意` : ' · 未发现容量风险'}
-          {storage.status === 'partial' ? ' · 部分省份无法可靠合计' : ''}
-        </span>
+        <span className="gs-ccs__sum">{summary.join(' · ')}</span>
         <button
           type="button"
           className="gs-linkbtn gs-ccs__toggle"
           aria-expanded={showAll}
           onClick={() => setShowAll((v) => !v)}
         >
-          {showAll ? '收起' : `查看全部 ${provinces.length} 个省份`}
+          {showAll ? '收起' : alert ? `查看全部 ${provinces.length} 个省份` : '查看各省容量'}
         </button>
       </div>
-      {showAll ? (
-        <Rows items={[...provinces].sort(byRisk)} />
-      ) : (
+      {showAll && <Rows items={[...provinces].sort(byRisk)} />}
+      {showFlagged && (
         <>
           {exhausted.length > 0 && <Rows items={exhausted} />}
           {zero.length > 0 && (
@@ -127,7 +134,7 @@ export default function CcsStorageDetail({ storage }: { storage?: CcsStorage | n
           )}
         </>
       )}
-      {(showAll || flagged > 0) && (
+      {(showAll || showFlagged) && (
         <p className="gs-ccs__note">
           只是提示，不影响提交。容量取当前情景有效配置中各档位的初始值合计；会不会真的用完，还要看这次的求解结果。
         </p>
