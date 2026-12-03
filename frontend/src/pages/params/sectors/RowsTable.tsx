@@ -183,7 +183,20 @@ export default function RowsTable({
                 onSelectRow(row)
               },
             })}
-            rowSelection={{ selectedRowKeys: selection, onChange: onSelectionChange }}
+            rowSelection={{
+              selectedRowKeys: selection,
+              onChange: onSelectionChange,
+              // §4 画板：表头是全选、每行是「选择此行」。
+              // antd 的 Checkbox 属性表里没有 aria-*，只能在它渲染出的复选框上补无障碍名称，
+              // 勾选 / 半选逻辑仍然是 antd 自己的。
+              getTitleCheckboxProps: () => ({ 'aria-label': '全选' }),
+              renderCell: (_checked, _record, _index, node) =>
+                React.isValidElement(node)
+                  ? React.cloneElement(node as React.ReactElement<Record<string, unknown>>, {
+                      'aria-label': '选择此行',
+                    })
+                  : node,
+            }}
           />
         </div>
       )}

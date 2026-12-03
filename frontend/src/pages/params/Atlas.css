@@ -511,6 +511,15 @@
   white-space: nowrap;
 }
 
+/* 关键词多出来的「+N」：画板里是白底虚线边，跟实心的关键词片区分开 */
+.gs-atlas__chip--more {
+  box-sizing: border-box;
+  background: var(--gs-card);
+  border: 1px dashed var(--gs-input-border);
+  color: var(--gs-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
 /* ---------- §10.2 卡片展开为大面板（FLIP） ---------- */
 /* 网格与面板共用一个 position: relative 的容器：展开时网格留在原位淡出，面板在容器顶端铺满 */
 .gs-atlas__modules-wrap {

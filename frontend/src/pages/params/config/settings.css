@@ -1,0 +1,43 @@
+/* 2.5「全部运行设置」按 Params25 画板（§6.3）补的部分样式：
+   组名是加粗的小标题（不再是折叠按钮），底部一行主色的折叠链接。
+   其余（每行网格、开关、输入框）沿用 Config.css 里的 .gs-cfg__set 等类。 */
+
+.gs-cfg__settings .gs-cfg__setgroup-name {
+  display: block;
+  padding-top: 8px;
+}
+
+.gs-cfg__settings .gs-cfg__setgroup + .gs-cfg__setgroup .gs-cfg__setgroup-name {
+  padding-top: 10px;
+}
+
+/* 底部：展开全部文件（N）▾ / 文本（N）▾ / 小数（N）▾ */
+.gs-cfg__setlinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 10px 0 4px;
+}
+
+.gs-cfg__setlink {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gs-accent);
+  white-space: nowrap;
+}
+
+.gs-cfg__setlink:hover {
+  color: var(--gs-accent-ink);
+  text-decoration: underline;
+}
+
+.gs-cfg__setlink:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}

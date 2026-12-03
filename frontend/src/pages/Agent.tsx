@@ -1089,7 +1089,8 @@ function ChatSession({ activeId }: { activeId: string }) {
             <div className="gs-agent__bubble">{m.content}</div>
             {request && (
               <span className="gs-agent__req">
-                {BASIS_LABELS[request.basis]} · {request.require_target ? '只用确认达标' : '允许诊断结果'} · {templateName(request.template_id)}
+                {BASIS_LABELS[request.basis]} · {request.require_target ? '只用确认达标' : '允许诊断结果'}
+                {request.template_id ? ` · 报告格式：${templateName(request.template_id)}` : ''}
               </span>
             )}
           </div>
@@ -1307,9 +1308,10 @@ function ChatSession({ activeId }: { activeId: string }) {
   }
 
   const enabledCorrections = corrections.filter((item) => item.enabled).length
-  const targetHint = requireTarget
-    ? '只引用目标已确认的运行；未达标的运行不会出现在报告里'
-    : '未达标或未确认的运行也会被引用，并在报告里标为仅供诊断'
+  /** 输入区左下角的灰字（AgentV3 画板第 143 行）：说明回答会用到哪一次运行和几套校正数据 */
+  const composerHint = enabledCorrections
+    ? `回答会使用最近一次成功运行和 ${enabledCorrections} 套已启用的校正数据。`
+    : '回答会使用最近一次成功运行。'
 
   const historyRail = (variant: 'rail' | 'drawer') => (
     <HistoryRail
@@ -1459,7 +1461,7 @@ function ChatSession({ activeId }: { activeId: string }) {
             />
 
             <div className="gs-agent__sendrow">
-              <span className="gs-agent__scopehint">{targetHint}</span>
+              <span className="gs-agent__scopehint">{composerHint}</span>
               <span className="gs-agent__sendactions">
                 {busy && (
                   <button type="button" className="gs-agent__stop" onClick={stop}>停止</button>

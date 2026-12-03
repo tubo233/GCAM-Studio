@@ -25,6 +25,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { apiGet } from '../../api'
 import { formatSeriesValue, type Series } from '../../components/SeriesChartPanel'
 import type { CatalogFile, FileInfo, XmlItem } from '../../types'
+import { loadGcamdataZh, normalizeTablePath, zhFor, type GcamdataZhEntry } from '../../data/gcamdataZh'
 import {
   ATLAS_MODULES,
   CATALOG_DIRECTORIES,
@@ -39,6 +40,7 @@ import {
   type AtlasModule,
   type TechGroup,
 } from '../../data/modelAtlas'
+import { PROVINCES } from './sectors/regions'
 import './Atlas.css'
 
 const MODULE_ICONS: Record<AtlasIconName, React.ReactNode> = {
@@ -192,6 +194,89 @@ function buildCsvSeries(
   return { series: points.length ? [{ name: '当前值', points }] : [], label }
 }
 
+/** gcam-usa / tests 目录的表不进入任何模块（画板注明「美国模块 201 表、测试数据 2 表，中国模型不使用」） */
+function isUnusedTable(file: CatalogFile): boolean {
+  const path = normalizeTablePath(file.path).toLowerCase()
+  const module = String(file.module || '').toLowerCase()
+  return module === 'gcam-usa' || module === 'tests' || path.startsWith('gcam-usa/') || path.startsWith('tests/')
+}
+
+/**
+ * 模块的代表表：打开模块时排在第一位并默认预览（宽表、有年份、各省数值有起伏）。
+ * 电力与画板一致用各省新增核电；其余模块没有合适的宽表时按下面的通用顺序。
+ */
+const FEATURED_TABLES = new Set([
+  'gcam-china/Nuclear_incremental_fixed.csv',
+  'gcam-china/gdp_mil10usd_province.csv',
+])
+
+/** 源数据表里的省名多是拼音全称（Fujian），也有两字母代码（FJ）；预览里按画板显示中文省名 */
+const PROVINCE_PINYIN: Record<string, string> = {
+  anhui: '安徽', beijing: '北京', chongqing: '重庆', fujian: '福建', gansu: '甘肃', guangdong: '广东',
+  guangxi: '广西', guizhou: '贵州', hainan: '海南', hebei: '河北', heilongjiang: '黑龙江', henan: '河南',
+  hubei: '湖北', hunan: '湖南', jiangsu: '江苏', jiangxi: '江西', jilin: '吉林', liaoning: '辽宁',
+  'inner mongolia': '内蒙古', innermongolia: '内蒙古', neimenggu: '内蒙古', 'nei mongol': '内蒙古',
+  ningxia: '宁夏', qinghai: '青海', shaanxi: '陕西', shandong: '山东', shanghai: '上海', shanxi: '山西',
+  sichuan: '四川', tianjin: '天津', tibet: '西藏', xizang: '西藏', xinjiang: '新疆', yunnan: '云南',
+  zhejiang: '浙江',
+}
+const PROVINCE_CODE = new Map(PROVINCES.map((p) => [p.code, p.name]))
+
+function isPlaceColumn(column: string): boolean {
+  return /province|region|state/i.test(column || '')
+}
+
+function placeColumnTitle(column: string): string {
+  if (/province|state/i.test(column || '')) return '省份'
+  if (/region/i.test(column || '')) return '地区'
+  return ''
+}
+
+function placeName(value: string): string {
+  const s = value.trim()
+  return PROVINCE_PINYIN[s.toLowerCase()] || PROVINCE_CODE.get(s.toUpperCase()) || value
+}
+
+/** 预览默认选中的行：第一行数值随年份有变化的行（避免整行为 0 或常数时画出一条平线），没有就取第一行 */
+function firstVaryingRow(info: FileInfo | null, rows: string[][]): number {
+  if (!rows.length) return -1
+  for (let i = 0; i < rows.length; i++) {
+    const values = buildCsvSeries(info, rows, i)
+      .series[0]?.points.map((p) => p.value)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    if (values && new Set(values).size > 1) return i
+  }
+  return 0
+}
+
+/**
+ * 模块内的排表顺序：代表表最前；其后 gcam-china/ 下的表在前；
+ * 同一组里「有年份列」的表（能画折线图）在前；其余保持目录顺序。
+ */
+function compareTableOrder(a: CatalogFile, b: CatalogFile, dict: Record<string, GcamdataZhEntry>): number {
+  const featA = FEATURED_TABLES.has(normalizeTablePath(a.path)) ? 0 : 1
+  const featB = FEATURED_TABLES.has(normalizeTablePath(b.path)) ? 0 : 1
+  if (featA !== featB) return featA - featB
+  const chinaA = normalizeTablePath(a.path).startsWith('gcam-china/') ? 0 : 1
+  const chinaB = normalizeTablePath(b.path).startsWith('gcam-china/') ? 0 : 1
+  if (chinaA !== chinaB) return chinaA - chinaB
+  const yearA = zhFor(dict, a.path)?.y === 1 ? 0 : 1
+  const yearB = zhFor(dict, b.path)?.y === 1 ? 0 : 1
+  return yearA - yearB
+}
+
+/** 打开模块时默认预览的表：取排在最前的「有年份列」表，没有就取第一张 */
+function defaultPreviewFile(
+  list: CatalogFile[],
+  dict: Record<string, GcamdataZhEntry>,
+): CatalogFile | undefined {
+  return (
+    list.find((f) => f.file_type !== 'xlsx' && zhFor(dict, f.path)?.y === 1) ||
+    list.find((f) => f.file_type !== 'xlsx') ||
+    list[0]
+  )
+}
+
 function ChainArrow() {
   return (
     <span className="gs-atlas__arrow" aria-hidden="true">
@@ -303,6 +388,8 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
   const [components, setComponents] = useState<CompItem[]>([])
   const [detailComps, setDetailComps] = useState<CompRow[] | null>(null)
   const [loaded, setLoaded] = useState(false)
+  /** gcamdata 中文名字典：键是相对 extdata 的路径，可能只有部分条目 */
+  const [zhDict, setZhDict] = useState<Record<string, GcamdataZhEntry>>({})
 
   const [openId, setOpenId] = useState('')
   const [phase, setPhase] = useState<PanelPhase>('closed')
@@ -332,6 +419,8 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
   const openedCardRef = useRef<HTMLButtonElement | null>(null)
   /** FLIP 的 first：被点卡片相对网格容器的矩形，以及网格高度 */
   const flipRef = useRef<{ left: number; top: number; width: number; height: number; gridHeight: number } | null>(null)
+  /** 面板右侧当前预览的表是不是自动选的：自动选的允许在字典载入后改选，用户点过的不动 */
+  const autoPreviewRef = useRef('')
   const timersRef = useRef<number[]>([])
 
   // URL 的 `?module=` 只在进入本页时读一次：直接打开该模块的面板，不做缩放动画
@@ -377,6 +466,21 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
     }
   }, [pid])
 
+  // gcamdata 中文名字典：动态 import 单独成 chunk，载入后卡片与面板会重新排表
+  useEffect(() => {
+    let live = true
+    loadGcamdataZh()
+      .then((dict) => {
+        if (live) setZhDict(dict || {})
+      })
+      .catch(() => {
+        if (live) setZhDict({})
+      })
+    return () => {
+      live = false
+    }
+  }, [])
+
   // B6 的组件明细（状态：已改动 / 本情景新增 / 已停用）；后端没有时退回配置里的组件名与文件
   useEffect(() => {
     setDetailComps(null)
@@ -414,8 +518,6 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
     const regions = overview?.regions || {}
     const time = overview?.time || {}
     const xmlItems = xmls.filter((x) => x.kind === 'xml')
-    const xmlFallbackBytes = xmlItems.reduce((sum, item) => sum + (item.size || 0), 0)
-    const xmlBytes = numOr(overview?.xml?.bytes, xmlFallbackBytes || SCALE_DEFAULTS.xmlBytes)
     const sourceFilesFallback = files.length
     const sourceRowsFallback = files.reduce((sum, f) => sum + (f.rows || 0), 0)
     // B3 的 time.period_years：有年份数组就按它的长度算，不假设每 5 年一期
@@ -432,7 +534,6 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
       finalYear: numOr(time.final_year, SCALE_DEFAULTS.finalYear),
       components: numOr(overview?.components?.total, components.length || SCALE_DEFAULTS.components),
       xmlFiles: numOr(overview?.xml?.total, xmlItems.length || SCALE_DEFAULTS.xmlFiles),
-      xmlGb: Math.max(1, Math.round(xmlBytes / 1024 ** 3)),
       sourceFiles: numOr(overview?.source_data?.files, sourceFilesFallback || SCALE_DEFAULTS.sourceFiles),
       sourceRows: numOr(overview?.source_data?.rows, sourceRowsFallback || SCALE_DEFAULTS.sourceRows),
     }
@@ -453,7 +554,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
         note: `校准至 ${scale.calibYear} · 至 ${scale.finalYear}`,
       },
       { ...bigNumberParts(scale.components), label: '情景组件', note: 'configuration.xml' },
-      { ...bigNumberParts(scale.xmlFiles), label: 'XML 输入文件', note: `约 ${scale.xmlGb} GB` },
+      { ...bigNumberParts(scale.xmlFiles), label: 'XML 输入文件', note: 'gcamdata 生成' },
       { ...bigNumberParts(scale.sourceFiles), label: '源数据表', note: 'gcamdata CSV' },
       { ...bigNumberParts(scale.sourceRows), label: '数据行', note: '全部源表合计' },
     ],
@@ -462,30 +563,50 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
 
   const chainNodes = useMemo(
     () => [
-      { key: 'csv', name: '源数据 CSV', value: `${bigNumber(scale.sourceFiles)} 张`, note: 'gcamdata CSV', to: '/parameters?view=quick&tab=csv' },
-      { key: 'build', name: 'gcamdata R 构建', value: 'R 4.4', note: '按需自动重建', to: '' },
-      { key: 'xml', name: 'XML 输入', value: `${bigNumber(scale.xmlFiles)} 个`, note: 'input/gcamdata/xml', to: '/parameters?view=quick&tab=raw-xml' },
-      { key: 'components', name: '情景组件', value: `${bigNumber(scale.components)} 个`, note: 'configuration.xml', to: '/parameters?view=config' },
+      { key: 'csv', name: '源数据 CSV', value: `${bigNumber(scale.sourceFiles)} 张`, note: '统计与假设', to: '/parameters?view=quick&tab=csv' },
+      { key: 'build', name: 'gcamdata R 构建', value: 'R 4.4', note: '改动后自动重建', to: '' },
+      { key: 'xml', name: 'XML 输入', value: `${bigNumber(scale.xmlFiles)} 个`, note: '模型直接读取', to: '/parameters?view=quick&tab=raw-xml' },
+      { key: 'components', name: '情景组件', value: `${bigNumber(scale.components)} 个`, note: '按顺序加载', to: '/parameters?view=config' },
       { key: 'solve', name: 'GCAM 求解', value: `${bigNumber(scale.periods)} 期`, note: '逐期市场均衡', to: '/runs' },
-      { key: 'results', name: '结果数据库', value: 'XML DB', note: 'BaseX 查询', to: '/results' },
+      { key: 'results', name: '结果数据库', value: 'XML DB', note: '查询与对比', to: '/results' },
     ],
     [scale],
   )
+
+  /**
+   * 每个模块的源数据表：字典有条目时按 `entry.m` 归属，没条目的表才退回关键词规则；
+   * 卡片计数与面板列表共用这一份，保证两边永远一致。`gcam-usa` / `tests` 永不入选。
+   */
+  const moduleTables = useMemo(() => {
+    const map = new Map<string, CatalogFile[]>()
+    ATLAS_MODULES.forEach((mod) => map.set(mod.id, []))
+    files.forEach((file) => {
+      if (isUnusedTable(file)) return
+      const entry = zhFor(zhDict, file.path)
+      const ids = entry
+        ? [entry.m]
+        : ATLAS_MODULES.filter((mod) => moduleMatches(mod, file.path, file.module)).map((mod) => mod.id)
+      ids.forEach((id) => map.get(id)?.push(file))
+    })
+    map.forEach((list) => list.sort((a, b) => compareTableOrder(a, b, zhDict)))
+    return map
+  }, [files, zhDict])
 
   const moduleStats = useMemo(() => {
     const map = new Map<string, { files: number; components: number; technologies: number }>()
     ATLAS_MODULES.forEach((mod) => {
       const api = overview?.modules?.find((item) => item.id === mod.id)
-      const matched = files.filter((f) => moduleMatches(mod, f.path, f.module))
+      const matched = moduleTables.get(mod.id) || []
       const comps = compRows.filter((c) => moduleMatches(mod, c.file))
       map.set(mod.id, {
-        files: typeof api?.files === 'number' ? api.files : matched.length,
+        // B3 的 per-module 计数优先；它给 0 时按本地目录数
+        files: typeof api?.files === 'number' && api.files > 0 ? api.files : matched.length,
         components: typeof api?.components === 'number' ? api.components : comps.length,
         technologies: techCount(mod.id),
       })
     })
     return map
-  }, [overview, files, compRows])
+  }, [overview, moduleTables, compRows])
 
   const activeModule = useMemo(() => ATLAS_MODULES.find((m) => m.id === openId) || null, [openId])
   const activeStats = activeModule
@@ -563,6 +684,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
     setCompPage(1)
     setCompKey('')
     setPreviewPath('')
+    autoPreviewRef.current = ''
     setTechOpen(false)
     setOpenId(id)
     setPhase('opening')
@@ -640,6 +762,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
     setCompPage(1)
     setCompKey('')
     setPreviewPath('')
+    autoPreviewRef.current = ''
     setTechOpen(false)
     setOpenId(wanted)
     setPhase('open')
@@ -732,19 +855,22 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
 
   const moduleFiles = useMemo(() => {
     if (!activeModule) return []
-    return files.filter((f) => moduleMatches(activeModule, f.path, f.module))
-  }, [activeModule, files])
+    return moduleTables.get(activeModule.id) || []
+  }, [activeModule, moduleTables])
 
   const filteredFiles = useMemo(() => {
     const keyword = panelSearch.trim().toLowerCase()
     if (!keyword) return moduleFiles
-    return moduleFiles.filter(
-      (f) =>
+    return moduleFiles.filter((f) => {
+      const zh = zhFor(zhDict, f.path)
+      return (
         f.path.toLowerCase().includes(keyword) ||
         (f.title || '').toLowerCase().includes(keyword) ||
-        (f.columns || []).some((c) => c.toLowerCase().includes(keyword)),
-    )
-  }, [moduleFiles, panelSearch])
+        (zh ? zh.t.toLowerCase().includes(keyword) : false) ||
+        (f.columns || []).some((c) => c.toLowerCase().includes(keyword))
+      )
+    })
+  }, [moduleFiles, panelSearch, zhDict])
 
   const filePages = Math.max(1, Math.ceil(filteredFiles.length / ROWS_PER_PAGE))
   const safeFilePage = Math.min(filePage, filePages)
@@ -783,12 +909,16 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
       .filter((group) => group.items.length > 0)
   }, [moduleTechGroups, panelSearch])
 
-  // 切换模块 / 页签后自动选中第一项，面板右侧不留空
+  // 切换模块 / 页签后自动选中一张表：优先「有年份列」的第一张（右侧能画出曲线），否则第一张
   useEffect(() => {
-    if (!openId || detailTab !== 'files' || previewPath) return
-    const first = moduleFiles.find((f) => f.file_type !== 'xlsx') || moduleFiles[0]
-    if (first) setPreviewPath(first.path)
-  }, [openId, detailTab, moduleFiles, previewPath])
+    if (!openId || detailTab !== 'files') return
+    // 用户自己点过的表不覆盖
+    if (previewPath && previewPath !== autoPreviewRef.current) return
+    const wanted = defaultPreviewFile(moduleFiles, zhDict)
+    if (!wanted || wanted.path === previewPath) return
+    autoPreviewRef.current = wanted.path
+    setPreviewPath(wanted.path)
+  }, [openId, detailTab, moduleFiles, zhDict, previewPath])
 
   useEffect(() => {
     if (!openId || detailTab !== 'components') return
@@ -830,7 +960,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
         setPreviewInfo(info)
         setPreviewRows(rows)
         setPreviewTotal(Number(page?.total) || 0)
-        setSelectedRow(rows.length ? 0 : -1)
+        setSelectedRow(firstVaryingRow(info, rows))
       })
       .catch(() => {
         if (live) setPreviewError('无法读取该源数据表，请稍后重试')
@@ -854,9 +984,10 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
   const previewTableRows = useMemo(() => {
     const columns = previewInfo?.columns || []
     const labelIdx = columns.indexOf(previewHead.labelColumn)
+    const placeColumn = isPlaceColumn(previewHead.labelColumn)
     return previewRows.slice(0, PREVIEW_TABLE_ROWS).map((row, index) => ({
       key: index,
-      label: labelIdx >= 0 ? String(row[labelIdx] ?? '') : '',
+      label: labelIdx >= 0 ? (placeColumn ? placeName(String(row[labelIdx] ?? '')) : String(row[labelIdx] ?? '')) : '',
       values: previewHead.valueColumns.map((col) => {
         const raw = row[columns.indexOf(col)]
         const numeric = cellNumber(raw)
@@ -871,6 +1002,8 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
   )
 
   const previewFile = useMemo(() => files.find((f) => f.path === previewPath) || null, [files, previewPath])
+  /** 预览区标题与短单位用字典里的中文名 */
+  const previewZh = useMemo(() => zhFor(zhDict, previewPath), [zhDict, previewPath])
 
   // 关联链路（B6）：后端没有该接口时只画后三个节点
   useEffect(() => {
@@ -1048,6 +1181,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
           <h2 id="atlas-chain-title" className="gs-atlas__card-title">
             从数据到结果
           </h2>
+          <span className="gs-atlas__card-side">每一环都可以点进去查看和修改</span>
         </div>
         <div className="gs-atlas__chain">
           {chainNodes.map((node, index) => (
@@ -1084,7 +1218,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
         <div className="gs-atlas__modules" ref={gridRef} aria-hidden={openId ? true : undefined}>
           {ATLAS_MODULES.map((mod) => {
             const stats = moduleStats.get(mod.id) || { files: 0, components: 0, technologies: 0 }
-            const extraKeys = Math.max(0, mod.keywords.length - 6)
+            const extraKeys = mod.more != null ? mod.more : Math.max(0, mod.keywords.length - 6)
             return (
               <button
                 type="button"
@@ -1123,7 +1257,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                       {keyword}
                     </span>
                   ))}
-                  {extraKeys > 0 && <span className="gs-atlas__chip">+{extraKeys}</span>}
+                  {extraKeys > 0 && <span className="gs-atlas__chip gs-atlas__chip--more">+{extraKeys}</span>}
                 </span>
               </button>
             )
@@ -1150,7 +1284,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                     <h3 className="gs-atlas__panel-name">{activeModule.name}</h3>
                     <span className="gs-chip gs-chip--muted">{activeModule.resolution}</span>
                     <span className="gs-atlas__panel-counts">
-                      数据表 <strong>{activeStats.files.toLocaleString()}</strong> · 组件{' '}
+                      数据表 <strong>{moduleFiles.length.toLocaleString()}</strong> · 组件{' '}
                       <strong>{activeStats.components.toLocaleString()}</strong> · 技术{' '}
                       <strong>{activeStats.technologies.toLocaleString()}</strong>
                     </span>
@@ -1179,7 +1313,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                   {PANEL_TABS.map((tab) => {
                     const count =
                       tab.key === 'files'
-                        ? activeStats.files
+                        ? moduleFiles.length
                         : tab.key === 'components'
                           ? activeStats.components
                           : activeStats.technologies
@@ -1234,17 +1368,22 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                       <>
                         {filePageItems.map((f) => {
                           const active = f.path === previewPath
-                          const metaText = `${f.units || '未标注'} · ${(f.rows || 0).toLocaleString()} 行`
+                          const zh = zhFor(zhDict, f.path)
+                          const metaText = `${zh?.u || f.units || '未标注'} · ${(f.rows || 0).toLocaleString()} 行`
                           return (
                             <button
                               type="button"
                               key={f.path}
                               className={`gs-atlas__row${active ? ' is-active' : ''}`}
                               aria-pressed={active}
-                              onClick={() => setPreviewPath(f.path)}
+                              title={f.title || f.name}
+                              onClick={() => {
+                                autoPreviewRef.current = ''
+                                setPreviewPath(f.path)
+                              }}
                             >
                               <span className="gs-atlas__row-main">
-                                <span className="gs-atlas__row-name">{f.title || f.name}</span>
+                                <span className="gs-atlas__row-name">{zh?.t || f.title || f.name}</span>
                                 <span className="gs-atlas__row-path" title={f.path}>
                                   {f.path}
                                 </span>
@@ -1290,8 +1429,8 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                     ) : (
                       <>
                         <div className="gs-atlas__preview-head">
-                          <span className="gs-atlas__preview-name">
-                            {previewFile?.title || previewFile?.name || previewPath}
+                          <span className="gs-atlas__preview-name" title={previewFile?.title || previewFile?.name || ''}>
+                            {previewZh?.t || previewFile?.title || previewFile?.name || previewPath}
                           </span>
                           <button type="button" className="gs-atlas__panel-link" onClick={() => goCsvTab(previewPath)}>
                             在 2.1 中编辑 →
@@ -1299,7 +1438,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                         </div>
                         <span className="gs-atlas__preview-meta">
                           {(previewFile?.path || previewPath).split(/[\\/]/).filter(Boolean).slice(-1)[0]} ·{' '}
-                          {previewInfo?.units || previewFile?.units || '未标注'} ·{' '}
+                          {previewZh?.u || previewInfo?.units || previewFile?.units || '未标注'} ·{' '}
                           {(previewTotal || previewInfo?.rows || previewFile?.rows || 0).toLocaleString()} 行
                         </span>
 
@@ -1316,7 +1455,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
                             <table className="gs-atlas__mini">
                               <thead>
                                 <tr>
-                                  <th scope="col">{previewHead.labelColumn || '行'}</th>
+                                  <th scope="col">{placeColumnTitle(previewHead.labelColumn) || previewHead.labelColumn || '行'}</th>
                                   {previewHead.valueColumns.map((col) => (
                                     <th scope="col" className="is-num" key={col}>
                                       {col}
@@ -1498,7 +1637,9 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
           <h2 id="atlas-tech-title" className="gs-atlas__card-title">
             技术清单
           </h2>
-          <span className="gs-atlas__card-side">共 {TECH_TOTAL} 项技术</span>
+          <span className="gs-atlas__card-side">
+            共 {TECH_TOTAL} 项技术 · {TECH_GROUPS.length} 组
+          </span>
         </div>
         {visibleTechGroups.map((group) => (
           <TechGroupBlock key={group.id} group={group} />
@@ -1518,6 +1659,7 @@ export default function Atlas({ pid = '' }: { pid?: string }) {
           <h2 id="atlas-coverage-title" className="gs-atlas__card-title">
             源数据覆盖
           </h2>
+          <span className="gs-atlas__card-side">按 gcamdata 数据目录统计</span>
         </div>
         <div className="gs-atlas__cov">
           <div className="gs-atlas__cov-chart">

@@ -393,15 +393,21 @@ export default function Sectors({ pid }: { pid: string }) {
 
   const changedCount = rows.filter(isChanged).length
   const perPage = Math.max(1, Math.floor(PAGE_SIZE / Math.max(1, activeSources.length)))
+  // 行范围按画板写成「第 a–b 行 · 共 N 行」：总数未知时退回原有提示，总数是 0 时什么都不显示
   const rangeText = rows.length
-    ? `第 ${page * perPage + 1}–${page * perPage + rows.length} 行${
-        total != null
-          ? ` · 共 ${total.toLocaleString()} 行`
-          : more
-            ? ' · 还有更多'
-            : ' · 已全部显示'
-      }`
-    : '共 0 行'
+    ? [
+        `第 ${page * perPage + 1}–${page * perPage + rows.length} 行`,
+        total != null && total > 0
+          ? `共 ${total.toLocaleString()} 行`
+          : total == null
+            ? more
+              ? '还有更多'
+              : '已全部显示'
+            : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
 
   const title =
     treeState === 'ready'
