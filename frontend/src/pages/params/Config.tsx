@@ -26,7 +26,7 @@ function buildRows(config: ConfigData | null, detail: ComponentDetail[] | null):
   const components: ConfigComponentEntry[] = Array.isArray(config?.components) ? config!.components : []
 
   if (!detail || !detail.length) {
-    // 后端没有 B6：只有名字和文件；状态一律按基线，同名覆盖在前端算
+    // 后端没有 B6：只有名字和文件；状态一律按基线，同名在前端算
     const ordinalsByName = new Map<string, number[]>()
     components.forEach((item, index) => {
       const list = ordinalsByName.get(item.name) || []
@@ -194,8 +194,7 @@ export default function Config({ pid }: { pid: string }) {
         row.status === 'overlay' ||
         row.status === 'added' ||
         row.commented ||
-        row.exists === false ||
-        row.duplicates.length > 0,
+        row.exists === false,
     )
     const groups = [...new Set(flagged.map((row) => row.group))]
     setOpenGroups(groups.length ? groups : [rows[0].group])
@@ -360,7 +359,7 @@ export default function Config({ pid }: { pid: string }) {
           <span className="gs-cfg__head-name gs-mono">{configFile}</span>
           <span className="gs-cfg__head-meta gs-num">
             {rows.length} 个组件 · <em className="gs-cfg__meta-warn">{stats.changed} 个已改动</em> ·{' '}
-            <em className="gs-cfg__meta-accent">{stats.added} 个本情景新增</em> · {stats.duplicateGroups} 组同名覆盖
+            <em className="gs-cfg__meta-accent">{stats.added} 个本情景新增</em> · {stats.duplicateGroups} 组同名
             {stats.commented > 0 && ` · ${stats.commented} 个已注释`}
           </span>
         </span>

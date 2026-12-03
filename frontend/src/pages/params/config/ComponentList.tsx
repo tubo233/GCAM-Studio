@@ -23,24 +23,28 @@ function rowTag(row: CompRow): RowTag | null {
   return null
 }
 
-/** 组名右侧的小旗标：同一组只显示最重要的一条 */
+/**
+ * 组名右侧的小旗标：同一组只显示最重要的一条。
+ * 同名不是问题（GCAM 按列表顺序逐个加载每个文件，name 只是标签），所以排在最后、用灰色。
+ * 依据：GCAM-China v8 configuration.cpp:128、single_scenario_runner.cpp:126–131。
+ */
 function groupFlag(items: CompRow[]): RowTag | null {
   const dupNames = new Set<string>()
   items.forEach((row) => {
     if (row.duplicates.length) dupNames.add(row.name)
   })
-  if (dupNames.size) return { text: `${dupNames.size} 组同名`, cls: 'gs-chip--warn' }
   const added = items.filter((row) => row.status === 'added').length
   if (added) return { text: `${added} 个本情景新增`, cls: 'gs-chip--run' }
   const muted = items.filter((row) => row.commented || row.status === 'disabled').length
   if (muted) return { text: `${muted} 个已注释`, cls: 'gs-chip--muted' }
   const changed = items.filter((row) => row.status === 'overlay').length
   if (changed) return { text: `${changed} 个已改动`, cls: 'gs-chip--warn' }
+  if (dupNames.size) return { text: `${dupNames.size} 组同名`, cls: 'gs-chip--muted' }
   return null
 }
 
 function DuplicateIcon({ row }: { row: CompRow }) {
-  const tip = `与第 ${row.duplicates.join('、')} 行同名，后加载的覆盖先加载的`
+  const tip = `与第 ${row.duplicates.join('、')} 行同名。GCAM 按列表顺序逐个加载；如果多个文件改了同一参数，后加载的值会生效。`
   return (
     <span className="gs-cfg__dup" title={tip} aria-label={tip}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -56,7 +60,8 @@ const FILTERS: { key: CompFilter; label: string; test: (row: CompRow) => boolean
   { key: 'changed', label: '已改动', test: (row) => row.status === 'overlay' },
   { key: 'added', label: '本情景新增', test: (row) => row.status === 'added' },
   { key: 'disabled', label: '已停用', test: (row) => row.commented || row.status === 'disabled' },
-  { key: 'issue', label: '有问题', test: (row) => row.exists === false || row.duplicates.length > 0 },
+  // 同名不算问题：GCAM 按文件逐个加载，官方模板本身就大量同名
+  { key: 'issue', label: '有问题', test: (row) => row.exists === false },
 ]
 
 export default function ComponentList({
