@@ -45,18 +45,6 @@ export function inGroup(item: PolicyItem, groupLabel: string): boolean {
   return !!group && group.types.includes(item.type)
 }
 
-/**
- * 年度路径的单位：后端只在文件里写明时才返回。GCAM 对 CO2 政策的单位是固定的
- * （碳税 1990$/tC，排放上限 MTC 即百万吨碳），没给时按此补上；其他气体不猜。
- */
-export function fallbackSeriesUnit(kind?: string, gas?: string): string {
-  if (String(gas || '').toUpperCase() !== 'CO2') return ''
-  const key = String(kind || '').toLowerCase()
-  if (key === 'tax') return '1990$/tC'
-  if (key === 'cap' || key === 'constraint') return 'MTC'
-  return ''
-}
-
 export function kindLabel(kind?: string): string {
   const key = String(kind || '').toLowerCase()
   if (key === 'tax') return '税'

@@ -16,7 +16,6 @@ import {
   GROUP_ORDER,
   errorText,
   fallbackPolicy,
-  fallbackSeriesUnit,
   inGroup,
   isMissingEndpoint,
   kindLabel,
@@ -454,21 +453,8 @@ export default function Policy({ pid }: { pid: string }) {
     )
   }
 
-  // 后端没给单位时，CO2 碳税 / 排放上限按 GCAM 固定单位补上；其他情况不猜
-  const gasOfMarket = (name: string) => {
-    const declared = selected?.markets || []
-    const hit = declared.find((market) => market.name === name)
-    if (hit?.gas) return hit.gas
-    const gases = Array.from(new Set(declared.map((market) => market.gas).filter(Boolean)))
-    return gases.length === 1 ? gases[0] : ''
-  }
-  const seriesUnits = Array.from(
-    new Set(
-      (series || [])
-        .map((market) => market.unit || fallbackSeriesUnit(market.kind, gasOfMarket(market.name)))
-        .filter(Boolean),
-    ),
-  )
+  // 单位只以后端为准：后端给 null（依据不足）就不显示，前端不猜。
+  const seriesUnits = Array.from(new Set((series || []).map((market) => market.unit).filter(Boolean)))
   // 碳市场还在读（第一次打开要检查全部组件）
   const marketsPending = marketsLoading && !markets.length && !marketsMissing
   const showChart = !legacy && !seriesMissing && !!series && series.length > 0
