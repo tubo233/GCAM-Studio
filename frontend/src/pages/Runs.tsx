@@ -1286,7 +1286,9 @@ export default function Runs() {
                     run.exit_reason === 'run_error'
                       ? exitReasonLabel(run.exit_reason)
                       : ''
-                  const note = exitLabel ? `${exitLabel}${failNote ? `：${failNote}` : ''}` : failNote
+                  // 自动停止时后端 error 的首句与退出原因同义，不再重复。
+                  const exitDetail = run.exit_reason === 'nonconvergence_stop' ? '' : failNote
+                  const note = exitLabel ? `${exitLabel}${exitDetail ? `：${exitDetail}` : ''}` : failNote
                   const alert = run.solver_alert || null
                   const canQuery = run.results_available ?? run.status === 'success'
                   const noDb = !canQuery && endedEarlyWithoutResults(run)
