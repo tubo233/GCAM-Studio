@@ -5,7 +5,7 @@ release/
 /models/
 build/backend-dist/
 build/pyinstaller-work/
-data/
+/data/
 __pycache__/
 *.py[cod]
 .pytest_cache/

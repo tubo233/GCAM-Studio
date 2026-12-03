@@ -535,6 +535,17 @@ def api_catalog_queries() -> dict[str, Any]:
     return _ok({"flat": flat, "tree": catalog_svc.query_tree(flat), "count": len(flat)})
 
 
+@app.get("/api/model/overview")
+def api_model_overview(profile_id: str = "") -> dict[str, Any]:
+    """Return the 2.2 model-atlas statistics for the baseline or one profile."""
+    pid = ""
+    if profile_id.strip():
+        pid = _require_profile(profile_id.strip())["id"]
+    from .services import model_overview as model_overview_svc
+
+    return _ok(model_overview_svc.build_overview(pid or None))
+
+
 # --------------------------------------------------------------------------- files
 @app.get("/api/files/info")
 def api_file_info(profile_id: str, kind: str, path: str) -> dict[str, Any]:
