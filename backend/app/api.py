@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 from typing import Any
 
-from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from lxml import etree
 from pydantic import ValidationError
@@ -1492,17 +1492,55 @@ def api_parameter_rows(
     fields: str = "",
     offset: int = Query(0, ge=0),
     limit: int = Query(60, ge=1, le=250),
+    region: str | None = None,
+    supplysector: str | None = None,
+    subsector: str | None = None,
+    technology: str | None = None,
 ):
     _require_profile(pid)
     try:
         return _ok(
-            parameter_editor.search_rows(pid, source, query, fields, offset, limit)
+            parameter_editor.search_rows(
+                pid,
+                source,
+                query,
+                fields,
+                offset,
+                limit,
+                region=region,
+                supplysector=supplysector,
+                subsector=subsector,
+                technology=technology,
+            )
         )
     except etree.XMLSyntaxError as exc:
         raise ValueError(f"该文件需要在 XML 源码中编辑：{exc.msg}") from exc
 
 
-@app.put("/api/profiles/{pid}/parameter-rows")
+@app.get("/api/profiles/{pid}/parameter-series")
+def api_parameter_series(
+    pid: str,
+    source: str,
+    row_id: str,
+):
+    from .services import parameter_series
+
+    _require_profile(pid)
+    try:
+        return _ok(parameter_series.series(pid, source, row_id))
+    except etree.XMLSyntaxError as exc:
+        raise ValueError(f"该文件需要在 XML 源码中编辑：{exc.msg}") from exc
+
+
+@app.get("/api/profiles/{pid}/sectors")
+def api_sectors(pid: str):
+    from .services import sector_tree
+
+    _require_profile(pid)
+    return _ok({"nodes": sector_tree.sectors(pid)})
+
+
+@app.put("/api/profiles/{pid}/parameter-rows", dependencies=[Depends(_require_local)])
 def api_save_parameter_rows(pid: str, body: dict = Body(...)):
     _require_profile(pid)
     _require_idle_profile(pid)
