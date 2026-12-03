@@ -3,11 +3,15 @@
  * GCAM-Studio 离线界面快照工具
  *
  * 用无头 Edge（CDP）打开网页版的每一页，把整页 DOM + CSS 序列化成一个自包含的 HTML 文件：
- * 双击即可打开，不需要服务器、不需要网络，看起来和真实界面一样（只读、静态）。
+ * 双击即可打开，不需要服务器、不需要网络，看起来和真实界面一样。
+ * 页面本身仍是静态快照，但顶栏页签和页内左侧导航可以在快照各页之间切换。
  *
  * 用法：
  *   node tools/ui-snapshot.mjs --base http://localhost:5174 --version 0.3.0 \
  *        [--routes current] [--out <file>] [--label "说明"] [--browser <msedge.exe>]
+ *
+ * 路由表里的每个页面可以带可选的 `click`（抓取前依次点击元素）和 `waitMs`
+ * （点击后额外等待的毫秒数），用来抓展开、切换后的状态；说明见 README「离线界面快照」。
  *
  * 零依赖：只用 Node 内置模块和全局 WebSocket / fetch。
  */
@@ -304,6 +308,60 @@ async function waitQuiet(cdp, { maxMs = 20000, stableMs = 1500, intervalMs = 250
   }
 }
 
+// ---------------------------------------------------------------- 页面交互
+
+/**
+ * 在页面里点第一个匹配 `selector`、且文本包含 `text` 的元素（没给 text 就点第一个）。
+ * 返回被点元素的文字（截断），没找到返回 null。
+ */
+async function clickFirstMatch(cdp, selector, text) {
+  const expression = `(() => {
+    const all = Array.prototype.slice.call(document.querySelectorAll(${JSON.stringify(selector)}));
+    if (!all.length) return null;
+    const needle = ${JSON.stringify(text == null ? '' : String(text))};
+    let el = all[0];
+    if (needle) {
+      el = all.find((node) => {
+        const label = node.innerText || node.textContent || '';
+        return label.indexOf(needle) >= 0;
+      });
+      if (!el) return null;
+    }
+    try { if (el.scrollIntoView) el.scrollIntoView({ block: 'center' }); } catch (err) {}
+    el.click();
+    return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+  })()`
+  return await evaluate(cdp, expression)
+}
+
+/**
+ * 按路由表里的 `click` / `waitMs` 在抓取前操作页面。
+ * 找不到元素只警告、不中断；点击后默认等 800ms 让动画（2.2 卡片展开约 400ms）走完。
+ */
+async function runInteractions(cdp, route, log) {
+  const steps = Array.isArray(route.click) ? route.click : []
+  const rawWait = Number(route.waitMs)
+  const waitMs = Number.isFinite(rawWait) && rawWait >= 0 ? rawWait : steps.length ? 800 : 0
+
+  for (const step of steps) {
+    const selector = String((step && step.selector) || '').trim()
+    if (!selector) continue
+    const text = step && step.text != null ? String(step.text) : ''
+    const what = text ? `${selector}「${text}」` : selector
+    let label = null
+    try {
+      label = await clickFirstMatch(cdp, selector, text)
+    } catch (err) {
+      log(`  ! 点击失败：${what}（${err && err.message ? err.message : err}）`)
+      continue
+    }
+    if (label == null) log(`  ! 未找到可点击元素：${what}`)
+    else await sleep(250)
+  }
+
+  if (waitMs > 0) await sleep(waitMs)
+}
+
 // ---------------------------------------------------------------- Edge 进程
 
 export function resolveBrowserPath(explicit) {
@@ -415,7 +473,7 @@ const SHELL_CSS = `
 #gs-snapbar .gs-title{font-weight:600;color:#111827}
 #gs-snapbar .gs-meta{color:#6B7280;font-size:12px}
 #gs-snapbar .gs-fail{color:#B91C1C;font-size:12px}
-#gs-snapbar .gs-right{display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;justify-content:flex-end;flex-wrap:nowrap;overflow-x:auto}
+#gs-snapbar .gs-right{display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;justify-content:safe flex-end;flex-wrap:nowrap;overflow-x:auto}
 #gs-snapbar .gs-right button{flex:none}
 #gs-snapbar .gs-right button{font:inherit;font-size:12px;line-height:1;padding:6px 10px;border:1px solid #E5E7EB;
   background:#fff;color:#374151;border-radius:6px;cursor:pointer;white-space:nowrap}
@@ -424,24 +482,147 @@ const SHELL_CSS = `
 .snap-page[hidden]{display:none!important}
 `
 
-const SWITCHER_JS = `<script>
+export const SNAP_NAV_JS = `<script>
 (function(){
   var bar=document.getElementById('gs-snapbar');
   var pages=[].slice.call(document.querySelectorAll('.snap-page'));
-  var btns=[].slice.call(bar.querySelectorAll('.gs-right button'));
-  function show(i){
-    pages.forEach(function(p,j){ if(j===i){p.removeAttribute('hidden')}else{p.setAttribute('hidden','')} });
-    btns.forEach(function(b,j){ b.className=j===i?'on':'' });
-    window.scrollTo(0,0);
+  if(!pages.length) return;
+  var btns=bar?[].slice.call(bar.querySelectorAll('.gs-right button')):[];
+  var hasOwn=Object.prototype.hasOwnProperty;
+
+  function clean(s){ return String(s==null?'':s).replace(/[\\s\\u00a0]+/g,' ').trim(); }
+  function key(s){
+    return clean(s)
+      .replace(/^[①②③④⑤⑥⑦⑧⑨⑩⑪⑫]+/,'')
+      .replace(/^第?\\s*\\d+(?:\\.\\d+)?\\s*步?\\s*[、.．:：\\-—]?\\s*/,'')
+      .replace(/[·•]/g,'')
+      .toLowerCase();
   }
+  function pathKey(s){
+    s=clean(s);
+    if(!s||s==='#') return '';
+    if(/^(?:https?:|mailto:|tel:|javascript:)/i.test(s)) return '';
+    s=s.replace(/^\\.?\\//,'').replace(/^\\/+/,'');
+    var h=s.indexOf('#'); if(h>=0) s=s.slice(0,h);
+    try{ s=decodeURIComponent(s); }catch(e){}
+    return s.replace(/\\/+$/,'').toLowerCase();
+  }
+  var exact={}, loose={};
+  pages.forEach(function(p,i){
+    var k=pathKey(p.getAttribute('data-path'));
+    if(!k) return;
+    if(!hasOwn.call(exact,k)) exact[k]=i;
+    var q=k.split('?')[0];
+    if(q&&!hasOwn.call(loose,q)) loose[q]=i;
+  });
+  function findPath(href){
+    var k=pathKey(href);
+    if(!k) return -1;
+    if(hasOwn.call(exact,k)) return exact[k];
+    var q=k.split('?')[0];
+    if(hasOwn.call(loose,q)) return loose[q];
+    var base=q.split('/').pop();
+    for(var kk in exact){
+      if(hasOwn.call(exact,kk)&&kk.split('?')[0].split('/').pop()===base) return exact[kk];
+    }
+    return -1;
+  }
+  function titleKey(i){ return key(pages[i].getAttribute('data-title')||''); }
+  function findLabel(label){
+    var l=key(label);
+    if(!l) return -1;
+    var exactIdx=-1,prefixIdx=-1,prefixLen=-1,containIdx=-1,containLen=-1;
+    pages.forEach(function(p,i){
+      var t=titleKey(i);
+      if(!t) return;
+      if(t===l&&exactIdx<0) exactIdx=i;
+      else if(l.indexOf(t)===0&&t.length>prefixLen){ prefixIdx=i; prefixLen=t.length; }
+      else if(t.indexOf(l)===0&&(containIdx<0||t.length<containLen)){ containIdx=i; containLen=t.length; }
+    });
+    if(exactIdx>=0) return exactIdx;
+    if(prefixIdx>=0) return prefixIdx;
+    if(containIdx>=0) return containIdx;
+    // 「参数与数据」在 0.3 里对应 2.1 快速调整（默认子页）
+    if(l.indexOf('参数与数据')===0){
+      for(var i=0;i<pages.length;i++){ if(titleKey(i).indexOf('快速调整')>=0) return i; }
+      for(var j=0;j<pages.length;j++){ if(titleKey(j).indexOf('参数与数据')===0) return j; }
+    }
+    return -1;
+  }
+  function labelOf(el){
+    var q=el.querySelector('.gs-side__step-title, .gs-side__subitem, .ant-menu-title-content');
+    return clean(q?q.textContent:el.textContent);
+  }
+  function show(i){
+    if(i<0||i>=pages.length) return;
+    pages.forEach(function(p,j){ if(j===i){p.removeAttribute('hidden');}else{p.setAttribute('hidden','');} });
+    btns.forEach(function(b,j){ b.className=(j===i?'on':''); });
+    try{ window.scrollTo(0,0); }catch(e){}
+  }
+  function bind(el,fn){
+    if(!el||el.__gsSnapBound) return;
+    el.__gsSnapBound=true;
+    try{ el.style.cursor='pointer'; }catch(e){}
+    if((el.tagName==='LI'||el.tagName==='A')&&!el.hasAttribute('tabindex')) el.setAttribute('tabindex','0');
+    if(!el.getAttribute('role')&&el.tagName!=='BUTTON') el.setAttribute('role','link');
+    el.addEventListener('click',function(ev){ if(ev&&ev.preventDefault) ev.preventDefault(); fn(); });
+    el.addEventListener('keydown',function(ev){
+      if(ev.key==='Enter'||ev.key===' '||ev.key==='Spacebar'){ if(ev.preventDefault) ev.preventDefault(); fn(); }
+    });
+  }
+  function bindHash(el,href){
+    var id=href.slice(1);
+    if(!id) return;
+    bind(el,function(){
+      var target=document.getElementById(id);
+      if(target&&target.scrollIntoView) target.scrollIntoView({behavior:'smooth',block:'start'});
+    });
+  }
+  function wire(root){
+    var nodes=[].slice.call(root.querySelectorAll('[data-href], nav.gs-side button, li.ant-menu-item[role="menuitem"]'));
+    nodes.forEach(function(el){
+      if(el.__gsSnapBound) return;
+      if(el.classList&&(el.classList.contains('gs-side__profile')||el.classList.contains('gs-side__picker-item'))) return;
+      var href=el.getAttribute('data-href');
+      if(href&&href.charAt(0)==='#'){
+        if(href.length>1){ bindHash(el,href); return; }
+      }
+      var target=-1;
+      if(href) target=findPath(href);
+      if(target<0){
+        var isSide=!!(el.closest&&el.closest('nav.gs-side, aside.ant-layout-sider, nav[aria-label="主导航"]'));
+        if(isSide||!href) target=findLabel(labelOf(el));
+      }
+      if(target>=0) bind(el,function(){ show(target); });
+    });
+  }
+  pages.forEach(function(p){ wire(p); });
   btns.forEach(function(b,i){ b.addEventListener('click',function(){ show(i); }); });
-  if(pages.length) show(0);
+  if(btns.length) show(0);
 })();
 </script>`
 
 function stampText(date) {
   const pad = (n) => String(n).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/**
+ * 把快照里的版本号统一到本次抓取的版本。
+ *
+ * 历史版本抓取时前端会连上本机正在运行的后端，品牌副标题拿到的
+ * health.version 是当前程序的版本（例如抓 0.1.1 时显示 v0.2.0）。
+ * 页面标题和顶栏用的是命令行传入的版本，所以只统一这两个文案来源。
+ */
+export function normalizeVersionText(html, version) {
+  const v = String(version == null ? '' : version).trim().replace(/^v/i, '')
+  if (!v) return String(html)
+  return String(html)
+    // 品牌副标题（0.3 设计稿把版本包在 <span class="sc-interp"> 里）
+    .replace(/(情景与数据工作台\s*·\s*<span[^>]*>)v[0-9][0-9A-Za-z.\-]*(<\/span>)/g, `$1v${v}$2`)
+    .replace(/(情景与数据工作台\s*·\s*)v[0-9][0-9A-Za-z.\-]*/g, `$1v${v}`)
+    // 页面 <title> 与顶栏标题
+    .replace(/(GCAM-China Studio\s+)v[0-9][0-9A-Za-z.\-]*(\s*·\s*离线界面快照)/g, `$1v${v}$2`)
 }
 
 export function buildSnapshotHtml({ version, label, pages, failures, base, generatedAt = new Date() }) {
@@ -498,7 +679,7 @@ export function buildSnapshotHtml({ version, label, pages, failures, base, gener
     })
     .join('\n')
 
-  return `<!doctype html>
+  const html = `<!doctype html>
 <html${htmlAttrText}>
 <head>
 <meta charset="utf-8">
@@ -516,10 +697,11 @@ ${cssParts.join('\n')}
   <div class="gs-right">${buttons}</div>
 </div>
 ${sections}
-${SWITCHER_JS}
+${SNAP_NAV_JS}
 </body>
 </html>
 `
+  return normalizeVersionText(html, version)
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -626,6 +808,7 @@ export async function captureSnapshot({
         let value = null
         for (let attempt = 1; attempt <= 2; attempt++) {
           await loadPage(url)
+          await runInteractions(cdp, route, log)
           value = await evaluate(cdp, SERIALIZER_SRC)
           const length = value && typeof value.bodyHtml === 'string' ? value.bodyHtml.trim().length : 0
           if (length >= 200) break

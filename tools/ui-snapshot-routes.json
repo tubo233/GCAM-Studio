@@ -14,15 +14,37 @@
     },
     {
       "path": "/parameters?tab=xml",
-      "title": "参数与数据 · 模型参数"
+      "title": "2.1 快速调整 · 模型参数"
     },
     {
       "path": "/parameters?tab=csv",
-      "title": "参数与数据 · 底层源数据 CSV"
+      "title": "2.1 快速调整 · 底层源数据 CSV"
     },
     {
       "path": "/parameters?tab=raw-xml",
-      "title": "参数与数据 · 原始 XML 源码"
+      "title": "2.1 快速调整 · 原始 XML 源码"
+    },
+    {
+      "path": "/parameters?view=atlas",
+      "title": "2.2 模型全景"
+    },
+    {
+      "path": "/parameters?view=atlas",
+      "title": "2.2 模型全景 · 电力模块展开",
+      "click": [{ "selector": ".gs-atlas__module", "text": "电力" }],
+      "waitMs": 1200
+    },
+    {
+      "path": "/parameters?view=sectors",
+      "title": "2.3 部门与技术"
+    },
+    {
+      "path": "/parameters?view=policy",
+      "title": "2.4 政策与碳市场"
+    },
+    {
+      "path": "/parameters?view=config",
+      "title": "2.5 配置文件与关联"
     },
     {
       "path": "/runs",

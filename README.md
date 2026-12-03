@@ -141,6 +141,10 @@ npm run build:web
 
 想对比各版本做了多少界面工作，可以用无头 Edge 把网页版每一页抓成一个自包含的离线 HTML：先按上面启动网页版，再运行 `node tools/ui-snapshot.mjs --base http://localhost:5174 --version 0.3.0 --label "说明"`。默认输出到 `../GCAM-Studio-UI重设计/离线界面/GCAM-Studio-UI-v<版本>.html`，文件里含本机情景名，所以放在仓库外面。
 
+路由表 `tools/ui-snapshot-routes.json` 里每个页面还可以加两个可选字段：`click` 在页面加载完成后、抓取 DOM 之前依次点击元素，每步先找第一个 `selector` 匹配且文字包含 `text` 的元素（不给 `text` 就点第一个），找不到只提示不中断；`waitMs` 是点击后额外等待的毫秒数（有 `click` 时默认 800，用来等动画和展开效果结束）。同一条路径可以出现两次，分别抓折叠和展开的样子，例如 `{ "path": "/parameters?view=atlas", "title": "2.2 模型全景 · 电力模块展开", "click": [{ "selector": ".gs-atlas__module", "text": "电力" }], "waitMs": 1200 }`。
+
 历史版本用 `node tools/ui-snapshot-backfill.mjs`（可加 `--only v0.1.4` 只跑一个）：它会检出对应提交、借用本机 `node_modules` 起临时 dev server 再抓取，一个版本一次，跑完自动清理。
 
-生成的文件双击即可离线查看，不需要服务器和网络，顶部条可以切换页面。
+生成的文件双击即可离线查看，不需要服务器和网络；顶部条和页内左侧导航都能切换快照页面。
+
+旧快照要补上左侧导航和版本号时，运行 `node tools/ui-snapshot-polish.mjs`，它会就地更新 `../GCAM-Studio-UI重设计/离线界面` 下的文件。
