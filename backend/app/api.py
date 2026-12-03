@@ -278,7 +278,7 @@ def _running_job() -> str | None:
 
 
 _PROFILE_BUSY_DETAIL = "该 Profile 有任务正在排队或运行，请结束后再修改输入或删除。"
-_PARAMETER_BUSY_DETAIL = "当前方案有任务正在排队或运行，请在任务结束后保存参数。"
+_PARAMETER_BUSY_DETAIL = "当前情景有任务正在排队或运行，请在任务结束后保存参数。"
 
 
 def _require_idle_profile(pid: str, detail: str = _PROFILE_BUSY_DETAIL) -> None:

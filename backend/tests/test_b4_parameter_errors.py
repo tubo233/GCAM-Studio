@@ -24,7 +24,7 @@ LOCAL_CLIENT = ("127.0.0.1", 50000)
 LAN_CLIENT = ("192.168.10.20", 50000)
 
 HOST_ONLY_DETAIL = "只有运行模型的电脑可以修改模型参数。"
-PROFILE_BUSY_DETAIL = "当前方案有任务正在排队或运行，请在任务结束后保存参数。"
+PROFILE_BUSY_DETAIL = "当前情景有任务正在排队或运行，请在任务结束后保存参数。"
 ORIGIN_REJECTED = {
     "detail": "此操作只能在运行模型的电脑上进行。",
     "code": "local_only",
