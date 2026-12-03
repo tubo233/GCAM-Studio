@@ -24,7 +24,7 @@ from lxml import etree
 
 from .. import config as app_config
 from ..config import PATHS
-from . import parameter_editor, profiles, provincial_integration, r_build, scenario_config
+from . import ccs_storage, parameter_editor, profiles, provincial_integration, r_build, scenario_config
 
 # The shipped GCAM-China v8.2 binary recognises exactly these XML inputs as
 # price/gas consumers: ``CO2`` is the built-in CO2 input, ``Non-CO2`` is the
@@ -111,6 +111,30 @@ def _policy_scenario_fixes(market: str) -> list[dict[str, Any]]:
         fixes.append(_fix("去连接碳市场", "policy", market=market))
     fixes.append(_fix("关闭目标搜索", "scenario", focus="find-path"))
     return fixes
+
+
+def _ccs_storage_issue(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """One warning for every province with capacity-risk evidence."""
+    parts: list[str] = []
+    for row in rows:
+        if row.get("risk") == "zero_capacity":
+            unit = row.get("unit") or "单位未标明"
+            parts.append(f"{row['region']} 的显式可用容量为 0（{unit}）")
+        else:
+            parts.append(
+                f"{row['region']} 当前可用 {row['available']} MtC，"
+                f"不高于历史容量参考 {row['reference_available']} MtC"
+            )
+    message = (
+        "省级陆上 CO2 封存容量提示：" + "；".join(parts) + "。"
+        "该提示只把当前可用容量与一次真实 SSP3 路径的历史容量参考作比较，"
+        "不代表实际逐期封存需求；容量高于参考值也不表示永不耗尽。"
+    )
+    detail = "；".join(f"{row['region']}={row['risk']}" for row in rows)
+    return _issue(
+        "warning", "ccs_storage_capacity_risk", message,
+        detail=detail, certainty="uncertain",
+    )
 
 
 def _relative_to(path: Path, base: Path) -> str:
@@ -914,6 +938,7 @@ def clear_cache() -> None:
     with _REPORT_CACHE_LOCK:
         _REPORT_CACHE.clear()
     _scan_target_file.cache_clear()
+    ccs_storage.clear_cache()
 
 
 def _candidate_files(components: list[tuple[str, Path]], target: Path | None) -> list[Path]:
@@ -1170,6 +1195,19 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
         if text:
             components.append((node.get("name", ""), _as_path(text)))
 
+    # B11 is a hint about the effective run inputs.  It is only computed for a
+    # resolved profile/run tree (overlays and build mapping already applied);
+    # a raw configuration preview may still reference baseline-relative names.
+    ccs_storage_report: dict[str, Any] = {"status": "unavailable", "provinces": []}
+    if profile_id or str(source.get("kind") or "") == "run-config":
+        try:
+            ccs_storage_report = ccs_storage.assess(
+                path for _label, path in components
+            )
+        except Exception:
+            # A capacity hint must never turn into a run blocker.
+            ccs_storage_report = {"status": "partial", "provinces": []}
+
     modeltime_text = tree.findtext("./Files/Value[@name='xmlInputFileName']", "").strip()
     modeltime = _as_path(modeltime_text) if modeltime_text else None
     file_inputs: list[tuple[str, Path]] = []
@@ -1316,6 +1354,13 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
                     certainty="uncertain",
                 ))
 
+    risk_rows = [
+        row for row in ccs_storage_report.get("provinces") or []
+        if row.get("risk")
+    ]
+    if risk_rows:
+        issues.append(_ccs_storage_issue(risk_rows))
+
     for warning in extra_warnings or []:
         if isinstance(warning, dict):
             message = str(warning.get("message") or "")
@@ -1365,6 +1410,7 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
         "target_market": consumption.get("target", ""),
         "policy_consumption": consumption,
         "provincial_coverage": coverage,
+        "ccs_storage": ccs_storage_report,
         "source": source,
         "checked_at": _now(),
         "cached": False,
