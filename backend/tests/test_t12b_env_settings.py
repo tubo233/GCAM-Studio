@@ -233,7 +233,9 @@ def test_proxy_secret_roundtrip_unreadable_and_lan_settings(tmp_path, monkeypatc
     for blocked in (lan.get("/api/env/detect", headers=headers), lan.put("/api/settings", headers=headers, json={"theme": "dark"}),
                     client.put("/api/settings", headers={"Origin": "https://untrusted.invalid"}, json={"theme": "dark"})):
         assert blocked.status_code == 403 and blocked.json()["code"] == "local_only"
-    assert _client(host="testserver").put("/api/settings", json={"llm_model": "nope"}).status_code == 403
+    assert _client(host="10.99.99.99").put(
+        "/api/settings", json={"llm_model": "nope"}
+    ).status_code == 403
     for payload in ({"download_mirrors": {"java": ["tuna"]}},
                     {"download_custom_urls": {"r": "https://mirror.invalid/binary.exe?token=canary"}}):
         invalid = client.put("/api/settings", json=payload)

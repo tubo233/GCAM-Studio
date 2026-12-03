@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 from ipaddress import ip_address
-import json
 import logging
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -13,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from .hostnet import is_local_client
+from .json_body import INVALID_UTF8_JSON_DETAIL, InvalidUtf8Json, decode_json_bytes
 from .services import env_install, jobs
 from .services.env_install import EnvDownloadError
 
@@ -117,7 +117,9 @@ async def _read_json_dict(request: Request) -> dict[str, Any]:
     if not raw or not raw.strip():
         return {}
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = decode_json_bytes(raw)
+    except InvalidUtf8Json as exc:
+        raise EnvDownloadError(400, "invalid_input", INVALID_UTF8_JSON_DETAIL) from exc
     except Exception as exc:
         raise EnvDownloadError(400, "invalid_input", "请求参数无效，请检查后重试。") from exc
     if not isinstance(parsed, dict):

@@ -18,9 +18,10 @@ import json
 import logging
 import math
 import re
+import threading
 import unicodedata
 from dataclasses import asdict, fields as dataclass_fields, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 from urllib.parse import urlencode, urlsplit
@@ -29,6 +30,7 @@ import httpx
 
 from ..config import PATHS, SETTINGS, chat_template_file
 from ..db import db_path, get_row, list_rows
+from ..hostnet import normalize_client_host
 from . import agent_assets
 from . import catalog as catalog_svc
 from . import csv_engine
@@ -53,13 +55,13 @@ def log_corrections(question: str, hits: list[agent_assets.CorrectionHit]) -> No
 
     The corrections library changes over time, so the log keeps the original
     model value next to the corrected one - that is the only durable trace of
-    what was replaced.
+    what was replaced. The user's question is intentionally not persisted.
     """
     if not hits:
         return
     path = _correction_log_path()
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    lines = [f"\n[{stamp}] 问题：{question[:200]}"]
+    lines = [f"\n[{stamp}] 已应用 {len(hits)} 处真实数据校正"]
     for hit in hits:
         original = "—" if hit.original is None else f"{hit.original:g}"
         lines.append(
@@ -76,6 +78,104 @@ def log_corrections(question: str, hits: list[agent_assets.CorrectionHit]) -> No
             stream.write("\n".join(lines) + "\n")
     except OSError:
         LOG.warning("Could not write the correction audit log")
+
+
+# --------------------------------------------------------------------------- usage log
+class UsageTracker:
+    """Collect the final usage snapshot of each upstream call.
+
+    Stream providers may repeat cumulative usage frames for a single HTTP
+    request. Keeping only the last snapshot per call avoids counting the same
+    tokens again, while separate tool rounds are summed. Missing fields stay
+    ``None`` so they remain distinguishable from zero.
+    """
+
+    _FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+    def __init__(self) -> None:
+        self._totals: dict[str, int | None] = {field: None for field in self._FIELDS}
+        self._calls = 0
+        self._reported_calls = 0
+        self._complete_calls = 0
+        self._current: dict[str, int | None] | None = None
+        self._current_reported = False
+        self.started = False
+
+    def mark_call(self) -> None:
+        self._finish_call()
+        self._calls += 1
+        self._current = {field: None for field in self._FIELDS}
+        self._current_reported = False
+        self.started = True
+
+    def _finish_call(self) -> None:
+        if self._current is None:
+            return
+        if self._current_reported:
+            self._reported_calls += 1
+            for field in self._FIELDS:
+                value = self._current[field]
+                if value is not None:
+                    self._totals[field] = int(self._totals[field] or 0) + value
+            if all(self._current[field] is not None for field in self._FIELDS):
+                self._complete_calls += 1
+        self._current = None
+        self._current_reported = False
+
+    def add(self, usage: Any) -> bool:
+        if not isinstance(usage, dict):
+            return False
+        if self._current is None:
+            self.mark_call()
+        snapshot: dict[str, int | None] = {field: None for field in self._FIELDS}
+        found = False
+        for field in self._FIELDS:
+            value = usage.get(field)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                snapshot[field] = int(value)
+                found = True
+        if found:
+            # Usage frames within one call are cumulative snapshots, so the
+            # final frame (including a ``choices: []`` usage-only frame) wins.
+            self._current = snapshot
+            self._current_reported = True
+        return found
+
+    def snapshot(self) -> dict[str, Any]:
+        self._finish_call()
+        totals = dict(self._totals)
+        reported = self._reported_calls > 0
+        return {
+            **totals,
+            "source": "upstream" if reported else "unknown",
+            "complete": bool(self._calls > 0 and self._complete_calls == self._calls),
+            "calls": self._calls,
+            "reported_calls": self._reported_calls,
+        }
+
+
+_USAGE_LOG_LOCK = threading.Lock()
+
+
+def usage_log_path() -> Path:
+    return agent_assets.agent_root() / "logs" / "usage.log"
+
+
+def log_usage(client_ip: str, usage: dict[str, Any]) -> None:
+    """Append one source-IP-and-usage record; never include prompts or answers."""
+    entry = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "ip": normalize_client_host(client_ip),
+        "usage": usage,
+    }
+    path = usage_log_path()
+    try:
+        with _USAGE_LOG_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError:
+        LOG.warning("Could not write the chat usage log")
 
 
 # --------------------------------------------------------------------------- tool schemas
@@ -1736,6 +1836,7 @@ async def stream_answer(
     basis: str = "raw",
     template_id: str = "",
     require_target: bool = False,
+    usage_tracker: UsageTracker | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Yield (event, payload) pairs for SSE forwarding.
 
@@ -1807,6 +1908,8 @@ async def stream_answer(
     async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=20.0)) as client:
         # ---- phase 1: tool-calling decision loop (non-streaming)
         for round_idx in range(max_rounds):
+            if usage_tracker is not None:
+                usage_tracker.mark_call()
             try:
                 resp = await client.post(
                     url,
@@ -1827,7 +1930,10 @@ async def stream_answer(
                 yield "error", {"message": _safe_stream_http_error(resp.status_code)}
                 return
             try:
-                choice = resp.json()["choices"][0]
+                payload = resp.json()
+                if usage_tracker is not None and isinstance(payload, dict):
+                    usage_tracker.add(payload.get("usage"))
+                choice = payload["choices"][0]
                 msg = choice["message"]
             except (ValueError, KeyError, IndexError, TypeError):
                 yield "error", {"message": "无法解析大模型响应。"}
@@ -1875,7 +1981,7 @@ async def stream_answer(
                     except (ValueError, FileNotFoundError):
                         result = {"error": "工具参数无效，或对应数据已不存在。"}
                     except Exception:
-                        LOG.exception("GCAM chat tool failed: %s", name)
+                        LOG.error("GCAM chat tool failed: %s", name)
                         result = {"error": "无法读取该数据。"}
 
                 if not isinstance(result, dict):
@@ -1973,21 +2079,24 @@ async def stream_answer(
 
         # ---- phase 2: private draft collection (never emit unvalidated delta)
         yield "status", {"message": "正在生成回答"}
-        try:
-            async with client.stream(
-                "POST",
-                url,
-                headers=headers,
-                json={
-                    "model": model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "stream": True,
-                },
-            ) as resp:
+
+        async def _collect_stream(include_usage: bool) -> dict[str, Any]:
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "stream": True,
+            }
+            if include_usage:
+                payload["stream_options"] = {"include_usage": True}
+            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                # Some existing OpenAI-compatible providers reject the
+                # optional stream_options field. Retry once without it rather
+                # than disabling usage for every provider.
+                if include_usage and resp.status_code in (400, 422):
+                    return {"retry": True}
                 if resp.status_code >= 400:
-                    yield "error", {"message": _safe_stream_http_error(resp.status_code)}
-                    return
+                    return {"status": resp.status_code}
                 draft_parts: list[str] = []
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
@@ -1997,15 +2106,34 @@ async def stream_answer(
                         break
                     try:
                         chunk = json.loads(data)
-                        delta = chunk.get("choices", [{}])[0].get("delta", {})
-                        text = delta.get("content") or ""
                     except Exception:
                         continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if usage_tracker is not None:
+                        usage_tracker.add(chunk.get("usage"))
+                    choices = chunk.get("choices") or []
+                    if not choices or not isinstance(choices[0], dict):
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    text = delta.get("content") or ""
                     if text:
                         draft_parts.append(text)
+                return {"parts": draft_parts}
+
+        if usage_tracker is not None:
+            usage_tracker.mark_call()
+        try:
+            stream_result = await _collect_stream(True)
+            if stream_result.get("retry"):
+                stream_result = await _collect_stream(False)
         except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError):
             yield "error", {"message": "生成回答时连接中断，请重试。"}
             return
+        if "status" in stream_result:
+            yield "error", {"message": _safe_stream_http_error(int(stream_result["status"]))}
+            return
+        draft_parts = stream_result.get("parts") or []
 
         draft = "".join(draft_parts)
         if not draft.strip() and phase1_content.strip():

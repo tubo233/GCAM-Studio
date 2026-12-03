@@ -9,6 +9,7 @@ import tempfile
 import unicodedata
 import uuid
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -1947,6 +1948,91 @@ def _directory() -> Path:
     if not directory.resolve().is_relative_to(root):
         raise ValueError("报告目录超出当前数据目录。")
     return directory
+
+
+def _short_summary_text(value: Any, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    text = re.sub(r"^#{1,6}\s*", "", text)
+    if len(text) > limit:
+        return text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _report_summary(payload: dict[str, Any]) -> dict[str, Any]:
+    answer = str(payload.get("answer") or "")
+    lines = [line.strip() for line in answer.splitlines() if line.strip()]
+    title = ""
+    heading_index = None
+    for index, line in enumerate(lines):
+        heading = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+        if heading:
+            title = heading.group(1)
+            heading_index = index
+            break
+    if not title and lines:
+        title = re.sub(r"^[-*•]\s*", "", lines[0])
+    template = payload.get("template") if isinstance(payload.get("template"), dict) else {}
+    if not title:
+        title = str(template.get("name") or "智能体报告")
+    summary_lines = lines[heading_index + 1:] if heading_index is not None else lines
+    summary_source = " ".join(re.sub(r"^#{1,6}\s*", "", line) for line in summary_lines)
+    return {
+        "report_id": str(payload.get("report_id") or ""),
+        "created_at": str(payload.get("created_at") or ""),
+        "title": _short_summary_text(title, 80),
+        "summary": _short_summary_text(summary_source, 160),
+        "template_id": str(payload.get("template_id") or ""),
+        "template_name": str(template.get("name") or ""),
+        "basis": str(payload.get("basis") or ""),
+        "require_target": bool(payload.get("require_target")),
+        "answer_source": str(payload.get("answer_source") or ""),
+        "evidence_count": len(payload.get("evidence") or []),
+        "artifact_count": len(payload.get("artifacts") or []),
+        "report_url": str(payload.get("report_url") or f"/api/agent/reports/{payload.get('report_id') or ''}"),
+    }
+
+
+@lru_cache(maxsize=512)
+def _summary_from_stat(path_text: str, mtime_ns: int, size: int) -> dict[str, Any] | None:
+    """Parse one report file once per (path, mtime_ns, size) combination."""
+    path = Path(path_text)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or not _ID.fullmatch(str(payload.get("report_id") or "")):
+        return None
+    if payload.get("report_id") != path.stem or payload.get("version") != 1:
+        return None
+    return _report_summary(payload)
+
+
+def clear_report_summary_cache() -> None:
+    _summary_from_stat.cache_clear()
+
+
+def list_reports(limit: int = 200) -> list[dict[str, Any]]:
+    """Return lightweight, newest-first summaries without report bodies or paths."""
+    folder = _directory()
+    if not folder.is_dir():
+        return []
+    folder_resolved = folder.resolve()
+    items: list[dict[str, Any]] = []
+    for path in folder.iterdir():
+        if not path.is_file() or path.suffix.lower() != ".json" or not _ID.fullmatch(path.stem):
+            continue
+        try:
+            resolved = path.resolve()
+            if resolved.parent != folder_resolved or resolved.name != path.name:
+                continue
+            stat = resolved.stat()
+        except OSError:
+            continue
+        summary = _summary_from_stat(str(resolved), int(stat.st_mtime_ns), int(stat.st_size))
+        if summary is not None:
+            items.append(dict(summary))
+    items.sort(key=lambda item: (item.get("created_at", ""), item.get("report_id", "")), reverse=True)
+    return items[: max(1, int(limit))]
 
 
 def create_report(

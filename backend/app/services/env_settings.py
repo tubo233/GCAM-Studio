@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import copy
-import json
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -13,6 +12,7 @@ from fastapi import HTTPException, Request
 
 from .. import config as _config
 from ..hostnet import is_local_client
+from ..json_body import INVALID_UTF8_JSON_DETAIL, InvalidUtf8Json, decode_json_bytes
 from . import chat as chat_svc
 from . import diagnostics, env_detect, jobs, preflight, runtime_probe
 from .data_migrate import DataMigrateError, migrate_data_dir, same_data_dir
@@ -130,7 +130,9 @@ async def read_json_dict(request: Request) -> dict[str, Any]:
     if not raw or not raw.strip():
         return {}
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = decode_json_bytes(raw)
+    except InvalidUtf8Json as exc:
+        raise EnvSettingsError(400, "invalid_input", INVALID_UTF8_JSON_DETAIL) from exc
     except Exception as exc:
         raise EnvSettingsError(400, "invalid_input", "请求参数无效，请检查后重试。") from exc
     if not isinstance(parsed, dict):
