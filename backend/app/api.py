@@ -41,7 +41,7 @@ from .services import agent_assets as agent_svc
 from .services import agent_export as export_svc
 from .services import agent_reports
 from .services import files as files_svc
-from .services import input_history, parameter_editor, gcam_run, jobs, preflight, profiles, provincial_integration, queries, r_build, scenario_config
+from .services import input_history, parameter_editor, gcam_run, jobs, preflight, policy_markets, profiles, provincial_integration, queries, r_build, scenario_config
 from .services.data_migrate import DataMigrateError, migrate_data_dir, same_data_dir
 from .services.processes import JobCancelled
 from .services.diagnostics import tool_checks
@@ -424,6 +424,34 @@ def api_profile_diff(pid: str, kind: str = "data", path: str = "") -> dict[str, 
     if not path:
         raise HTTPException(400, "path 不能为空")
     return _ok(files_svc.diff(pid, kind, path))
+
+
+# --------------------------------------------------------------------------- policies / markets
+@app.get("/api/profiles/{pid}/policies")
+def api_profile_policies(pid: str) -> dict[str, Any]:
+    """List policy files usable by this profile and the find-path setting."""
+    _require_profile(pid)
+    return _ok(policy_markets.list_policies(pid))
+
+
+@app.get("/api/profiles/{pid}/policies/series")
+def api_profile_policy_series(pid: str, id: str = Query("", description="政策文件 id")) -> dict[str, Any]:
+    """Return the explicitly declared tax/cap series from one policy file."""
+    _require_profile(pid)
+    if not id.strip():
+        raise HTTPException(400, "政策 id 不能为空")
+    try:
+        data = policy_markets.policy_series(pid, id)
+    except policy_markets.UnknownPolicyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return _ok(data)
+
+
+@app.get("/api/profiles/{pid}/markets")
+def api_profile_markets(pid: str) -> dict[str, Any]:
+    """Return active carbon/emission markets with declarations and consumers."""
+    _require_profile(pid)
+    return _ok(policy_markets.list_markets(pid))
 
 
 # --------------------------------------------------------------------------- catalog

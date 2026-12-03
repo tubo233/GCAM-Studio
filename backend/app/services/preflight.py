@@ -18,7 +18,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from lxml import etree
 
@@ -37,6 +37,10 @@ DIRECT_GAS_CONSUMER_TAGS = {"Non-CO2"}
 DIRECT_PRICE_CONSUMER_TAGS = {"ctax-input"}
 UNSUPPORTED_CONSUMER_TAGS = {"ghg-input", "policy-input"}
 DECLARATION_TAGS = {"ghgpolicy", "policy-portfolio-standard"}
+# Elements whose descendants are declarations, never direct consumers.
+_POLICY_CONTAINER_TAGS = DECLARATION_TAGS | {
+    "linked-ghg-policy", "renewable-portfolio-standard", "renewable-standard",
+}
 # Target-runner metadata and structural container names are not consumers of
 # the market and must not create uncertainty on their own.
 IGNORED_MENTION_TAGS = {"tax-name", "scenario", "region", "world", "linked-ghg-policy"}
@@ -292,10 +296,11 @@ def _empty_scan(path_text: str) -> dict[str, Any]:
     }
 
 
-def _append_sample(result: dict[str, Any], key: str, item: dict[str, Any]) -> None:
+def _append_sample(result: dict[str, Any], key: str, item: dict[str, Any],
+                   max_samples: int | None = MAX_SCAN_SAMPLES) -> None:
     """Keep API payloads bounded even for a many-million-element input."""
     result[f"{key}_count"] += 1
-    if len(result[key]) < MAX_SCAN_SAMPLES:
+    if max_samples is None or len(result[key]) < max_samples:
         result[key].append(item)
 
 
@@ -338,7 +343,8 @@ def _region_name(node) -> str:
     return ""
 
 
-def _scan_builtin_co2_file(path_text: str, size: int) -> dict[str, Any]:
+def _scan_builtin_co2_file(path_text: str, size: int,
+                           max_samples: int | None = MAX_SCAN_SAMPLES) -> dict[str, Any]:
     """Fast path for the built-in CO2 market.
 
     Standard GCAM data contains millions of ``<CO2 name="CO2"/>`` emission
@@ -380,12 +386,13 @@ def _scan_builtin_co2_file(path_text: str, size: int) -> dict[str, Any]:
                         "file": path.name, "tag": node.tag,
                         "region": region, "kind": kind,
                         "detail": f"{region} 的内建 CO2 直接消费者 <{node.tag} name=\"{name}\">",
-                    })
-                    node.clear()
+                    }, max_samples)
                     break
+            parent = node.getparent()
             node.clear()
-            while node.getprevious() is not None:
-                del node.getparent()[0]
+            if parent is not None:
+                while node.getprevious() is not None:
+                    del parent[0]
     except etree.XMLSyntaxError as exc:
         result.update(status="unparseable", error=str(exc),
                       uncertain=[{"file": path.name, "detail": f"含内建 CO2 输入但无法解析：{exc}"}])
@@ -400,7 +407,9 @@ def _scan_builtin_co2_file(path_text: str, size: int) -> dict[str, Any]:
     return result
 
 
-def _scan_target_file_general(path_text: str, size: int, target: str) -> dict[str, Any]:
+def _scan_target_file_general(path_text: str, size: int, target: str,
+                              max_samples: int | None = MAX_SCAN_SAMPLES,
+                              collect_all: bool = False) -> dict[str, Any]:
     """Find real consumers of a custom market in one input file.
 
     Only a ``<linked-policy>`` below a ``<region>`` (inside a
@@ -456,7 +465,7 @@ def _scan_target_file_general(path_text: str, size: int, target: str) -> dict[st
                         _append_sample(result, "declarations", {
                             "file": path.name, "tag": node.tag,
                             "detail": f"<{node.tag} name=\"{target}\"> 只是市场声明，不消费价格",
-                        })
+                        }, max_samples)
                 else:
                     kind = _direct_consumer_kind(node.tag, name, target)
                     if kind and not frame["declaration"]:
@@ -465,13 +474,13 @@ def _scan_target_file_general(path_text: str, size: int, target: str) -> dict[st
                             "file": path.name, "tag": node.tag,
                             "region": region, "kind": kind,
                             "detail": f"{region} 的 <{node.tag} name=\"{target}\">",
-                        })
+                        }, max_samples)
                         matched = True
                     elif node.tag in UNSUPPORTED_CONSUMER_TAGS and name == target:
                         _append_sample(result, "uncertain", {
                             "file": path.name, "tag": node.tag,
                             "detail": f"<{node.tag} name=\"{target}\"> 不是 GCAM-China v8.2 支持的输入，用途无法确认",
-                        })
+                        }, max_samples)
                     elif not frame["declaration"] and node.tag not in IGNORED_MENTION_TAGS:
                         # Unknown tag carrying the target as an exact attribute
                         # value.  It may be a custom extension, so report it as
@@ -481,9 +490,9 @@ def _scan_target_file_general(path_text: str, size: int, target: str) -> dict[st
                                 _append_sample(result, "uncertain", {
                                     "file": path.name, "tag": node.tag,
                                     "detail": f"<{node.tag} {attr}=\"{target}\"> 的用途无法确认",
-                                })
+                                }, max_samples)
                                 break
-                if matched:
+                if matched and not collect_all:
                     node.clear()
                     break
             else:
@@ -497,18 +506,18 @@ def _scan_target_file_general(path_text: str, size: int, target: str) -> dict[st
                                 "file": path.name, "tag": "linked-policy",
                                 "region": frame["region"], "kind": "linked-policy",
                                 "detail": f"{frame['region']} 的 linked-ghg-policy -> {target}",
-                            })
+                            }, max_samples)
                             matched = True
                         elif frame.get("linked"):
                             _append_sample(result, "invalid", {
                                 "file": path.name, "tag": "linked-policy",
                                 "detail": f"linked-ghg-policy -> {target} 不在任何 region 下",
-                            })
+                            }, max_samples)
                         else:
                             _append_sample(result, "uncertain", {
                                 "file": path.name, "tag": "linked-policy",
                                 "detail": f"<linked-policy>{target}</linked-policy> 的上下文无法确认",
-                            })
+                            }, max_samples)
                     else:
                         kind = _direct_consumer_kind(node.tag, text, target)
                         if kind:
@@ -517,17 +526,19 @@ def _scan_target_file_general(path_text: str, size: int, target: str) -> dict[st
                                 "file": path.name, "tag": node.tag,
                                 "region": region, "kind": kind,
                                 "detail": f"{region} 的 <{node.tag}>{target}</{node.tag}>",
-                            })
+                            }, max_samples)
                             matched = True
                         elif text == target:
                             _append_sample(result, "uncertain", {
                                 "file": path.name, "tag": node.tag,
                                 "detail": f"<{node.tag}>{target}</{node.tag}> 的用途无法确认",
-                            })
+                            }, max_samples)
+                parent = node.getparent()
                 node.clear()
-                while node.getprevious() is not None:
-                    del node.getparent()[0]
-                if matched:
+                if parent is not None:
+                    while node.getprevious() is not None:
+                        del parent[0]
+                if matched and not collect_all:
                     break
     except etree.XMLSyntaxError as exc:
         result.update(status="unparseable", error=str(exc),
@@ -548,10 +559,12 @@ def _scan_target_file_general(path_text: str, size: int, target: str) -> dict[st
 
 
 @lru_cache(maxsize=8192)
-def _scan_target_file(path_text: str, size: int, mtime_ns: int, target: str) -> dict[str, Any]:
+def _scan_target_file(path_text: str, size: int, mtime_ns: int, target: str,
+                      max_samples: int | None = MAX_SCAN_SAMPLES,
+                      collect_all: bool = False) -> dict[str, Any]:
     """Dispatch to the built-in CO2 fast path or the general custom scanner."""
     if target == BUILTIN_CO2:
-        result = _scan_builtin_co2_file(path_text, size)
+        result = _scan_builtin_co2_file(path_text, size, max_samples)
         has_candidates = result.pop("_candidate_tags", True)
         if result["status"] in ("consumed", "unreadable", "unparseable"):
             return result
@@ -560,8 +573,151 @@ def _scan_target_file(path_text: str, size: int, mtime_ns: int, target: str) -> 
         # Small files are still inspected for declarations and unknown custom
         # syntax; no supported direct consumer means the general scanner can
         # report why this file alone is not proof.
-        return _scan_target_file_general(path_text, size, target)
-    return _scan_target_file_general(path_text, size, target)
+        return _scan_target_file_general(path_text, size, target, max_samples, collect_all)
+    return _scan_target_file_general(path_text, size, target, max_samples, collect_all)
+
+
+def scan_market_consumers(path: str | Path, market: str, *,
+                          max_samples: int = 256) -> dict[str, Any]:
+    """Public read-only scan used by the B5 market view.
+
+    Unlike the preflight check, the UI wants every consumer region in a policy
+    link file rather than only the first proof.  The result is complete for
+    every region; the underlying scan is cached by the real file path, size and
+    mtime, so repeated requests do not re-parse unchanged files.
+    """
+    path_obj = Path(path)
+    stat = path_obj.stat()
+    if market == BUILTIN_CO2:
+        # The built-in CO2 fast path in ``_scan_target_file`` deliberately stops
+        # at the first proof for run pre-checks.  The B5 view needs every region
+        # in the file, so use the complete multi-market index here instead.
+        complete = collect_direct_consumers(path_obj, (market,))
+        result = _empty_scan(str(path_obj))
+        result["evidence"] = list(complete.get(market) or [])
+        result["evidence_count"] = len(result["evidence"])
+        if result["evidence"]:
+            result["status"] = "consumed"
+            return result
+        # Preserve the diagnostic status for unreadable/unparseable files.
+        fallback = _scan_target_file(
+            str(path_obj), stat.st_size, stat.st_mtime_ns, market,
+            max_samples=max_samples, collect_all=True,
+        )
+        if fallback.get("status") in ("unreadable", "unparseable"):
+            return fallback
+        return result
+    return copy.deepcopy(_scan_target_file(
+        str(path_obj), stat.st_size, stat.st_mtime_ns, market,
+        max_samples=None, collect_all=True,
+    ))
+
+
+def collect_direct_consumers(path: str | Path, markets: list[str] | tuple[str, ...], *,
+                             accept_node: Callable[[etree._Element, int], bool] | None = None,
+                             ) -> dict[str, list[dict[str, Any]]]:
+    """Collect every direct-consumer region for several markets in one pass.
+
+    This is intentionally separate from the preflight scanners: a run check
+    stops at the first proof, while the B5 market inventory needs the complete
+    region set.  No sample cap is applied to the region set, so thousands of
+    duplicate elements in one region cannot hide another region later in the
+    file.  Duplicate ``(market, region, tag)`` evidence is collapsed; the
+    caller adds the file label. B5 can filter individual nodes by XML event
+    position before collapsing that evidence.
+    """
+    names = list(dict.fromkeys(
+        str(value or "").strip() for value in markets
+        if str(value or "").strip()
+    ))
+    result: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
+    if not names:
+        return result
+    path_obj = Path(path)
+    try:
+        size = path_obj.stat().st_size
+    except OSError:
+        return result
+    if not size:
+        return result
+
+    present: set[str] = set()
+    try:
+        with path_obj.open("rb") as stream:
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                if BUILTIN_CO2 in names and any(
+                    _contains_target(data, token)
+                    for token in ("<CO2", "<Non-CO2", "<ctax-input")
+                ):
+                    present.add(BUILTIN_CO2)
+                for name in names:
+                    if name != BUILTIN_CO2 and _contains_target(data, name):
+                        present.add(name)
+    except (OSError, ValueError):
+        return result
+    if not present:
+        return result
+
+    stack: list[dict[str, Any]] = []
+    seen: dict[str, set[tuple[str, str]]] = {name: set() for name in present}
+    try:
+        for position, (event, node) in enumerate(etree.iterparse(
+            str(path_obj), events=("start", "end"), resolve_entities=False,
+            no_network=True, huge_tree=True,
+        )):
+            if not isinstance(node.tag, str):
+                continue
+            tag = node.tag.rsplit("}", 1)[-1]
+            if event == "start":
+                parent = stack[-1] if stack else {"region": "", "declaration": False}
+                frame = {
+                    "region": parent.get("region") or "",
+                    "declaration": bool(parent.get("declaration")),
+                }
+                if tag == "region" and (node.get("name") or "").strip():
+                    frame["region"] = node.get("name").strip()
+                if tag in _POLICY_CONTAINER_TAGS:
+                    frame["declaration"] = True
+                stack.append(frame)
+                if frame["declaration"]:
+                    continue
+                name = (node.get("name") or "").strip()
+                hits: list[tuple[str, str]] = []
+                if tag == BUILTIN_CO2:
+                    if name == BUILTIN_CO2 and BUILTIN_CO2 in present:
+                        hits.append((BUILTIN_CO2, "direct-gas"))
+                elif tag in DIRECT_GAS_CONSUMER_TAGS:
+                    if name in present:
+                        hits.append((name, "direct-gas"))
+                elif tag in DIRECT_PRICE_CONSUMER_TAGS:
+                    if name in present:
+                        hits.append((name, "direct-price"))
+                region = frame["region"] or "global"
+                for market, kind in hits:
+                    dedupe_key = (region, tag)
+                    if dedupe_key in seen[market]:
+                        continue
+                    if accept_node is not None and not accept_node(node, position):
+                        continue
+                    seen[market].add(dedupe_key)
+                    result[market].append({
+                        "file": path_obj.name,
+                        "tag": tag,
+                        "region": region,
+                        "kind": kind,
+                        "detail": f"{region} 的 <{tag} name=\"{name}\">",
+                    })
+            else:
+                if stack:
+                    stack.pop()
+                parent = node.getparent()
+                node.clear()
+                if parent is not None:
+                    while node.getprevious() is not None:
+                        del parent[0]
+    except (etree.XMLSyntaxError, OSError):
+        return {name: [] for name in names}
+    return result
 
 
 def _resolve_active_inputs(profile_id: str, root, xml_dir: Path) -> tuple[Any, list[dict[str, Any]], dict[str, dict[str, Any]]]:
