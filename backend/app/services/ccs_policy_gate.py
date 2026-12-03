@@ -22,24 +22,24 @@ parsed.  XML element names cannot be hidden in character references, so a
 miss is proof that the file holds no policy entry at all -- large sector
 tables stay cheap without being declared ``absent`` by file name or size.
 Only an unreadable or non-regular input is ``uncertain``: the caller treats
-that conservatively as if a policy might exist.  Nothing is persisted; the
-classification cache is keyed by real path plus ``st_size`` and
-``st_mtime_ns`` so an external edit, overlay switch, or component replacement
-is visible on the next check.
+that conservatively as if a policy might exist.  Verdicts are persisted in the
+shared :mod:`policy_market_index` under the ``carbon_gate`` section, keyed by
+the real path plus ``st_size`` and ``st_mtime_ns``.  A restart, a sibling
+scenario or a repeated preflight therefore reads the compact verdict instead
+of re-screening a multi-GB sector table; an external edit, overlay switch or
+component replacement changes the key and is rescanned on the next check.
 """
 from __future__ import annotations
 
 import mmap
-import threading
-from collections import OrderedDict
 from pathlib import Path
-from stat import S_ISREG
 from typing import Any, Iterable
 
 from lxml import etree
 
-# B5 policy types that can create CCS demand.  ``renewable_standard`` and
-# ``other`` deliberately do not: they do not establish a CO2 price or cap.
+# B5 policy types that can create CCS demand.  ``renewable_standard``,
+# ``negative_emissions_budget`` and ``other`` deliberately do not: they do not
+# establish a CO2 price or cap.
 CARBON_POLICY_TYPES = frozenset({
     "carbon_tax",
     "emission_cap",
@@ -59,11 +59,12 @@ _DECL_TAGS = frozenset({
 _LINK_TAG = "linked-ghg-policy"
 _POLICY_TAGS = _DECL_TAGS | {_LINK_TAG, "policy-target-runner"}
 _TOKENS = tuple(sorted(tag.encode("ascii") for tag in _POLICY_TAGS))
+# Every real policy tag contains one of these literals.  A cheap miss on both
+# avoids scanning a multi-GB sector table once per exact tag.
+_GATE_TOKENS = (b"policy", b"-standard")
 _DELETE_VALUES = frozenset({"1", "true", "yes", "y", "on", "delete"})
 
-_CACHE_LIMIT = 512
-_CACHE: "OrderedDict[tuple[str, int, int], str]" = OrderedDict()
-_CACHE_LOCK = threading.Lock()
+SECTION = "carbon_gate"
 
 
 def _local(tag: Any) -> str:
@@ -87,24 +88,36 @@ def _contains_policy_element(path: Path) -> bool | None:
         with path.open("rb") as stream:
             prefix = stream.read(4)
             variants = list(_TOKENS)
+            gate_variants = list(_GATE_TOKENS)
             if prefix.startswith((b"\xff\xfe", b"<\x00")):
                 variants.extend(token.decode("ascii").encode("utf-16-le") for token in _TOKENS)
+                gate_variants.extend(
+                    token.decode("ascii").encode("utf-16-le") for token in _GATE_TOKENS
+                )
             elif prefix.startswith((b"\xfe\xff", b"\x00<")):
                 variants.extend(token.decode("ascii").encode("utf-16-be") for token in _TOKENS)
+                gate_variants.extend(
+                    token.decode("ascii").encode("utf-16-be") for token in _GATE_TOKENS
+                )
             stream.seek(0)
             try:
                 with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    if not any(data.find(token) >= 0 for token in gate_variants):
+                        return False
                     return any(data.find(token) >= 0 for token in variants)
             except (OSError, ValueError):
                 pass
             overlap = max(len(token) for token in variants) - 1
+            gate_hit = False
             carry = b""
             while True:
                 chunk = stream.read(1 << 20)
                 if not chunk:
                     return False
                 buffer = carry + chunk
-                if any(token in buffer for token in variants):
+                if not gate_hit and any(token in buffer for token in gate_variants):
+                    gate_hit = True
+                if gate_hit and any(token in buffer for token in variants):
                     return True
                 carry = buffer[-overlap:] if overlap else b""
     except OSError:
@@ -229,34 +242,25 @@ def _classify_stream(path: Path) -> str:
     return "other"
 
 
-def _cache_key(path: Path, size: int, mtime_ns: int) -> tuple[str, int, int]:
-    try:
-        canonical = str(path.resolve()).casefold()
-    except OSError:
-        canonical = str(path).casefold()
-    return canonical, size, mtime_ns
+def _classify(path: Path) -> str:
+    """Screen one file; called only on an index miss.
 
-
-def _classify(path: Path, size: int, mtime_ns: int) -> str:
-    key = _cache_key(path, size, mtime_ns)
-    with _CACHE_LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None:
-            _CACHE.move_to_end(key)
-            return cached
+    ``absent`` is proof from a byte miss, not a name or size guess.
+    """
     token = _contains_policy_element(path)
     if token is None:
-        state = "uncertain"
-    elif not token:
-        state = "absent"
-    else:
-        state = _classify_stream(path)
-    with _CACHE_LOCK:
-        _CACHE[key] = state
-        _CACHE.move_to_end(key)
-        while len(_CACHE) > _CACHE_LIMIT:
-            _CACHE.popitem(last=False)
-    return state
+        return "uncertain"
+    if not token:
+        return "absent"
+    return _classify_stream(path)
+
+
+def _state_for(path: Path, key) -> str:
+    from . import policy_market_index as index
+
+    return index.get_section(
+        path, SECTION, _classify, key=key, copy_result=False,
+    )
 
 
 def assess(components: Iterable[tuple[str, Path]], *, find_path: bool) -> dict[str, Any]:
@@ -271,29 +275,29 @@ def assess(components: Iterable[tuple[str, Path]], *, find_path: bool) -> dict[s
     Every regular file is screened, regardless of its name or size.  A neutral
     custom component may therefore still be recognised when a policy entry
     appears at its tail, while a genuine sector table with no policy element
-    is cheaply proven ``absent`` instead of becoming ``uncertain``.
+    is cheaply proven ``absent`` instead of becoming ``uncertain``.  The
+    verdict is shared through the persistent index, so neither a restart nor a
+    second scenario re-reads the same input.
     """
     if find_path:
         return {"status": "enabled", "reason": "find_path", "carbon_policies": []}
+
+    from . import policy_market_index as index
 
     found: list[dict[str, str]] = []
     uncertain = False
     seen: set[str] = set()
     for _label, raw in components:
         path = Path(raw)
-        try:
-            stat = path.stat()
-        except OSError:
+        key = index.file_key(path)
+        if key is None:
             uncertain = True
             continue
-        if not S_ISREG(stat.st_mode):
-            uncertain = True
+        canonical = key[0]
+        if canonical in seen:
             continue
-        key = _cache_key(path, stat.st_size, stat.st_mtime_ns)[0]
-        if key in seen:
-            continue
-        seen.add(key)
-        state = _classify(path, stat.st_size, stat.st_mtime_ns)
+        seen.add(canonical)
+        state = _state_for(path, key)
         if state == "uncertain":
             uncertain = True
         elif state in CARBON_POLICY_TYPES:
@@ -308,5 +312,7 @@ def assess(components: Iterable[tuple[str, Path]], *, find_path: bool) -> dict[s
 
 
 def clear_cache() -> None:
-    with _CACHE_LOCK:
-        _CACHE.clear()
+    """Drop in-process verdicts; persisted records remain valid by stat."""
+    from . import policy_market_index as index
+
+    index.clear_memory_section(SECTION)

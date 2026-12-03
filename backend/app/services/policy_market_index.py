@@ -1,8 +1,9 @@
-"""Disk-backed per-source-file index for policy catalogue and market scans.
+"""Disk-backed per-source-file index for policy, market and CCS-gate scans.
 
 The B5 endpoints inspect the same XML files from several angles (catalogue
 metadata, provincial policy events, market tombstones/standards, direct
-consumer regions).  Re-reading multi-GB inputs for each request, process
+consumer regions), and the B11 preflight asks whether any enabled component
+carries a carbon policy.  Re-reading multi-GB inputs for each request, process
 restart or sibling scenario is not acceptable.  This module stores only the
 compact, JSON-like result of one scan per source file and section.
 
@@ -48,7 +49,11 @@ from typing import Any, Callable
 
 FileKey = tuple[str, int, int]
 
-FORMAT_VERSION = 3
+# v4 added the B11 ``carbon_gate`` section and the B5-polish type/unit
+# semantics.  v5 fills the verified MtC cap unit for the exact linked aliases
+# ``CO2_CN`` / ``CO2_RW``; v4 records stored null there and must not be reused.
+# v5 also invalidates the committed v3 cache.
+FORMAT_VERSION = 5
 _MEMORY_LIMIT = 1536
 
 _MEMORY: "OrderedDict[tuple[str, str, int, int, str], Any]" = OrderedDict()
@@ -155,11 +160,28 @@ def _valid_market_facts(value: Any) -> bool:
     )
 
 
+# The B11 gate stores exactly one compact verdict per source file: a B5 policy
+# type, ``absent`` (no policy element can exist), or ``uncertain`` (the file
+# could not be screened/parsed).  Anything else is a damaged record and must be
+# recomputed rather than interpreted.
+_CARBON_GATE_STATES = frozenset({
+    "absent", "uncertain", "other",
+    "carbon_tax", "emission_cap", "net_zero", "target_finder",
+    "uct", "ffict", "forcing_target", "linked_ghg", "provincial",
+    "renewable_standard", "negative_emissions_budget",
+})
+
+
+def _valid_carbon_gate(value: Any) -> bool:
+    return isinstance(value, str) and value in _CARBON_GATE_STATES
+
+
 _SECTION_VALIDATORS: dict[str, Callable[[Any], bool]] = {
     "catalogue": _valid_catalogue,
     "policy_probe": _valid_probe,
     "province": _valid_province,
     "market_facts": _valid_market_facts,
+    "carbon_gate": _valid_carbon_gate,
 }
 
 
@@ -244,6 +266,15 @@ def clear_memory_cache() -> None:
     with _LOCK:
         _MEMORY.clear()
         _RECORDS.clear()
+
+
+def clear_memory_section(section: str) -> None:
+    """Drop one section from the in-process shortcuts; disk records stay."""
+    with _LOCK:
+        for key in [key for key in _MEMORY if key[4] == section]:
+            del _MEMORY[key]
+        for key in [key for key in _RECORDS if section in (_RECORDS[key].get("sections") or {})]:
+            del _RECORDS[key]
 
 
 def stats() -> dict[str, int]:
