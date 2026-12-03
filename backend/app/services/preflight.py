@@ -24,7 +24,7 @@ from lxml import etree
 
 from .. import config as app_config
 from ..config import PATHS
-from . import ccs_storage, parameter_editor, profiles, provincial_integration, r_build, scenario_config
+from . import ccs_policy_gate, ccs_storage, parameter_editor, profiles, provincial_integration, r_build, scenario_config
 
 # The shipped GCAM-China v8.2 binary recognises exactly these XML inputs as
 # price/gas consumers: ``CO2`` is the built-in CO2 input, ``Non-CO2`` is the
@@ -114,17 +114,18 @@ def _policy_scenario_fixes(market: str) -> list[dict[str, Any]]:
 
 
 def _ccs_storage_issue(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """One warning for every province with capacity-risk evidence."""
-    parts: list[str] = []
-    for row in rows:
-        if row.get("risk") == "zero_capacity":
-            unit = row.get("unit") or "单位未标明"
-            parts.append(f"{row['region']} 的显式可用容量为 0（{unit}）")
-        else:
-            parts.append(
-                f"{row['region']} 当前可用 {row['available']} MtC，"
-                f"不高于历史容量参考 {row['reference_available']} MtC"
-            )
+    """One warning for the historical-exhaustion rows that warrant it.
+
+    ``zero_capacity`` rows keep their status in ``ccs_storage.provinces`` but
+    are filtered out here as well, so they can never leak into the message,
+    detail, or any region list derived from it.
+    """
+    rows = [row for row in rows if row.get("risk") == "historical_exhaustion"]
+    parts = [
+        f"{row['region']} 当前可用 {row['available']} MtC，"
+        f"不高于历史容量参考 {row['reference_available']} MtC"
+        for row in rows
+    ]
     message = (
         "省级陆上 CO2 封存容量提示：" + "；".join(parts) + "。"
         "该提示只把当前可用容量与一次真实 SSP3 路径的历史容量参考作比较，"
@@ -939,6 +940,7 @@ def clear_cache() -> None:
         _REPORT_CACHE.clear()
     _scan_target_file.cache_clear()
     ccs_storage.clear_cache()
+    ccs_policy_gate.clear_cache()
 
 
 def _candidate_files(components: list[tuple[str, Path]], target: Path | None) -> list[Path]:
@@ -1354,12 +1356,28 @@ def evaluate_tree(tree, info: dict[str, Any] | None = None, *, source: dict[str,
                     certainty="uncertain",
                 ))
 
+    # B11: zero-capacity provinces keep their own evidence in
+    # ``ccs_storage.provinces`` but are never part of this warning.  A
+    # historical-exhaustion hint is only raised when the scenario as a whole
+    # enables a carbon policy; the judgement is scenario-level, never limited
+    # to the regions that policy happens to cover.
     risk_rows = [
         row for row in ccs_storage_report.get("provinces") or []
-        if row.get("risk")
+        if row.get("risk") == "historical_exhaustion"
     ]
     if risk_rows:
-        issues.append(_ccs_storage_issue(risk_rows))
+        try:
+            gate = ccs_policy_gate.assess(
+                components, find_path=bool(info.get("find_path")),
+            )
+        except Exception:
+            # An unreliable policy judgement keeps the hint; it still never
+            # becomes a run blocker.
+            gate_status = "uncertain"
+        else:
+            gate_status = str(gate.get("status") or "uncertain")
+        if gate_status != "absent":
+            issues.append(_ccs_storage_issue(risk_rows))
 
     for warning in extra_warnings or []:
         if isinstance(warning, dict):
