@@ -46,6 +46,7 @@ POLICY_TYPE_LABELS: dict[str, str] = {
     "linked_ghg": "温室气体链接",
     "provincial": "省级覆盖",
     "renewable_standard": "可再生能源配额",
+    "negative_emissions_budget": "负排放预算",
     "other": "其他政策",
 }
 
@@ -148,25 +149,60 @@ def _gas_for(*names: Any) -> str | None:
     return None
 
 
+def _is_negative_budget(*names: Any) -> bool:
+    """Recognise the released negative-emissions-budget policy names.
+
+    The global file calls the portfolio standard ``negative_emiss_budget`` and
+    the China file uses the same name under a ``negative_emissions_budget``
+    file stem.  This is a structural portfolio standard, not a CO2 price or
+    cap, so it must stay out of B11's carbon-policy gate.
+    """
+    return any(_NEGATIVE_BUDGET.search(str(name or "")) for name in names)
+
+
 # Missing units are filled only where this GCAM-China release has an
 # auditable fixed convention.  Shipped policy inputs are the primary evidence:
 # ``input/policy/2025_target_finder.xml`` declares ``<price-unit>1990$/tC`` and
 # ``<output-unit>MtC`` for CO2 / CO2_LTG linked policies, and
 # ``input/policy/global_uct.xml`` repeats ``1990$/tC`` / ``MTC`` for CO2.
+# The same target finder links ``CO2_NearTerm`` to gas ``CO2`` and declares
+# ``1990$/tC`` / ``MtC`` for that linked market (lines 5-12 for USA, repeated
+# per region).  A recorded run extracts ``USACO2_NearTerm`` with
+# ``good_or_fuel=CO2_NearTerm``, ``price_unit=1990$/tC`` and
+# ``demand_unit=MTC``:
+# ``output/target-price-check-5f075b63-.../evidence/D2_prov_pos100_nt_own/
+# markets_co2.csv``.
 # The shipped gcamdata source fixes CO2 accounting in MtC as well:
 # ``input/gcamdata/R/zemissions_L102.nonco2_ceds_R_S_Y.R`` converts CO2
 # emissions from MtCO2 to MTC, and ``zemissions_L201.en_nonco2.R`` labels
 # CO2_FUG emissions ``MTC`` (``CONV_C_CO2 = 44/12`` in ``constants.R``).
-# Only the two markets this release actually defines (built-in ``CO2`` and the
-# ``CO2_LTG`` long-term policy market) receive a default.  Name substrings are
-# not evidence: ``NonCO2`` is an aggregate, ``CO2e-*`` is an equivalent and a
-# custom ``CO2_*`` market has no release-defined unit.  Those stay null, as do
-# renewable standards, links and unknown markets.
+# Only names this release actually links to those units receive a default:
+# built-in ``CO2``, ``CO2_LTG`` and the target-finder-linked ``CO2_NearTerm``.
+# ``CO2_CN`` and ``CO2_RW`` are the remaining exact aliases.  The shipped
+# ``input/policy/globalUCT_price_adj_1_CN.xml`` declares each alias once
+# (market China / global) and then links the built-in ``CO2`` market to it with
+# ``<price-unit>1990$/tC</price-unit>`` and ``<output-unit>MtC</output-unit>``;
+# the caps written for the same aliases in
+# ``input/policy/carbon_cap_net_zero_2060_CN.xml`` therefore carry MtC.  Only
+# the cap kind is filled for those two exact names: that file states no price
+# unit of its own, so their tax view stays unknown and no other kind is
+# assumed.  An explicit point or policy unit always wins over these defaults.
+# Name substrings are not evidence: ``NonCO2`` is an aggregate, ``CO2e-*`` is
+# an equivalent, and any other custom ``CO2_*`` market has no verifiable gas
+# or unit binding.  Those stay null, as do renewable standards, links and
+# unknown markets.
 _CO2_UNIT_MARKETS = frozenset({_BUILTIN_CO2, _CO2_LTG})
 _CO2_FIXED_UNITS = {"tax": "1990$/tC", "cap": "MTC"}
+_NEAR_TERM_MARKET = "CO2_NearTerm"
+_NEAR_TERM_FIXED_UNITS = {"tax": "1990$/tC", "cap": "MTC"}
+_LINKED_CAP_ALIASES = frozenset({"CO2_CN", "CO2_RW"})
 
 
 def _default_unit(market: str, kind: str) -> str | None:
+    if market == _NEAR_TERM_MARKET:
+        return _NEAR_TERM_FIXED_UNITS.get(kind)
+    if kind == "cap" and market in _LINKED_CAP_ALIASES:
+        return _CO2_FIXED_UNITS["cap"]
     if market not in _CO2_UNIT_MARKETS:
         return None
     return _CO2_FIXED_UNITS.get(kind)
@@ -193,6 +229,7 @@ def _unit_for_node(node, *names: str) -> str | None:
 
 
 _XML_ENCODING = re.compile(rb"encoding\s*=\s*(['\"])([^'\"]+)\1")
+_NEGATIVE_BUDGET = re.compile(r"negative[-_ ]?emiss(?:ions)?[-_ ]?budget", re.I)
 
 
 def _plain_xml_bytes(data: mmap.mmap) -> bool:
@@ -252,6 +289,15 @@ def _detect_policy_type(root: str, filename: str, flags: dict[str, Any],
                 or "temperature" in target_type or "rcp-forcing" in target_type):
             return "forcing_target"
         return "target_finder"
+    # A real CO2 tax/cap declaration outranks a mixed portfolio entry, and a
+    # pure negative-emissions-budget portfolio must not be reported as a
+    # renewable quota.  The parser supplies these flags per declaration; the
+    # B11 gate leaves them unset and keeps its declaration-local behaviour.
+    preferred = str(flags.get("preferred_kind") or "")
+    if preferred:
+        return preferred
+    if flags.get("negative_budget"):
+        return "negative_emissions_budget"
     if flags.get("renewable"):
         return "renewable_standard"
     if flags.get("has_ghgpolicy"):
@@ -312,6 +358,9 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
     policy_stack: list[dict[str, Any]] = []
     region_stack: list[str] = []
     policy_names: list[str] = []
+    carbon_kinds: list[str] = []
+    negative_budget = False
+    non_budget_policy = False
     root_tag = ""
 
     def add_region(name: str) -> None:
@@ -356,9 +405,9 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
         A point's own unit wins.  Otherwise the policy default appropriate to
         that kind is used (price-unit for taxes, output-unit for caps).  A
         generic ``unit`` is only a last fallback.  When the XML says nothing,
-        only the auditable built-in CO2 / CO2_LTG tax/cap convention fills the
-        gap; everything else is genuinely unknown and stays ``None`` (JSON
-        null).
+        only the auditable built-in CO2 / CO2_LTG convention and the verified
+        cap aliases fill the gap; everything else is genuinely unknown and
+        stays ``None`` (JSON null).
         """
         default_list = [str(value).strip() for value in defaults if str(value or "").strip()]
         grouped: "OrderedDict[str | None, dict[int, int | float]]" = OrderedDict()
@@ -370,11 +419,13 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
         return grouped
 
     def finish_policy(policy: dict[str, Any]) -> None:
+        nonlocal negative_budget, non_budget_policy
         tag = policy["tag"]
         region = (policy.get("region") or "global").strip() or "global"
         add_region(region)
         if tag == "ghgpolicy":
             flags["has_ghgpolicy"] = True
+            non_budget_policy = True
             name = (policy.get("name") or "").strip()
             if not name:
                 return
@@ -383,6 +434,14 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
             gas = _gas_for(name)
             tax_points: dict[int, dict[str, Any]] = policy["points"].get("tax", {})
             cap_points: dict[int, dict[str, Any]] = policy["points"].get("cap", {})
+            decl_kind = _detect_policy_type(
+                "", path.name,
+                {"has_ghgpolicy": True, "has_fixed_tax": bool(tax_points),
+                 "has_constraint": bool(cap_points)},
+                [name],
+            )
+            if decl_kind in ("net_zero", "carbon_tax", "emission_cap"):
+                carbon_kinds.append(decl_kind)
             if tax_points:
                 add_market(name, "tax", name)
                 for unit, points in _group_points(
@@ -401,6 +460,7 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
                 add_market(name, "declaration", name)
         elif tag == _LINK_TAG:
             flags["has_linked"] = True
+            non_budget_policy = True
             link_name = (policy.get("name") or "").strip()
             target = (policy.get("linked") or "").strip()
             if not link_name:
@@ -420,6 +480,10 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
         else:  # policy-portfolio-standard / renewable-standard
             flags["renewable"] = True
             name = (policy.get("name") or "").strip()
+            if _is_negative_budget(name, path.name):
+                negative_budget = True
+            else:
+                non_budget_policy = True
             if not name:
                 return
             declarations.append(name)
@@ -432,6 +496,14 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
                     market=name, kind="standard",
                 ).items():
                     add_points(name, region, "standard", unit, grouped)
+
+    def apply_preferred() -> None:
+        for kind in ("net_zero", "carbon_tax", "emission_cap"):
+            if kind in carbon_kinds:
+                flags["preferred_kind"] = kind
+                return
+        if negative_budget and not non_budget_policy:
+            flags["negative_budget"] = True
 
     try:
         with path.open("rb") as stream:
@@ -547,6 +619,7 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
         meta["regions"] = regions
         meta["declarations"] = _dedupe(declarations)
         meta["links"] = links
+        apply_preferred()
         meta["type"] = _detect_policy_type(root_tag, path.name, flags, policy_names)
         return meta
 
@@ -588,6 +661,7 @@ def _parse_policy_file(path: Path) -> dict[str, Any]:
         meta["years"] = [min(all_years), max(all_years)]
     elif meta["first_tax_year"] is not None:
         meta["years"] = [meta["first_tax_year"]]
+    apply_preferred()
     meta["type"] = _detect_policy_type(root_tag, path.name, flags, policy_names)
     return meta
 

@@ -338,11 +338,11 @@ def test_missing_units_only_fill_released_co2_tax_and_cap_convention(profile):
     """Evidence for the only defaults: this release's own CO2 markets.
 
     ``input/policy/2025_target_finder.xml`` declares ``1990$/tC`` and ``MtC``
-    for CO2 / CO2_LTG linked policies; ``input/policy/global_uct.xml`` repeats
-    ``1990$/tC`` / ``MTC`` for CO2.  Only the exact built-in ``CO2`` and
-    ``CO2_LTG`` market names therefore receive a default; a CO2-looking
-    substring (``NonCO2``, ``CO2e-custom``) or a custom ``CO2_*`` market has no
-    release-defined unit and stays null.
+    for CO2 / CO2_LTG linked policies and for the linked ``CO2_NearTerm``
+    market; ``input/policy/global_uct.xml`` repeats ``1990$/tC`` / ``MTC`` for
+    CO2.  Only those release-linked market names therefore receive a default;
+    a CO2-looking substring (``NonCO2``, ``CO2e-custom``) or an unlinked
+    custom ``CO2_*`` market has no release-defined unit and stays null.
     """
     _write(config.PATHS.policy_dir / "units_missing.xml", """<scenario><world><region name="China">
       <ghgpolicy name="CO2"><market>global</market>
@@ -397,6 +397,80 @@ def test_missing_units_only_fill_released_co2_tax_and_cap_convention(profile):
     assert by_name[("NonCO2", "cap")]["gas"] == "CO2"
     assert by_name[("CO2e-custom", "tax")]["gas"] == "CO2"
     assert by_name[("CH4_CAP", "cap")]["gas"] == "CH4"
+
+
+def test_negative_budget_type_and_release_linked_units(profile):
+    """B5-polish: pure budgets are labelled and verified aliases get units."""
+    _write(config.PATHS.policy_dir / "negative_emissions_budget_CHINA.xml", """
+      <scenario><world><region name="AH">
+        <policy-portfolio-standard name="negative_emiss_budget">
+          <market>global</market><policyType>RES</policyType>
+          <constraint year="2025">0</constraint>
+          <price-unit>%</price-unit><output-unit>mil 1990$</output-unit>
+        </policy-portfolio-standard>
+      </region></world></scenario>""")
+    _write(config.PATHS.policy_dir / "near_term_tax.xml", """
+      <scenario><world><region name="China">
+        <ghgpolicy name="CO2_NearTerm"><market>China</market>
+          <fixedTax year="2025">53.14</fixedTax></ghgpolicy>
+      </region></world></scenario>""")
+    _write(config.PATHS.policy_dir / "carbon_cap_net_zero_2060_CN.xml", """
+      <scenario><world>
+        <region name="China">
+          <ghgpolicy name="CO2_CN"><market>China</market>
+            <constraint year="2040">2130.60790118459</constraint></ghgpolicy>
+          <ghgpolicy name="CO2_CUSTOM_CAP"><market>global</market>
+            <output-unit>MtCO2</output-unit>
+            <constraint year="2040">10</constraint></ghgpolicy>
+        </region>
+        <region name="USA">
+          <ghgpolicy name="CO2_RW"><market>global</market>
+            <constraint year="2040">3675.235214</constraint></ghgpolicy>
+          <ghgpolicy name="CUSTOM_CAP"><market>global</market>
+            <constraint year="2040">20</constraint></ghgpolicy>
+        </region>
+      </world></scenario>""")
+
+    client = _client()
+    listing = client.get(f"/api/profiles/{profile}/policies").json()["data"]["items"]
+    budget = next(i for i in listing if i["name"] == "negative_emissions_budget_CHINA")
+    assert budget["type"] == "negative_emissions_budget"
+    assert budget["type_label"] == "负排放预算"
+    assert budget["markets"] == [
+        {"name": "negative_emiss_budget", "kind": "standard", "gas": None},
+    ]
+
+    series = client.get(
+        f"/api/profiles/{profile}/policies/series",
+        params={"id": "policy:negative_emissions_budget_CHINA.xml"},
+    ).json()["data"]["markets"]
+    assert series == [{
+        "name": "negative_emiss_budget", "region": "AH", "kind": "standard",
+        "unit": "mil 1990$",
+        "points": [{"year": 2025, "value": 0}],
+    }]
+
+    near = client.get(
+        f"/api/profiles/{profile}/policies/series",
+        params={"id": "policy:near_term_tax.xml"},
+    ).json()["data"]["markets"]
+    assert near == [{
+        "name": "CO2_NearTerm", "region": "China", "kind": "tax",
+        "unit": "1990$/tC",
+        "points": [{"year": 2025, "value": 53.14}],
+    }]
+
+    caps = client.get(
+        f"/api/profiles/{profile}/policies/series",
+        params={"id": "policy:carbon_cap_net_zero_2060_CN.xml"},
+    ).json()["data"]["markets"]
+    # CO2_CN / CO2_RW are exact aliases linked to the built-in CO2 market with
+    # output-unit MtC; an explicit unit still wins and an unknown custom name
+    # stays null.
+    assert {(row["name"], row["unit"]) for row in caps} == {
+        ("CO2_CN", "MTC"), ("CO2_RW", "MTC"),
+        ("CO2_CUSTOM_CAP", "MtCO2"), ("CUSTOM_CAP", None),
+    }
 
 
 def test_pure_link_file_is_listed_but_has_no_price_series(profile):

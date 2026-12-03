@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import codecs
+import json
 import os
+import threading
 import time
 
 from backend.app.services import ccs_policy_gate
+from backend.app.services import policy_market_index as pm_index
 
 
 def _write(path, xml: str, *, encoding: str = "utf-8", bom: bytes = b""):
@@ -284,7 +287,8 @@ def test_small_file_without_policy_tag_is_not_parsed(tmp_path, monkeypatch):
     ccs_policy_gate.clear_cache()
     assert ccs_policy_gate.assess([("data", path)], find_path=False)["status"] == "absent"
     assert calls == []
-    assert ccs_policy_gate._CACHE  # the cheap negative result is cached
+    record = json.loads(pm_index.index_file(path).read_text(encoding="utf-8"))
+    assert record["sections"]["carbon_gate"] == "absent"
 
 
 def test_large_file_cache_invalidates_when_a_policy_appears(tmp_path):
@@ -329,3 +333,156 @@ def test_cache_reuses_result_and_invalidates_on_change(tmp_path, monkeypatch):
     os.utime(path, ns=(stamp, stamp))
     assert ccs_policy_gate.assess([("p", path)], find_path=False)["status"] == "enabled"
     assert calls == [str(path)]
+
+
+def _record(path):
+    return json.loads(pm_index.index_file(path).read_text(encoding="utf-8"))
+
+
+def test_verdict_persists_across_restart_and_scenarios(tmp_path, monkeypatch):
+    path = _write(tmp_path / "sector.xml",
+                  "<scenario>" + " " * 4096 + "</scenario>")
+    calls: list[str] = []
+    real = ccs_policy_gate._contains_policy_element
+
+    def tracked(target):
+        calls.append(str(target))
+        return real(target)
+
+    monkeypatch.setattr(ccs_policy_gate, "_contains_policy_element", tracked)
+    ccs_policy_gate.clear_cache()
+
+    assert ccs_policy_gate.assess([("data", path)], find_path=False)["status"] == "absent"
+    assert len(calls) == 1
+    record = _record(path)
+    assert record["version"] == pm_index.FORMAT_VERSION
+    assert record["sections"]["carbon_gate"] == "absent"
+    assert record["path"] == pm_index.canonical_path(path)
+
+    # A restart has no in-process gate state.  The persisted record answers the
+    # same stat without opening the file again.
+    ccs_policy_gate.clear_cache()
+    assert ccs_policy_gate.assess([("data", path)], find_path=False)["status"] == "absent"
+    assert len(calls) == 1
+
+    # A sibling scenario declaring the identical physical file also reuses it.
+    assert ccs_policy_gate.assess(
+        [("other", path), ("duplicate", path)], find_path=False,
+    )["status"] == "absent"
+    assert len(calls) == 1
+
+
+def test_uncertain_verdict_is_persisted_conservatively(tmp_path, monkeypatch):
+    path = _write(tmp_path / "broken.xml",
+                  "<scenario><world><region name='SC'><ghgpolicy name='CO2'>")
+    calls: list[str] = []
+
+    def unreadable(target):
+        calls.append(str(target))
+        return None
+
+    monkeypatch.setattr(ccs_policy_gate, "_contains_policy_element", unreadable)
+    ccs_policy_gate.clear_cache()
+    assert ccs_policy_gate.assess([("p", path)], find_path=False)["status"] == "uncertain"
+    ccs_policy_gate.clear_cache()
+    assert ccs_policy_gate.assess([("p", path)], find_path=False)["status"] == "uncertain"
+    assert len(calls) == 1
+    assert _record(path)["sections"]["carbon_gate"] == "uncertain"
+
+
+def test_corrupt_record_is_rebuilt(tmp_path, monkeypatch):
+    path = _write(tmp_path / "sector.xml",
+                  "<scenario>" + " " * 1024 + "</scenario>")
+    calls: list[str] = []
+
+    def tracked(target):
+        calls.append(str(target))
+        return False
+
+    monkeypatch.setattr(ccs_policy_gate, "_contains_policy_element", tracked)
+    ccs_policy_gate.clear_cache()
+    assert ccs_policy_gate.assess([("p", path)], find_path=False)["status"] == "absent"
+    assert len(calls) == 1
+
+    record_path = pm_index.index_file(path)
+    record_path.write_text("{not json", encoding="utf-8")
+    ccs_policy_gate.clear_cache()
+    assert ccs_policy_gate.assess([("p", path)], find_path=False)["status"] == "absent"
+    assert len(calls) == 2
+    assert _record(path)["sections"]["carbon_gate"] == "absent"
+
+
+def test_damaged_gate_section_is_rebuilt(tmp_path, monkeypatch):
+    path = _write(tmp_path / "sector.xml",
+                  "<scenario>" + " " * 1024 + "</scenario>")
+    calls: list[str] = []
+
+    def tracked(target):
+        calls.append(str(target))
+        return False
+
+    monkeypatch.setattr(ccs_policy_gate, "_contains_policy_element", tracked)
+    ccs_policy_gate.clear_cache()
+    ccs_policy_gate.assess([("p", path)], find_path=False)
+
+    record_path = pm_index.index_file(path)
+    payload = json.loads(record_path.read_text(encoding="utf-8"))
+    payload["sections"]["carbon_gate"] = ["absent"]
+    record_path.write_text(json.dumps(payload), encoding="utf-8")
+    ccs_policy_gate.clear_cache()
+
+    assert ccs_policy_gate.assess([("p", path)], find_path=False)["status"] == "absent"
+    assert len(calls) == 2
+    assert _record(path)["sections"]["carbon_gate"] == "absent"
+
+
+def test_concurrent_assess_computes_gate_once(tmp_path, monkeypatch):
+    path = _write(tmp_path / "cap.xml", _cap())
+    calls: list[str] = []
+    gate = threading.Lock()
+    real = ccs_policy_gate._classify_stream
+
+    def tracked(target):
+        with gate:
+            calls.append(str(target))
+        time.sleep(0.05)
+        return real(target)
+
+    monkeypatch.setattr(ccs_policy_gate, "_classify_stream", tracked)
+    ccs_policy_gate.clear_cache()
+    results: list[dict] = []
+    barrier = threading.Barrier(6)
+
+    def worker() -> None:
+        barrier.wait(timeout=10)
+        results.append(ccs_policy_gate.assess([("p", path)], find_path=False))
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert len(results) == 6
+    assert all(result["status"] == "enabled" for result in results)
+    assert len(calls) == 1
+    assert _record(path)["sections"]["carbon_gate"] == "emission_cap"
+
+
+def test_stale_record_is_replaced_when_the_file_changes(tmp_path):
+    path = _write(tmp_path / "filter.xml", "<scenario><world/></scenario>")
+    ccs_policy_gate.clear_cache()
+    assert ccs_policy_gate.assess([("p", path)], find_path=False)["status"] == "absent"
+    old = _record(path)
+    assert old["sections"]["carbon_gate"] == "absent"
+
+    _write(path, _cap())
+    stamp = time.time_ns() + 10_000_000
+    os.utime(path, ns=(stamp, stamp))
+    ccs_policy_gate.clear_cache()
+
+    assert ccs_policy_gate.assess([("p", path)], find_path=False)["status"] == "enabled"
+    new = _record(path)
+    assert new["version"] == pm_index.FORMAT_VERSION
+    assert new["sections"]["carbon_gate"] == "emission_cap"
+    assert (new["size"], new["mtime_ns"]) == (path.stat().st_size, path.stat().st_mtime_ns)
