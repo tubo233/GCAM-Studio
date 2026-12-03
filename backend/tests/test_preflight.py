@@ -216,6 +216,17 @@ def test_legal_overlay_and_parameter_edit_are_used_by_preflight(model):
     assert edited["policy_consumption"]["status"] == "consumed"
     assert not edited["errors"]
 
+    # The parameter edit changes only the target value bytes in the effective
+    # file; the retained source file stays byte-for-byte intact.
+    source_path = config.PATHS.policy_dir / "link.xml"
+    original_bytes = source_path.read_bytes()
+    edited_file = parameter_editor.effective_file(
+        model, source_key, source_path, parameter_editor.edits(model)
+    )
+    expected_bytes = original_bytes.replace(b">CO2<", b">CO2_LTG<", 1)
+    assert edited_file.read_bytes() == expected_bytes
+    assert source_path.read_bytes() == original_bytes
+
     # The overlay (not the original model file) must win in the actual run config.
     overlay = profiles.overlay_path(model, "policy", "link.xml")
     overlay.parent.mkdir(parents=True, exist_ok=True)
@@ -225,7 +236,11 @@ def test_legal_overlay_and_parameter_edit_are_used_by_preflight(model):
     config_tree = etree.parse(dry["config"])
     effective = Path(config_tree.findall("ScenarioComponents/Value")[-1].text)
     assert effective.is_file()
-    assert 'region name="SC"' in effective.read_text(encoding="utf-8")
+    payload = effective.read_bytes()
+    assert payload == _valid_link("SC").encode("utf-8")
+    parsed = etree.fromstring(payload)
+    assert parsed.xpath("string(//region/@name)") == "SC"
+    assert parsed.xpath("string(//linked-policy)") == "CO2_LTG"
 
 
 def test_rebuild_request_marks_preview_as_not_final_evidence(model):
