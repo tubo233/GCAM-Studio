@@ -134,6 +134,23 @@ export interface PreflightIssue {
   fixes?: PreflightFix[]
 }
 
+/** 后端 B11：一个省的陆上 CO₂ 封存容量（当前有效配置中各有效档位初始 available 合计）。 */
+export interface CcsStorageProvince {
+  region: string
+  market?: string | null
+  available: number | null
+  unit: string | null
+  source_files?: string[]
+  reference_available?: number | null
+  risk?: 'historical_exhaustion' | 'zero_capacity' | null
+}
+
+/** 后端 B11：预检里的封存容量汇总；老记录可能没有。 */
+export interface CcsStorage {
+  status: 'available' | 'partial' | 'unavailable'
+  provinces: CcsStorageProvince[]
+}
+
 export interface PreflightReport {
   ok: boolean
   blocking: boolean
@@ -142,6 +159,7 @@ export interface PreflightReport {
   errors: PreflightIssue[]
   warnings: PreflightIssue[]
   issues?: PreflightIssue[]
+  ccs_storage?: CcsStorage | null
   error_count?: number
   warning_count?: number
   error_messages?: string[]

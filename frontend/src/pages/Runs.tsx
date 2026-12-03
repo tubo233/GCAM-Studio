@@ -48,6 +48,7 @@ import {
 } from '../utils/runStatus'
 import { fixToPath, issueFixes, splitIssueMessage } from '../utils/fixTargets'
 import type { Job, PreflightFix, PreflightIssue, PreflightReport, RunInfo } from '../types'
+import CcsStorageDetail from '../components/CcsStorageDetail'
 import '../components/PreflightPanel.css'
 import './RunsSolver.css'
 
@@ -1141,6 +1142,8 @@ export default function Runs() {
                 ))}
               </ul>
             ) : null}
+
+            {report && <CcsStorageDetail storage={report.ccs_storage} />}
 
             <span className="gs-runs__pf-note">
               有「必须处理」的问题时，开始按钮会变灰并写明原因；「仅检查配置」始终可用。

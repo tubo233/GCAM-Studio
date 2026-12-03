@@ -1,0 +1,86 @@
+/* 预检里的省级陆上 CO₂ 封存容量（后端 B11） */
+.gs-ccs {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--gs-divider);
+}
+
+.gs-ccs__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.gs-ccs__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--gs-text);
+}
+
+.gs-ccs__sum {
+  font-size: 12.5px;
+  color: var(--gs-text-3);
+}
+
+.gs-ccs__toggle {
+  margin-left: auto;
+  font-size: 12.5px;
+}
+
+.gs-ccs__table {
+  width: 100%;
+  margin-top: 8px;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.gs-ccs__table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--gs-text-3);
+  padding: 4px 8px 4px 0;
+  border-bottom: 1px solid var(--gs-divider);
+}
+
+.gs-ccs__table td {
+  padding: 5px 8px 5px 0;
+  color: var(--gs-text-2);
+  border-bottom: 1px solid var(--gs-divider);
+  vertical-align: top;
+}
+
+.gs-ccs__table tr:last-child td {
+  border-bottom: 0;
+}
+
+.gs-ccs__row--risk td:first-child {
+  color: var(--gs-text);
+  font-weight: 500;
+}
+
+.gs-ccs__files {
+  font-family: var(--gs-font-mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.gs-ccs__risk {
+  color: var(--gs-warn-ink);
+}
+
+.gs-ccs__muted {
+  color: var(--gs-text-3);
+}
+
+.gs-ccs__note {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-ccs__table th,
+.gs-ccs__table td:nth-child(1),
+.gs-ccs__table td:nth-child(2) {
+  white-space: nowrap;
+}
