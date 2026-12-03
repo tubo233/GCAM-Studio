@@ -1455,6 +1455,11 @@ def _require_chat_console(request: Request) -> None:
             raise HTTPException(403, "请从本机 Studio 页面使用 AI 智能体。")
 
 
+from .agent_sessions_api import register_agent_session_routes as _register_agent_session_routes
+
+_register_agent_session_routes(app, _require_chat_console)
+
+
 from .services import local_secrets as _local_secrets
 from .services.diagnostic_export import register_routes as _register_secret_diagnostic_routes
 
