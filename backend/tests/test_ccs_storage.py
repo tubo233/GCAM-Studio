@@ -14,7 +14,9 @@ from lxml import etree
 
 from backend.tests.test_run_pipeline import model  # noqa: F401  (pytest fixture)
 from backend.app import api, config, main
-from backend.app.services import ccs_storage, gcam_run, preflight, profiles, r_build
+from backend.app.services import (
+    ccs_policy_gate, ccs_storage, gcam_run, preflight, profiles, r_build,
+)
 
 ORIGINAL_YN = {
     "grade 1": "0.46",
@@ -102,6 +104,22 @@ def _install_original(pid: str) -> None:
     preflight.clear_cache()
 
 
+CARBON_CAP_XML = (
+    "<scenario><world><region name='SC'>"
+    "<ghgpolicy name='CO2_SC_CQ'><market>SC</market>"
+    "<constraint year='2025'>96.8</constraint></ghgpolicy>"
+    "</region></world></scenario>"
+)
+
+
+def _install_carbon_policy(pid: str, xml: str = CARBON_CAP_XML,
+                           name: str = "carbon_policy.xml",
+                           component: str = "carbon_policy") -> None:
+    _write_source(pid, xml, name=name)
+    _add_component(pid, name=name, component=component)
+    preflight.clear_cache()
+
+
 def _ccs(pid: str) -> dict:
     return api.api_run_preflight(pid)["data"]["ccs_storage"]
 
@@ -134,8 +152,314 @@ def test_run_preflight_exposes_provincial_ccs_storage(model):
     assert rows["GZ"]["risk"] == "historical_exhaustion"
 
 
+def _enable_find_path(pid: str, stop_year: str = "2030") -> None:
+    _write_source(
+        pid,
+        _scenario("<region name='SC'><CO2 name='CO2'/></region>"),
+        name="b11_co2.xml",
+    )
+    _add_component(pid, name="b11_co2.xml", component="co2_consumer")
+    config_path = profiles.profile_dir(pid) / "config.xml"
+    tree = etree.parse(str(config_path))
+    for group, name, value in (
+        ("Bools", "find-path", "1"),
+        ("Ints", "stop-year", stop_year),
+    ):
+        parent = tree.find(group)
+        if parent is None:
+            parent = etree.SubElement(tree.getroot(), group)
+        etree.SubElement(parent, "Value", name=name).text = value
+    target = config.PATHS.baseline_xml / "b11_target.xml"
+    target.write_text(
+        "<policy-target-runner><tax-name>CO2</tax-name></policy-target-runner>",
+        encoding="utf-8",
+    )
+    files = tree.find("Files")
+    if files is None:
+        files = etree.SubElement(tree.getroot(), "Files")
+    etree.SubElement(files, "Value", name="policy-target-file").text = str(target)
+    tree.write(str(config_path), encoding="UTF-8", xml_declaration=True,
+               pretty_print=True)
+    preflight.clear_cache()
+
+
+def test_historical_risk_without_carbon_policy_stays_detail_only(model):
+    _install_original(model)
+    report = api.api_run_preflight(model)["data"]
+
+    rows = _by_region(report["ccs_storage"])
+    assert rows["YN"]["risk"] == "historical_exhaustion"
+    assert rows["GZ"]["risk"] == "historical_exhaustion"
+    assert not any(
+        issue["code"] == "ccs_storage_capacity_risk"
+        for issue in report["warnings"]
+    )
+
+
+def test_renewable_and_other_policies_do_not_trigger_the_hint(model):
+    _install_original(model)
+    renewable = (
+        "<scenario><world><region name='SC'>"
+        "<renewable-standard name='RPS'>"
+        "<constraint year='2025'>0.2</constraint></renewable-standard>"
+        "</region></world></scenario>"
+    )
+    other = (
+        "<scenario><world><region name='SC'>"
+        "<ghgpolicy name='CO2'><market>SC</market></ghgpolicy>"
+        "</region></world></scenario>"
+    )
+    _install_carbon_policy(model, renewable, name="renewable.xml",
+                           component="renewable")
+    _install_carbon_policy(model, other, name="other.xml", component="other")
+
+    report = api.api_run_preflight(model)["data"]
+    assert _by_region(report["ccs_storage"])["GZ"]["risk"] == "historical_exhaustion"
+    assert not any(
+        issue["code"] == "ccs_storage_capacity_risk"
+        for issue in report["warnings"]
+    )
+
+
+def test_carbon_tax_triggers_the_hint_for_every_historical_region(model):
+    _install_original(model)
+    tax = (
+        "<scenario><world><region name='SC'>"
+        "<ghgpolicy name='CO2_tax'>"
+        "<fixedTax year='2025'>10</fixedTax></ghgpolicy>"
+        "</region></world></scenario>"
+    )
+    _install_carbon_policy(model, tax, name="tax.xml", component="tax")
+
+    warning = next(
+        issue for issue in api.api_run_preflight(model)["data"]["warnings"]
+        if issue["code"] == "ccs_storage_capacity_risk"
+    )
+    assert "YN=historical_exhaustion" in warning["detail"]
+    assert "GZ=historical_exhaustion" in warning["detail"]
+
+
+def test_large_neutral_custom_component_tail_policy_triggers_over_http(model):
+    # Round-one skipped ``filter.xml`` because the component name and size were
+    # neutral; a real enabled carbon cap at the tail must still raise the hint.
+    _install_original(model)
+    xml = (
+        "<scenario><world>" + " " * (9 * 1024 * 1024)
+        + "<region name='SC'><ghgpolicy name='CO2_SC_CQ'><market>SC</market>"
+        "<constraint year='2025'>96.8</constraint></ghgpolicy></region>"
+        "</world></scenario>"
+    )
+    _add_custom(model, xml, "filter.xml", "input")
+
+    report = _http_preflight(model, fast_mode=False)
+    warning = next(
+        issue for issue in report["warnings"]
+        if issue["code"] == "ccs_storage_capacity_risk"
+    )
+    assert "YN=historical_exhaustion" in warning["detail"]
+    assert "GZ=historical_exhaustion" in warning["detail"]
+    assert report["blocking"] is False
+
+
+def test_large_neutral_component_without_policy_stays_silent_over_http(model):
+    # The same neutral shape with no policy entry must stay reliably silent,
+    # matching the default test-ssp2 inputs.
+    _install_original(model)
+    xml = (
+        "<scenario><world>" + " " * (9 * 1024 * 1024)
+        + "<region name='SC'><resource name='crude oil'/></region>"
+        "</world></scenario>"
+    )
+    _add_custom(model, xml, "filter.xml", "input")
+
+    report = _http_preflight(model, fast_mode=False)
+    assert _by_region(report["ccs_storage"])["YN"]["risk"] == "historical_exhaustion"
+    assert not any(
+        issue["code"] == "ccs_storage_capacity_risk"
+        for issue in report["warnings"]
+    )
+
+
+def test_large_mixed_renewable_and_carbon_triggers_over_http(model):
+    # A renewable portfolio entry in the same file must not override the real
+    # carbon cap, regardless of declaration order.
+    _install_original(model)
+    renewable = (
+        "<policy-portfolio-standard name='negative_emiss_budget'>"
+        "<constraint year='2025'>-100</constraint></policy-portfolio-standard>"
+    )
+    carbon = (
+        "<ghgpolicy name='CO2_SC_CQ'><market>SC</market>"
+        "<constraint year='2025'>96.8</constraint></ghgpolicy>"
+    )
+    for index, body in enumerate((renewable + carbon, carbon + renewable)):
+        xml = (
+            "<scenario><world>" + " " * (9 * 1024 * 1024)
+            + f"<region name='SC'>{body}</region></world></scenario>"
+        )
+        _add_custom(model, xml, f"filter{index}.xml", "input")
+        report = _http_preflight(model, fast_mode=False)
+        assert any(
+            issue["code"] == "ccs_storage_capacity_risk"
+            for issue in report["warnings"]
+        )
+
+
+def test_large_renewable_only_component_stays_silent_over_http(model):
+    _install_original(model)
+    xml = (
+        "<scenario><world>" + " " * (9 * 1024 * 1024)
+        + "<region name='SC'><policy-portfolio-standard name='negative_emiss_budget'>"
+        "<constraint year='2025'>-100</constraint></policy-portfolio-standard>"
+        "</region></world></scenario>"
+    )
+    _add_custom(model, xml, "filter.xml", "input")
+
+    report = _http_preflight(model, fast_mode=False)
+    assert not any(
+        issue["code"] == "ccs_storage_capacity_risk"
+        for issue in report["warnings"]
+    )
+
+
+def test_indeterminate_large_component_keeps_the_hint_over_http(model, monkeypatch):
+    # When even the byte screen cannot decide, the warning must be kept rather
+    # than silently dropped.
+    _install_original(model)
+    xml = (
+        "<scenario><world>" + " " * (9 * 1024 * 1024) + "</world></scenario>"
+    )
+    _add_custom(model, xml, "filter.xml", "input")
+    monkeypatch.setattr(
+        ccs_policy_gate, "_contains_policy_element", lambda _path: None,
+    )
+
+    report = _http_preflight(model, fast_mode=False)
+    assert any(
+        issue["code"] == "ccs_storage_capacity_risk"
+        for issue in report["warnings"]
+    )
+    assert report["blocking"] is False
+
+
+def test_effective_overlay_governs_gate_not_stale_baseline(model):
+    # A baseline cap overridden by a renewable-only overlay must not keep the
+    # hint from the stale model-directory copy.
+    _install_original(model)
+    _install_carbon_policy(model)
+    renewable = (
+        "<scenario><world><region name='SC'>"
+        "<policy-portfolio-standard name='negative_emiss_budget'>"
+        "<constraint year='2025'>-100</constraint></policy-portfolio-standard>"
+        "</region></world></scenario>"
+    )
+    _write_overlay(model, renewable, name="carbon_policy.xml")
+    preflight.clear_cache()
+
+    report = _http_preflight(model, fast_mode=False)
+    assert not any(
+        issue["code"] == "ccs_storage_capacity_risk"
+        for issue in report["warnings"]
+    )
+
+
+def test_effective_overlay_can_add_policy_over_neutral_baseline(model):
+    # The reverse direction: the overlay's carbon cap is the effective input.
+    _install_original(model)
+    neutral = (
+        "<scenario><world><region name='SC'>"
+        "<policy-portfolio-standard name='negative_emiss_budget'>"
+        "<constraint year='2025'>-100</constraint></policy-portfolio-standard>"
+        "</region></world></scenario>"
+    )
+    _install_carbon_policy(model, neutral)
+    _write_overlay(model, CARBON_CAP_XML, name="carbon_policy.xml")
+    preflight.clear_cache()
+
+    report = _http_preflight(model, fast_mode=False)
+    assert any(
+        issue["code"] == "ccs_storage_capacity_risk"
+        for issue in report["warnings"]
+    )
+
+
+def test_find_path_triggers_the_hint_and_keeps_other_warnings(model):
+    _install_original(model)
+    _enable_find_path(model)
+
+    report = api.api_run_preflight(model)["data"]
+    codes = [issue["code"] for issue in report["warnings"]]
+    assert report["find_path"] is True
+    assert "ccs_storage_capacity_risk" in codes
+    assert "find_path_full_horizon" in codes
+
+
+def test_commented_out_policy_does_not_trigger_the_hint(model):
+    _install_original(model)
+    _write_source(model, CARBON_CAP_XML, name="unused_policy.xml")
+    config_path = profiles.profile_dir(model) / "config.xml"
+    tree = etree.parse(str(config_path))
+    tree.find("ScenarioComponents").append(etree.Comment(
+        'Value name="unused">../input/gcamdata/xml/unused_policy.xml</Value'
+    ))
+    tree.write(str(config_path), encoding="UTF-8", xml_declaration=True,
+               pretty_print=True)
+    preflight.clear_cache()
+
+    report = api.api_run_preflight(model)["data"]
+    assert _by_region(report["ccs_storage"])["YN"]["risk"] == "historical_exhaustion"
+    assert not any(
+        issue["code"] == "ccs_storage_capacity_risk"
+        for issue in report["warnings"]
+    )
+
+
+def test_unreadable_policy_component_keeps_the_hint_without_blocking(model):
+    _install_original(model)
+    _write_source(
+        model,
+        "<scenario><world><region name='SC'><ghgpolicy name='CO2'><constraint>",
+        name="broken_policy.xml",
+    )
+    _add_component(model, name="broken_policy.xml", component="broken_policy")
+    preflight.clear_cache()
+
+    report = api.api_run_preflight(model)["data"]
+    warning = next(
+        issue for issue in report["warnings"]
+        if issue["code"] == "ccs_storage_capacity_risk"
+    )
+    assert "YN=historical_exhaustion" in warning["detail"]
+    assert "GZ=historical_exhaustion" in warning["detail"]
+    assert report["blocking"] is False
+
+
+def test_warning_is_identical_for_online_and_final_run_configuration(model):
+    _install_original(model)
+    _install_carbon_policy(model)
+    online = next(
+        issue for issue in api.api_run_preflight(model)["data"]["warnings"]
+        if issue["code"] == "ccs_storage_capacity_risk"
+    )
+
+    build = r_build.run_build(model)
+    result = gcam_run.run_gcam(model, build=build, dry_run=True,
+                               log_fn=lambda _message: None)
+    manifest = json.loads(
+        (Path(result["run_dir"]) / "manifest.json").read_text(encoding="utf-8")
+    )
+    final = next(
+        issue for issue in manifest["preflight"]["warnings"]
+        if issue["code"] == "ccs_storage_capacity_risk"
+    )
+    assert final["detail"] == online["detail"]
+    assert final["message"] == online["message"]
+    assert final["detail"] == "GZ=historical_exhaustion；YN=historical_exhaustion"
+
+
 def test_ccs_risk_is_one_warning_and_never_blocks(model):
     _install_original(model)
+    _install_carbon_policy(model)
     report = api.api_run_preflight(model)["data"]
 
     assert report["ok"] is True
@@ -154,6 +478,7 @@ def test_ccs_risk_is_one_warning_and_never_blocks(model):
 
 def test_tenfold_yunnan_overlay_removes_yunnan_hint_but_keeps_guizhou(model):
     _install_original(model)
+    _install_carbon_policy(model)
     before = _by_region(_ccs(model))
     assert before["YN"]["risk"] == "historical_exhaustion"
     assert before["GZ"]["risk"] == "historical_exhaustion"
@@ -176,23 +501,40 @@ def test_tenfold_yunnan_overlay_removes_yunnan_hint_but_keeps_guizhou(model):
     assert "YN=" not in warning["detail"]
 
 
-def test_explicit_zero_capacity_takes_priority_over_historical_hint(model):
+def test_explicit_zero_capacity_is_kept_but_never_enters_warning(model):
     zero = {name: "0" for name in ORIGINAL_YN}
-    _write_source(model, _scenario(_region("YN", zero)))
+    _write_source(model, _scenario(
+        _region("YN", zero), _region("GZ", ORIGINAL_GZ),
+    ))
     _add_component(model)
-    preflight.clear_cache()
+    _install_carbon_policy(model)
 
-    ccs = _ccs(model)
-    row = _by_region(ccs)["YN"]
-    assert ccs["status"] == "available"
+    report = api.api_run_preflight(model)["data"]
+    row = _by_region(report["ccs_storage"])["YN"]
     assert row["available"] == 0.0
     assert row["reference_available"] == 53.44
     assert row["risk"] == "zero_capacity"
     warning = next(
-        issue for issue in api.api_run_preflight(model)["data"]["warnings"]
+        issue for issue in report["warnings"]
         if issue["code"] == "ccs_storage_capacity_risk"
     )
-    assert "YN=zero_capacity" in warning["detail"]
+    assert warning["detail"] == "GZ=historical_exhaustion"
+    assert "YN=" not in warning["detail"]
+    assert "YN" not in warning["message"]
+
+
+def test_zero_capacity_only_never_warns_even_with_carbon_policy(model):
+    zero = {name: "0" for name in ORIGINAL_YN}
+    _write_source(model, _scenario(_region("YN", zero)))
+    _add_component(model)
+    _install_carbon_policy(model)
+
+    report = api.api_run_preflight(model)["data"]
+    assert _by_region(report["ccs_storage"])["YN"]["risk"] == "zero_capacity"
+    assert not any(
+        issue["code"] == "ccs_storage_capacity_risk"
+        for issue in report["warnings"]
+    )
 
 
 def test_missing_storage_is_unavailable_with_empty_array(model):
@@ -373,6 +715,7 @@ def _yn_overlay(body: str) -> str:
 
 def test_large_late_component_is_found_by_content_not_name_or_size(model):
     _install_original(model)
+    _install_carbon_policy(model)
     # Same effective edit as the small overlay, but padded so the file is
     # larger than any size heuristic and its name says nothing about storage.
     padding = " " * (9 * 1024 * 1024)
@@ -403,6 +746,7 @@ def test_large_late_component_is_found_by_content_not_name_or_size(model):
 
 def test_cost_only_overlay_keeps_previous_capacity_and_risk(model):
     _install_original(model)
+    _install_carbon_policy(model)
     body = (
         "<resource name='onshore carbon-storage'>"
         "<output-unit>MtC</output-unit><market>YN</market>"
@@ -447,6 +791,7 @@ def test_new_grade_without_available_is_unknown_not_zero(model):
 
 def test_explicit_empty_available_overrides_old_value_and_blocks_warning(model):
     _install_original(model)
+    _install_carbon_policy(model)
     body = (
         "<resource name='onshore carbon-storage'>"
         "<subresource name='onshore carbon-storage'>"
@@ -613,9 +958,12 @@ def test_missing_unit_is_json_null_not_empty_string(model):
 
 
 
-def _http_preflight(model: str) -> dict:
+def _http_preflight(model: str, *, fast_mode: bool | None = None) -> dict:
+    url = f"/api/profiles/{model}/run-preflight"
+    if fast_mode is not None:
+        url += f"?fast_mode={'true' if fast_mode else 'false'}"
     with TestClient(main.app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1") as client:
-        response = client.get(f"/api/profiles/{model}/run-preflight")
+        response = client.get(url)
     assert response.status_code == 200, response.text
     return response.json()["data"]
 
@@ -780,6 +1128,7 @@ def _reject_json_constant(value: str):
 ])
 def test_unrepresentable_capacity_is_consistent_in_json_http_and_manifest(model, bad_grades):
     _install_original(model)
+    _install_carbon_policy(model)
     path = _write_source(model, _scenario(_region("YN", bad_grades)), "huge.xml")
     _add_component(model, "huge.xml", "huge")
     direct = ccs_storage.assess([config.PATHS.baseline_xml / "Cstorage_CHINA.xml", path])
