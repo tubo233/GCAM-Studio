@@ -26,7 +26,7 @@ function ValueInput({
 }: {
   row: ParamRow
   disabled: boolean
-  onSave: (row: ParamRow, value: string) => void
+  onSave: (row: ParamRow, value: string) => Promise<boolean>
 }) {
   const serverValue = row.value == null ? '' : String(row.value)
   const [draft, setDraft] = useState(serverValue)
@@ -41,7 +41,10 @@ function ValueInput({
       setDraft(serverValue)
       return
     }
-    onSave(row, next)
+    // 没存上（本机限制、情景在运行等）就退回原值，提示由保存方给出
+    onSave(row, next).then((ok) => {
+      if (!ok) setDraft(serverValue)
+    })
   }
 
   return (
@@ -91,7 +94,7 @@ export default function RowsTable({
   selection: React.Key[]
   onSelectionChange: (keys: React.Key[]) => void
   onSelectRow: (row: ParamRow) => void
-  onSaveRow: (row: ParamRow, value: string) => void
+  onSaveRow: (row: ParamRow, value: string) => Promise<boolean>
   onBatch: (op: BatchOp, operand: string) => void
   busy: boolean
   rangeText: string

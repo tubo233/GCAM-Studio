@@ -148,7 +148,7 @@ export function normalizeNodes(raw: any): SectorNode[] {
       children: Array.isArray(item.children) ? normalizeNodes(item.children) : undefined,
       sources: strings(item.sources),
       fields: strings(item.fields),
-      suppliesectors: strings(item.supplysectors),
+      supplysectors: strings(item.supplysectors),
       subsectors: strings(item.subsectors),
       technologies: typeof item.technologies === 'number' ? item.technologies : undefined,
       rows: typeof item.rows === 'number' ? item.rows : undefined,

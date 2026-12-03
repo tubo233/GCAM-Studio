@@ -8,6 +8,7 @@ import InputChanges, {
   failure,
   filename,
   locationLabel,
+  notifySaveFailure,
   useInputVersion,
 } from '../components/InputChanges'
 import PolicyFileEditor, { type PolicyDraft } from '../components/PolicyFileEditor'
@@ -406,9 +407,8 @@ export function ParameterGrid({
       savedTimer.current = window.setTimeout(() => setSavedId(''), 1600)
       changed()
     } catch (e: any) {
-      // 有任务在跑时后端回 409（code: busy），提示原因并退回原值
-      if (e?.response?.status === 409) message.warning(failure(e))
-      else message.error(failure(e))
+      // 局域网写入（403）或有任务在跑（409）时提示原因，并退回原值
+      notifySaveFailure(e)
     } finally {
       dropDraft(row.id)
       setSavingId((cur) => (cur === row.id ? '' : cur))
@@ -429,7 +429,7 @@ export function ParameterGrid({
       changed()
       message.success('已保存到当前情景')
     } catch (e) {
-      message.error(failure(e))
+      notifySaveFailure(e)
     } finally {
       setBusy(false)
     }
@@ -628,8 +628,12 @@ export function ParameterGrid({
                 title: `清除 ${filename(source)} 的 ${data.overrides} 项指定值？`,
                 okText: '恢复随源数据更新',
                 onOk: async () => {
-                  await apiPut(`/api/profiles/${pid}/parameter-rows`, { source, clear: true })
-                  changed()
+                  try {
+                    await apiPut(`/api/profiles/${pid}/parameter-rows`, { source, clear: true })
+                    changed()
+                  } catch (e) {
+                    notifySaveFailure(e)
+                  }
                 },
               })
             }

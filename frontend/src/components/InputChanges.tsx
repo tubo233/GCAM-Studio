@@ -1,11 +1,21 @@
 import React, { useEffect, useState } from 'react'
-import { Alert, Button, Card, Space, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Space, Tag, Typography, message } from 'antd'
 import { ArrowRightOutlined, DownOutlined, ReloadOutlined, UpOutlined } from '@ant-design/icons'
 import { apiGet, apiPost } from '../api'
 
 export const changed = () => window.dispatchEvent(new Event('scenario-input-saved'))
 export const filename = (s: string) => s.split(/[\\/]/).pop() || s
 export const failure = (e: any) => e.response?.data?.detail || e.message || '读取失败'
+/**
+ * 保存参数被拒绝时说明原因：403 是从局域网另一台电脑写入，409 是这个情景有任务在排队或运行。
+ * 后端这两处的原文是通用写法（提到 JDK 路径、Profile），这里换成参数页的说法；其他错误照原文显示。
+ */
+export const notifySaveFailure = (e: any) => {
+  const status = e?.response?.status
+  if (status === 403) message.warning('只能在本机修改参数：请在运行模型的那台电脑上操作。')
+  else if (status === 409) message.warning('情景正在运行，暂不能修改：等排队或运行结束后再保存。')
+  else message.error(failure(e))
+}
 export const locationLabel = (r: any) =>
   [
     r.region === 'SC' ? '四川 (SC)' : r.region === 'CQ' ? '重庆 (CQ)' : r.region,

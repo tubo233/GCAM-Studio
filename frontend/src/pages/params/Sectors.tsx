@@ -3,7 +3,7 @@ import { Dropdown, Input, Select, message } from 'antd'
 import { SearchOutlined } from '@ant-design/icons'
 import { useSearchParams } from 'react-router-dom'
 import { apiGet, apiPut } from '../../api'
-import { changed, failure, filename, useInputVersion } from '../../components/InputChanges'
+import { changed, failure, filename, notifySaveFailure, useInputVersion } from '../../components/InputChanges'
 import { PARAM_CATEGORIES } from './sectors/categories'
 import { PROVINCES } from './sectors/regions'
 import SectorTree, { findNodePath, type TreeState } from './sectors/SectorTree'
@@ -326,7 +326,8 @@ export default function Sectors({ pid }: { pid: string }) {
   }, [pid, sourcesKey, fieldParam, filtersKey, region, year, search, page, version])
 
   /* ---------- 保存 ---------- */
-  const save = async (updates: { row: ParamRow; value: string }[]) => {
+  /** 返回是否保存成功：失败时单元格要退回原值，不能留着没存上的数字 */
+  const save = async (updates: { row: ParamRow; value: string }[]): Promise<boolean> => {
     const bySource = new Map<string, { id: string; before: string; value: string }[]>()
     updates.forEach((item) => {
       const source = String(item.row.__source || '')
@@ -335,7 +336,7 @@ export default function Sectors({ pid }: { pid: string }) {
       list.push({ id: item.row.id, before: item.row.value, value: item.value })
       bySource.set(source, list)
     })
-    if (!bySource.size) return
+    if (!bySource.size) return false
     setBusy(true)
     try {
       for (const [source, list] of bySource) {
@@ -344,16 +345,16 @@ export default function Sectors({ pid }: { pid: string }) {
       changed()
       setSelection([])
       message.success('已保存到当前情景')
+      return true
     } catch (e) {
-      message.error(failure(e))
+      notifySaveFailure(e)
+      return false
     } finally {
       setBusy(false)
     }
   }
 
-  const saveRow = (row: ParamRow, value: string) => {
-    save([{ row, value }])
-  }
+  const saveRow = (row: ParamRow, value: string) => save([{ row, value }])
 
   const batch = (op: BatchOp, operand: string) => {
     const chosen = rows.filter((row) => selection.includes(row.id))
@@ -412,9 +413,11 @@ export default function Sectors({ pid }: { pid: string }) {
   const title =
     treeState === 'ready'
       ? node?.label || '部门与技术'
-      : activeSources[0]
-        ? filename(activeSources[0])
-        : '按来源文件浏览'
+      : treeState === 'loading'
+        ? '部门与技术'
+        : activeSources[0]
+          ? filename(activeSources[0])
+          : '按来源文件浏览'
   const crumb =
     treeState === 'ready'
       ? [
@@ -424,12 +427,17 @@ export default function Sectors({ pid }: { pid: string }) {
         ]
           .filter(Boolean)
           .join(' · ')
-      : '按来源文件浏览参数 · 部门树需要后端 0.3 支持'
+      : treeState === 'loading'
+        ? // 部门树只缓存在内存里：每次启动后第一次打开要扫描全部输入文件（实测约 2.5 分钟），之后不到 1 秒
+          '正在读取部门树，启动后第一次打开要扫描全部输入文件，可能需要几分钟'
+        : '部门树没有读到，先按来源文件浏览参数'
 
   const emptyText = !sourceList.length
-    ? treeState === 'ready'
-      ? '该节点在当前配置里没有可编辑的参数文件'
-      : '没有读到可编辑的参数来源文件，请检查当前情景的配置'
+    ? treeState === 'loading'
+      ? '正在读取部门树…'
+      : treeState === 'ready'
+        ? '该节点在当前配置里没有可编辑的参数文件'
+        : '没有读到可编辑的参数来源文件，请检查当前情景的配置'
     : '当前筛选下没有参数'
 
   if (!pid) {
