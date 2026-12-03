@@ -43,7 +43,7 @@ from .services import agent_export as export_svc
 from .services import agent_previews
 from .services import agent_reports
 from .services import files as files_svc
-from .services import input_history, parameter_editor, gcam_run, jobs, preflight, policy_markets, profiles, provincial_integration, queries, r_build, scenario_config
+from .services import component_detail, input_history, model_lineage, parameter_editor, gcam_run, jobs, preflight, policy_markets, profiles, provincial_integration, queries, r_build, scenario_config
 from .services.data_migrate import DataMigrateError, migrate_data_dir, same_data_dir
 from .services.processes import JobCancelled
 from .services.diagnostics import tool_checks
@@ -469,6 +469,12 @@ def api_profile_markets(pid: str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- catalog
+@app.get("/api/model/lineage")
+def api_model_lineage(xml: str = "") -> dict[str, Any]:
+    """Best-effort source lineage for a generated gcamdata XML file."""
+    return _ok(model_lineage.lineage_for_xml(xml))
+
+
 @app.get("/api/catalog")
 def api_catalog(force: bool = False) -> dict[str, Any]:
     return _ok(catalog_svc.build_catalog(force=force))
@@ -930,7 +936,153 @@ def api_get_config(pid: str) -> dict[str, Any]:
     return _ok(out)
 
 
-@app.put("/api/profiles/{pid}/config")
+@app.get("/api/profiles/{pid}/config/components/detail")
+def api_config_component_detail(pid: str) -> dict[str, Any]:
+    """Ordered component rows, including components disabled in comments."""
+    _require_profile(pid)
+    return _ok(component_detail.component_details(pid))
+
+
+def _explicit_component_edit(components: list[Any]) -> bool:
+    """True when the client sent the new full-edit protocol.
+
+    The presence of a ``commented`` key (even ``false``) means the client
+    knows about disabled rows and the list is authoritative.  Old clients omit
+    the key entirely; their requests must keep existing comments untouched.
+    """
+    return any(
+        isinstance(item, dict)
+        and "commented" in item
+        and item.get("commented") is not None
+        for item in components
+    )
+
+
+def _normalise_components(components: Any) -> list[dict[str, Any]]:
+    if not isinstance(components, list):
+        raise HTTPException(400, "components 必须是由对象组成的列表。")
+    rows: list[dict[str, Any]] = []
+    for position, item in enumerate(components, 1):
+        if not isinstance(item, dict):
+            raise HTTPException(400, f"第 {position} 个组件条目无效：应为 JSON 对象。")
+        name = item.get("name")
+        value = item.get("value")
+        if not isinstance(name, str) or not isinstance(value, str) or not value.strip():
+            raise HTTPException(400, f"第 {position} 个组件条目无效：name 和 value 必须是非空字符串。")
+        commented = item.get("commented", False)
+        if isinstance(commented, str):
+            lowered = commented.strip().lower()
+            if lowered in ("1", "true", "yes", "on"):
+                commented = True
+            elif lowered in ("", "0", "false", "no", "off"):
+                commented = False
+            else:
+                raise HTTPException(400, f"第 {position} 个组件的 commented 必须是布尔值。")
+        elif isinstance(commented, int) and not isinstance(commented, bool):
+            commented = bool(commented)
+        elif not isinstance(commented, bool):
+            raise HTTPException(400, f"第 {position} 个组件的 commented 必须是布尔值。")
+        rows.append({"name": name, "value": value, "commented": bool(commented)})
+    return rows
+
+
+def _comment_text(element) -> str:
+    """Serialise ``<Value ...>path</Value>`` as comment body ``Value ...>path</Value``."""
+    raw = component_detail.disabled_value_markup(element)
+    if raw.startswith("<") and raw.endswith(">"):
+        return raw[1:-1]
+    return raw
+
+
+def _disabled_comment(name: str, value: str, attrs: dict[str, Any] | None = None) -> etree._Comment:
+    element = etree.Element("Value")
+    for key, attribute_value in (attrs or {}).items():
+        element.set(key, str(attribute_value))
+    element.set("name", name)
+    element.text = value
+    return etree.Comment(_comment_text(element))
+
+
+def _component_entries(comps) -> tuple[list[dict[str, Any]], list[tuple[Any, int]]]:
+    """Split ``ScenarioComponents`` children into components and explanations.
+
+    Explanations keep the number of component entries that preceded them so a
+    rewrite can restore them at the same relative position.
+    """
+    entries: list[dict[str, Any]] = []
+    explanations: list[tuple[Any, int]] = []
+    for node, entry in component_detail.iter_component_entries(comps):
+        if entry is None:
+            explanations.append((node, len(entries)))
+        else:
+            entries.append({"node": node, **entry})
+    return entries, explanations
+
+
+def _take_entry(entries: list[dict[str, Any]], used: set[int],
+                row: dict[str, Any]) -> dict[str, Any] | None:
+    """Reuse the same named component first, even when its state changed."""
+    name, value, commented = row["name"], row["value"], row["commented"]
+
+    def take(predicate) -> dict[str, Any] | None:
+        for index, entry in enumerate(entries):
+            if index not in used and predicate(entry):
+                used.add(index)
+                return entry
+        return None
+
+    return (
+        take(lambda entry: entry["name"] == name and entry["value"] == value and entry["commented"] == commented)
+        or take(lambda entry: entry["name"] == name and entry["value"] == value)
+        or take(lambda entry: entry["value"] == value and entry["commented"] == commented)
+        or take(lambda entry: entry["value"] == value)
+        or (take(lambda entry: entry["name"] == name and entry["commented"] == commented)
+            if name else None)
+    )
+
+
+def _node_for_row(row: dict[str, Any], entry: dict[str, Any] | None):
+    name, value, commented = row["name"], row["value"], row["commented"]
+    if not commented:
+        if entry is not None and not entry["commented"]:
+            node = deepcopy(entry["node"])
+        else:
+            node = etree.Element("Value")
+            for key, attribute_value in ((entry or {}).get("attrs") or {}).items():
+                node.set(key, str(attribute_value))
+        node.set("name", name)
+        node.text = value
+        return node
+
+    if entry is not None and entry["commented"] and entry["name"] == name and entry["value"] == value:
+        return deepcopy(entry["node"])
+    attrs = (entry or {}).get("attrs") or {}
+    return _disabled_comment(name, value, attrs)
+
+
+def _rebuild_component_nodes(comps, rows: list[dict[str, Any]]) -> None:
+    """Write an explicit full component list in order, preserving everything else."""
+    entries, explanations = _component_entries(comps)
+    used: set[int] = set()
+    built: list[Any] = []
+    anchored: dict[int, list[Any]] = defaultdict(list)
+    for comment, anchor in explanations:
+        anchored[min(anchor, len(rows))].append(deepcopy(comment))
+    for position in range(len(rows) + 1):
+        built.extend(anchored.get(position, []))
+        if position < len(rows):
+            entry = _take_entry(entries, used, rows[position])
+            built.append(_node_for_row(rows[position], entry))
+    for child in list(comps):
+        comps.remove(child)
+    comps.text = None
+    for node in built:
+        node.tail = None
+        comps.append(node)
+
+
+
+@app.put("/api/profiles/{pid}/config", dependencies=[Depends(_require_local)])
 def api_put_config(pid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _require_profile(pid)
     _require_idle_profile(pid)
@@ -957,22 +1109,30 @@ def api_put_config(pid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]
     if comps is None and body.get("components"):
         comps = etree.SubElement(root, "ScenarioComponents")
     if comps is not None and "components" in body:
-        existing = comps.findall("Value")
-        by_path = defaultdict(deque)
-        for el in existing:
-            by_path[el.text or ""].append(el)
-        ordered = []
-        for item in body["components"]:
-            value = item.get("value", "")
-            el = deepcopy(by_path[value].popleft()) if by_path[value] else etree.Element("Value")
-            el.set("name", item.get("name", ""))
-            el.text = value
-            ordered.append(el)
-        for old, new in zip(existing, ordered):
-            comps.replace(old, new)
-        for old in existing[len(ordered):]:
-            comps.remove(old)
-        comps.extend(ordered[len(existing):])
+        raw_components = body["components"]
+        if not isinstance(raw_components, list):
+            raise HTTPException(400, "components 必须是由对象组成的列表。")
+        explicit = _explicit_component_edit(raw_components)
+        rows = _normalise_components(raw_components)
+        if explicit:
+            _rebuild_component_nodes(comps, rows)
+        else:
+            existing = comps.findall("Value")
+            by_path = defaultdict(deque)
+            for el in existing:
+                by_path[el.text or ""].append(el)
+            ordered = []
+            for item in rows:
+                value = item["value"]
+                el = deepcopy(by_path[value].popleft()) if by_path[value] else etree.Element("Value")
+                el.set("name", item["name"])
+                el.text = value
+                ordered.append(el)
+            for old, new in zip(existing, ordered):
+                comps.replace(old, new)
+            for old in existing[len(ordered):]:
+                comps.remove(old)
+            comps.extend(ordered[len(existing):])
     for tag, key in (("Strings", "strings"), ("Bools", "bools"), ("Ints", "ints"), ("Doubles", "doubles")):
         parent = root.find(f"./{tag}")
         if parent is None:
