@@ -907,5 +907,16 @@
 "water/Vassolo_mfg_water.csv":{"t":"各洲制造业用水汇总","u":"Mm³/年","m":"water","y":0},
 "water/water_td_sectors.csv":{"t":"供水输配部门与水类型映射","u":"—","m":"water","y":0},
 "water/xanthos_accessible_water.csv":{"t":"Xanthos流域可用径流量","u":"km³/年","m":"water","y":1},
-"water/xanthos_basin_runoff.csv":{"t":"Xanthos流域最大径流量","u":"km³/年","m":"water","y":1}
+"water/xanthos_basin_runoff.csv":{"t":"Xanthos流域最大径流量","u":"km³/年","m":"water","y":1},
+"aglu/FAO/GCAMFAOSTAT_AnimalStock.csv.gz":{"t":"FAO 牲畜存栏量","u":"头、千头或数量（No）","m":"aglu","y":1},
+"aglu/FAO/GCAMFAOSTAT_BiTrade.csv.gz":{"t":"FAO 双边农产品贸易","u":"千吨","m":"aglu","y":1},
+"aglu/FAO/GCAMFAOSTAT_FBSH_CB.csv.gz":{"t":"FAO 食物平衡表（历史）","u":"千吨","m":"aglu","y":1},
+"aglu/FAO/GCAMFAOSTAT_FodderProdArea.csv.gz":{"t":"FAO 饲料作物产量与面积","u":"千吨或千公顷","m":"aglu","y":1},
+"aglu/FAO/GCAMFAOSTAT_MacroNutrientRate.csv.gz":{"t":"FAO 宏量营养素含量","u":"cal/g 或脂肪/蛋白质百分比","m":"aglu","y":0},
+"aglu/FAO/GCAMFAOSTAT_NonFodderProdArea.csv.gz":{"t":"FAO 非饲料作物产量与面积","u":"千吨或千公顷","m":"aglu","y":1},
+"aglu/FAO/GCAMFAOSTAT_ProdPrice.csv.gz":{"t":"FAO 生产者价格","u":"吨或美元","m":"aglu","y":1},
+"aglu/FAO/GCAMFAOSTAT_SUA.csv.gz":{"t":"FAO 供给利用账户（SUA）","u":"千吨","m":"aglu","y":1},
+"emissions/EPA/EPA_2019_MACC_raw.csv.gz":{"t":"EPA 2019 非 CO₂ 减排成本曲线（原始）","u":"随变量（价格与数量）","m":"emissions","y":1},
+"emissions/EPA/EPA_2019_raw.csv.gz":{"t":"EPA 2019 非 CO₂ 排放（原始）","u":"MtCO₂e","m":"emissions","y":1},
+"socioeconomics/SSP/SSP_database_2024.csv.gz":{"t":"SSP 数据库 2024 版","u":"随变量（见 Unit 列）","m":"socio","y":1}
 }

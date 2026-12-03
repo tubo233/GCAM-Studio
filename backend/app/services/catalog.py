@@ -81,6 +81,18 @@ def _has_current_fields(item: dict[str, Any]) -> bool:
     return all(key in item for key in required)
 
 
+def _current_module_id(rel: str, suffix: str) -> str | None:
+    """Classify with the mapping table currently shipped with the backend.
+
+    Classification is not part of the file's stat signature: a cache written
+    before the mapping table gained entries must be repaired without re-reading
+    the CSV.
+    """
+    if suffix == ".xlsx":
+        return None
+    return model_modules.classify_source_file(rel)
+
+
 def _source_item(path: Path, rel: str, suffix: str, stat: os.stat_result) -> dict[str, Any]:
     parts = rel.split("/")
     module = parts[0] if len(parts) > 1 else "common"
@@ -90,7 +102,7 @@ def _source_item(path: Path, rel: str, suffix: str, stat: os.stat_result) -> dic
         "path": rel,
         "module": module,
         "module_label": MODULE_LABELS.get(module, module),
-        "module_id": None if suffix == ".xlsx" else model_modules.classify_source_file(rel),
+        "module_id": _current_module_id(rel, suffix),
         "subdir": "/".join(parts[1:-1]),
         "name": path.name,
         "size": stat.st_size,
@@ -148,6 +160,12 @@ def _refresh_source_files(previous: list[dict[str, Any]] | None) -> tuple[list[d
         seen.add(rel)
         old = known.get(rel)
         if old is not None and _has_current_fields(old) and _same_file_state(old, stat):
+            # Reuse the cached parse (rows/columns/metadata) but never a stale
+            # module id: the mapping table ships with the code, not the data.
+            module_id = _current_module_id(rel, path.suffix.lower())
+            if old.get("module_id") != module_id:
+                old = {**old, "module_id": module_id}
+                changed = True
             items.append(old)
             continue
         items.append(_source_item(path, rel, path.suffix.lower(), stat))
