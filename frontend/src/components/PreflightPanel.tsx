@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Alert, Space, Typography } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import type { PreflightFix, PreflightIssue, PreflightReport } from '../types'
-import { fixToPath, issueFixes } from '../utils/fixTargets'
+import { fixToPath, issueFixes, splitIssueMessage } from '../utils/fixTargets'
 import './PreflightPanel.css'
 
 const { Text } = Typography
@@ -77,7 +77,7 @@ function FixButtons({ issue }: { issue: PreflightIssue }) {
   return (
     <div className="pfx-actions">
       <button type="button" className="pfx-primary" onClick={() => go(primary)}>
-        去修改：{primary.label}
+        去修改：{primary.label} →
       </button>
       {others.map((fix, index) => (
         <button
@@ -95,11 +95,11 @@ function FixButtons({ issue }: { issue: PreflightIssue }) {
 
 /** 必须处理的问题：正文 + 处理建议 + 去修改按钮。 */
 function ErrorIssue({ issue }: { issue: PreflightIssue }) {
-  const hint = issueHint(issue)
+  const { title, detail } = splitIssueMessage(issue.message, issueHint(issue))
   return (
     <div>
-      <p className="pfx-issue__text">{issue.message}</p>
-      <HintText text={hint} />
+      <p className="pfx-issue__text pfx-issue__text--title">{title}</p>
+      <HintText text={detail} />
       <FixButtons issue={issue} />
     </div>
   )

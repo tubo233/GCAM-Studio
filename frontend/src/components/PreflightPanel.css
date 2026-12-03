@@ -13,6 +13,11 @@
   color: var(--gs-err-ink);
 }
 
+/* 画板 PreflightFix：问题第一句作标题（500 字重），其余进灰色正文 */
+.pfx-issue__text--title {
+  font-weight: 500;
+}
+
 /* 处理建议：默认两行，超出用「展开 / 收起」 */
 .pfx-hint {
   margin: 3px 0 0;

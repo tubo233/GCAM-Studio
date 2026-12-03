@@ -35,7 +35,7 @@ import { useWorkflowStatus } from '../context/WorkflowStatusContext'
 import LogConsole from '../components/LogConsole'
 import { StepHeader } from '../components/WorkflowChrome'
 import { describeRunStatus, toneClass } from '../utils/runStatus'
-import { fixToPath, issueFixes } from '../utils/fixTargets'
+import { fixToPath, issueFixes, splitIssueMessage } from '../utils/fixTargets'
 import type { Job, PreflightFix, PreflightIssue, PreflightReport, RunInfo } from '../types'
 import '../components/PreflightPanel.css'
 
@@ -204,7 +204,7 @@ function IssueFixButtons({ issue }: { issue: PreflightIssue }) {
   return (
     <div className="pfx-actions">
       <button type="button" className="pfx-primary" onClick={() => go(primary)}>
-        去修改：{primary.label}
+        去修改：{primary.label} →
       </button>
       {others.map((fix, index) => (
         <button
@@ -1012,15 +1012,32 @@ export default function Runs() {
             </div>
 
             {pfBlocking ? (
-              <div className="pfx-issues" role="alert">
-                {pfErrors.map((issue, index) => (
-                  <div key={`${issue.code}-${index}`}>
-                    <p className="pfx-issue__text">{issue.message}</p>
-                    <IssueHint text={issueHint(issue)} />
-                    <IssueFixButtons issue={issue} />
-                  </div>
-                ))}
-              </div>
+              <>
+                <div className="pfx-issues" role="alert">
+                  {pfErrors.map((issue, index) => {
+                    const { title, detail } = splitIssueMessage(issue.message, issueHint(issue))
+                    return (
+                      <div key={`${issue.code}-${index}`}>
+                        <p className="pfx-issue__text pfx-issue__text--title">{title}</p>
+                        <IssueHint text={detail} />
+                        <IssueFixButtons issue={issue} />
+                      </div>
+                    )
+                  })}
+                </div>
+                {/* 画板 PreflightFix：必须处理的问题之下，照常列出提醒项和「去看看」 */}
+                {pfWarnings.length > 0 && (
+                  <ul className="pfx-list">
+                    {pfWarnings.map((issue, index) => (
+                      <li className="pfx-warn" key={`${issue.code}-${index}`}>
+                        <span className="gs-runs__pf-dot" aria-hidden="true" />
+                        <span className="pfx-warn__text">{issue.message}</span>
+                        <ReminderFixButton issue={issue} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
             ) : pfReminders.length > 0 ? (
               <ul className="pfx-list">
                 {pfReminders.map((issue, index) => (

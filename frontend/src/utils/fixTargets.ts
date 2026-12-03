@@ -123,3 +123,16 @@ export function issueFixes(issue: PreflightIssue): PreflightFix[] {
       return []
   }
 }
+
+/**
+ * 画板 PreflightFix：问题的第一句作醒目的标题，其余说明与处理建议合成灰色正文（默认两行，可展开）。
+ * 没有句号或只有一句时，整条作标题，正文只放处理建议。
+ */
+export function splitIssueMessage(message: string, hint?: string): { title: string; detail: string } {
+  const text = String(message || '').trim()
+  const cut = text.indexOf('。')
+  const title = cut >= 0 && cut < text.length - 1 ? text.slice(0, cut + 1) : text
+  const rest = cut >= 0 && cut < text.length - 1 ? text.slice(cut + 1).trim() : ''
+  const detail = [rest, String(hint || '').trim()].filter(Boolean).join(' ')
+  return { title, detail }
+}
