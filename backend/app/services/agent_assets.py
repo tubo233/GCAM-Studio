@@ -19,9 +19,11 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import math
 import re
 import shutil
+import threading
 import unicodedata
 import uuid
 import zipfile
@@ -30,7 +32,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..config import PATHS
+from ..config import PATHS, chat_template_file
+
+LOG = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_EXCERPT_CHARS = 6000
@@ -162,6 +166,33 @@ def _read_index(kind: str) -> list[dict[str, Any]]:
     except (ValueError, OSError):
         return []
     return data if isinstance(data, list) else []
+
+
+def _read_index_strict(kind: str) -> list[dict[str, Any]] | None:
+    """Read an existing index without treating corruption as an empty library.
+
+    ``_read_index`` is deliberately tolerant for ordinary listing.  Destructive
+    callers such as the legacy migration must not confuse "unreadable" with
+    "empty" and overwrite a user's library, so they use this reader and skip
+    when it returns ``None``.
+    """
+    path = _index_path(kind)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None
+    if not isinstance(data, list):
+        return None
+    if not all(
+        isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and bool(item.get("id"))
+        for item in data
+    ):
+        return None
+    return data
 
 
 def _write_index(kind: str, items: list[dict[str, Any]]) -> None:
@@ -963,6 +994,21 @@ class CorrectionHit:
     scenario: str = ""
 
 
+def correction_identity(row: dict[str, Any]) -> tuple[str, str, str, str, int] | None:
+    """The exact source-cell key a correction row targets, or ``None``.
+
+    This is the single definition shared by the apply path and the read-only
+    preview so both agree on grain: metric, unit, region, sector and year.
+    """
+    year = _to_year(row.get("year"))
+    value = _finite_number(row.get("value"))
+    unit = _norm_unit(row.get("unit"))
+    metric = _norm_metric(row.get("metric"))
+    if year is None or value is None or not metric or not unit:
+        return None
+    return (metric, unit, _norm_metric(row.get("region")), _norm_metric(row.get("sector")), year)
+
+
 def _index_corrections() -> dict[tuple[str, str, str, str, int], list[tuple[dict, dict]]]:
     index: dict[tuple[str, str, str, str, int], list[tuple[dict, dict]]] = {}
     for meta in _read_index("corrections"):
@@ -970,13 +1016,9 @@ def _index_corrections() -> dict[tuple[str, str, str, str, int], list[tuple[dict
             continue
         payload = load_correction(str(meta.get("id") or "")) or {}
         for row in payload.get("rows", []):
-            year = _to_year(row.get("year"))
-            value = _finite_number(row.get("value"))
-            unit = _norm_unit(row.get("unit"))
-            metric = _norm_metric(row.get("metric"))
-            if year is None or value is None or not metric or not unit:
+            key = correction_identity(row)
+            if key is None:
                 continue
-            key = (metric, unit, _norm_metric(row.get("region")), _norm_metric(row.get("sector")), year)
             index.setdefault(key, []).append((meta, row))
     return index
 
@@ -1011,6 +1053,63 @@ def _axis_scope(dimensions: dict[str, Any], keys: tuple[str, ...]) -> tuple[str,
     return shown, _norm_metric(shown), level
 
 
+def _source_cell_scope(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """Return the correction-compatible grain of one source cell, or a reason.
+
+    Applying a correction and previewing it must agree on what counts as the
+    same grain.  Both call this read-only predicate, which encodes the existing
+    apply rules: no extra detailed dimensions (the correction schema cannot
+    describe them), one unambiguous region/sector hierarchy, an explicit and
+    unambiguous unit, and a finite original value.
+    """
+    if row.get("aggregation") not in (None, "source_cell") or "original_value" in row:
+        return None, "aggregation"
+    dimensions = row.get("dimensions")
+    if not isinstance(dimensions, dict):
+        # Display group labels alone do not identify geographic scope.
+        dimensions = {k: row[k] for k in (*_REGION_KEYS, *_SECTOR_KEYS, "scenario") if k in row}
+        if not any(k in dimensions for k in (*_REGION_KEYS, *_SECTOR_KEYS)):
+            return None, "no_scope"
+    dimensions = {str(k).casefold().strip(): v for k, v in dimensions.items()}
+    # The correction schema cannot distinguish extra detailed dimensions.
+    if any(v and _norm_metric(v) not in AGGREGATE_LABELS for k, v in dimensions.items()
+           if k not in (*_REGION_KEYS, *_SECTOR_KEYS, "scenario")):
+        return None, "unsupported_dimension"
+    region = _axis_scope(dimensions, _REGION_KEYS)
+    if region is None:
+        return None, "region_ambiguous"
+    sector = _axis_scope(dimensions, _SECTOR_KEYS)
+    if sector is None:
+        return None, "sector_ambiguous"
+    year = _to_year(row.get("year"))
+    if year is None:
+        return None, "invalid_year"
+    section = str(row.get("section") or "")
+    unit = _norm_unit(row.get("unit") or row.get("Units") or row.get("units") or "")
+    scope = {
+        "metric": _norm_metric(section),
+        "section": section,
+        "unit": unit,
+        "region": region[0],
+        "region_norm": region[1],
+        "region_level": region[2],
+        "sector": sector[0],
+        "sector_norm": sector[1],
+        "sector_level": sector[2],
+        "year": year,
+        "original": _finite_number(row.get("value")),
+        "scenario": str(dimensions.get("scenario") or "").strip(),
+    }
+    if row.get("__unit_conflict"):
+        # Keep the grain so the preview can attribute the conflict to this cell.
+        return scope, "ambiguous_unit"
+    if not unit:
+        return scope, "missing_unit"
+    if scope["original"] is None:
+        return scope, "missing_data"
+    return scope, None
+
+
 def apply_corrections_long(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[CorrectionHit]]:
     """Correct source cells with exact section, unit, geography, sector and year."""
     candidates = _index_corrections()
@@ -1020,53 +1119,37 @@ def apply_corrections_long(rows: list[dict[str, Any]]) -> tuple[list[dict[str, A
     patched: list[dict[str, Any]] = []
     for row in rows:
         patched.append(row)
-        if row.get("aggregation") not in (None, "source_cell") or "original_value" in row:
+        scope, reason = _source_cell_scope(row)
+        if scope is None or reason is not None:
             continue
-        dimensions = row.get("dimensions")
-        if not isinstance(dimensions, dict):
-            # Display group labels alone do not identify geographic scope.
-            dimensions = {k: row[k] for k in (*_REGION_KEYS, *_SECTOR_KEYS, "scenario") if k in row}
-            if not any(k in dimensions for k in (*_REGION_KEYS, *_SECTOR_KEYS)):
-                continue
-        dimensions = {str(k).casefold().strip(): v for k, v in dimensions.items()}
-        # The correction schema cannot distinguish extra detailed dimensions.
-        if any(v and _norm_metric(v) not in AGGREGATE_LABELS for k, v in dimensions.items()
-               if k not in (*_REGION_KEYS, *_SECTOR_KEYS, "scenario")):
-            continue
-        region = _axis_scope(dimensions, _REGION_KEYS)
-        sector = _axis_scope(dimensions, _SECTOR_KEYS)
-        year = _to_year(row.get("year"))
-        original = _finite_number(row.get("value"))
-        if region is None or sector is None or year is None or original is None:
-            continue
-        section = str(row.get("section") or "")
-        unit = _norm_unit(row.get("unit") or row.get("Units") or row.get("units") or "")
-        if not unit:
-            continue
-        matches = candidates.get((_norm_metric(section), unit, region[1], sector[1], year), [])
+        matches = candidates.get(
+            (scope["metric"], scope["unit"], scope["region_norm"], scope["sector_norm"], scope["year"]),
+            [],
+        )
         if not matches:
             continue
         if len(matches) > 1:
             raise MetricAggregationError(
                 "ambiguous_correction",
-                f"Multiple enabled corrections match {section} ({region[0] or 'all'}, {sector[0] or 'all'}, {year}, {unit}).",
+                f"Multiple enabled corrections match {scope['section']} "
+                f"({scope['region'] or 'all'}, {scope['sector'] or 'all'}, {scope['year']}, {scope['unit']}).",
             )
         meta, correction = matches[0]
         value = float(correction["value"])
-        patched[-1] = {**row, "value": value, "original_value": original}
+        patched[-1] = {**row, "value": value, "original_value": scope["original"]}
         hits.append(CorrectionHit(
-            section=section,
-            region=region[0],
-            region_level=region[2],
-            sector=sector[0],
-            sector_level=sector[2],
-            scenario=str(dimensions.get("scenario") or "").strip(),
-            year=year,
+            section=scope["section"],
+            region=scope["region"],
+            region_level=scope["region_level"],
+            sector=scope["sector"],
+            sector_level=scope["sector_level"],
+            scenario=scope["scenario"],
+            year=scope["year"],
             value=value,
             corrected_value=value,
-            original=original,
-            original_value=original,
-            unit=unit,
+            original=scope["original"],
+            original_value=scope["original"],
+            unit=scope["unit"],
             correction_id=str(meta.get("id") or ""),
             correction_name=str(meta.get("name") or ""),
             source_file=str(meta.get("source_file") or ""),
@@ -1226,25 +1309,35 @@ def parse_template_file(name: str, raw: bytes) -> dict[str, Any]:
     return payload
 
 
-def add_template(name: str, filename: str, raw: bytes) -> dict[str, Any]:
+def add_template(
+    name: str,
+    filename: str,
+    raw: bytes,
+    *,
+    tpl_id: str | None = None,
+    legacy_source: str = "",
+    index: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     _ensure_dirs()
     digest = hashlib.sha256(raw).hexdigest()[:16]
-    tpl_id = f"tpl_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{digest[:6]}"
+    template_id = tpl_id or f"tpl_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{digest[:6]}"
     parsed = parse_template_file(filename, raw)
     payload = {
-        "id": tpl_id,
+        "id": template_id,
         "name": name.strip() or Path(filename).stem,
         "source_file": filename,
         "uploaded_at": _now(),
         **parsed,
     }
-    _write_json(templates_dir() / "parsed" / f"{tpl_id}.json", payload)
-    original = templates_dir() / "originals" / f"{tpl_id}_{Path(filename).name}"
+    _write_json(templates_dir() / "parsed" / f"{template_id}.json", payload)
+    original = templates_dir() / "originals" / f"{template_id}_{Path(filename).name}"
     original.parent.mkdir(parents=True, exist_ok=True)
     original.write_bytes(raw)
-    index = _read_index("templates")
-    index.append({
-        "id": tpl_id,
+    current = _read_index("templates") if index is None else index
+    if any(item.get("id") == template_id for item in current):
+        return payload
+    entry: dict[str, Any] = {
+        "id": template_id,
         "name": payload["name"],
         "source_file": filename,
         "uploaded_at": payload["uploaded_at"],
@@ -1252,9 +1345,122 @@ def add_template(name: str, filename: str, raw: bytes) -> dict[str, Any]:
         "sections": payload.get("sections", [])[:12],
         "columns": (payload.get("table_schema") or {}).get("columns", [])[:20],
         "original": original.name,
-    })
-    _write_index("templates", index)
+    }
+    if legacy_source:
+        entry["legacy_source"] = legacy_source
+    current.append(entry)
+    _write_index("templates", current)
     return payload
+
+
+# --------------------------------------------------------------------------- legacy template migration
+LEGACY_TEMPLATE_ID = "tpl_legacy_chat_template"
+LEGACY_TEMPLATE_NAME = "回答范例（旧）"
+LEGACY_TEMPLATE_SOURCE = "chat/template.txt"
+_LEGACY_TEMPLATE_LOCK = threading.Lock()
+
+
+def _legacy_migration_marker() -> Path:
+    return agent_root() / "migrations" / "legacy_chat_template.json"
+
+
+_MARKER_RESERVED = "reserved"
+_MARKER_COMPLETED = "completed"
+
+
+def _legacy_marker_payload(template_id: str, state: str) -> dict[str, Any]:
+    return {
+        "source": LEGACY_TEMPLATE_SOURCE,
+        "template_id": template_id,
+        "state": state,
+        "imported_at": _now(),
+    }
+
+
+def _legacy_marker_state(marker: Path) -> str | None:
+    """Return ``completed`` only when the marker proves a committed import."""
+    if not marker.is_file():
+        return None
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return _MARKER_RESERVED
+    if isinstance(payload, dict) and payload.get("state") == _MARKER_COMPLETED:
+        return _MARKER_COMPLETED
+    # Markers written before the two-phase state existed were reserved before
+    # the index commit, so they cannot prove success on their own.
+    return _MARKER_RESERVED
+
+
+def _index_legacy_template_id(index: list[dict[str, Any]]) -> str:
+    for item in index:
+        if item.get("legacy_source") == LEGACY_TEMPLATE_SOURCE:
+            return str(item.get("id") or "")
+        if item.get("id") == LEGACY_TEMPLATE_ID:
+            return LEGACY_TEMPLATE_ID
+    return ""
+
+
+def import_legacy_chat_template() -> str | None:
+    """Import ``chat/template.txt`` into the template library exactly once.
+
+    The legacy file is kept in place and is never rewritten here.  The marker
+    has two states: ``reserved`` is written before the index commit and never
+    stands in for success, ``completed`` is written only after the commit.  A
+    crash between the two is healed from the deterministic template id, while
+    a user deleting the imported template later is respected.  An unreadable
+    or structurally invalid index is never treated as an empty library: the
+    migration is skipped and the existing bytes are left untouched.  Failures
+    are logged without file content or paths so startup is never blocked.
+    """
+    try:
+        with _LEGACY_TEMPLATE_LOCK:
+            marker = _legacy_migration_marker()
+            if _legacy_marker_state(marker) == _MARKER_COMPLETED:
+                return None
+            path = chat_template_file()
+            if not path.is_file():
+                return None
+            raw = path.read_bytes()
+            if not raw.strip():
+                return None
+
+            index = _read_index_strict("templates")
+            if index is None:
+                LOG.warning(
+                    "Legacy chat template migration skipped: template index is unreadable or malformed"
+                )
+                return None
+
+            existing_id = _index_legacy_template_id(index)
+            if existing_id:
+                _write_json(marker, _legacy_marker_payload(existing_id, _MARKER_COMPLETED))
+                return existing_id
+
+            # Reserve, commit the index, then mark complete.  If the import
+            # itself fails the reservation is removed so a later startup can
+            # retry; if the process dies after the commit, the next startup
+            # finds the deterministic id and heals the marker without a
+            # duplicate.
+            _write_json(marker, _legacy_marker_payload(LEGACY_TEMPLATE_ID, _MARKER_RESERVED))
+            try:
+                payload = add_template(
+                    LEGACY_TEMPLATE_NAME,
+                    path.name,
+                    raw,
+                    tpl_id=LEGACY_TEMPLATE_ID,
+                    legacy_source=LEGACY_TEMPLATE_SOURCE,
+                    index=index,
+                )
+            except Exception:
+                marker.unlink(missing_ok=True)
+                raise
+            template_id = str(payload.get("id") or LEGACY_TEMPLATE_ID)
+            _write_json(marker, _legacy_marker_payload(template_id, _MARKER_COMPLETED))
+            return template_id
+    except Exception as exc:  # noqa: BLE001 - startup must never be blocked
+        LOG.warning("Legacy chat template migration failed (%s)", type(exc).__name__)
+        return None
 
 
 def delete_template(tpl_id: str) -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from copy import deepcopy
 import inspect
 import io
@@ -39,6 +40,7 @@ from .services import catalog as catalog_svc
 from .services import chat as chat_svc
 from .services import agent_assets as agent_svc
 from .services import agent_export as export_svc
+from .services import agent_previews
 from .services import agent_reports
 from .services import files as files_svc
 from .services import input_history, parameter_editor, gcam_run, jobs, preflight, policy_markets, profiles, provincial_integration, queries, r_build, scenario_config
@@ -60,7 +62,19 @@ def _studio_version() -> str:
         return FALLBACK_VERSION
 
 
-app = FastAPI(title="GCAM-China Studio API", version=_studio_version())
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    # One-shot, idempotent legacy import.  The service swallows and safely
+    # logs its own failures so a missing legacy file or a bad migration record
+    # never prevents the server from starting.
+    try:
+        await asyncio.to_thread(agent_svc.import_legacy_chat_template)
+    except Exception:
+        logging.getLogger(__name__).warning("Legacy chat template migration failed")
+    yield
+
+
+app = FastAPI(title="GCAM-China Studio API", version=_studio_version(), lifespan=_app_lifespan)
 app.router.route_class = Utf8JsonRoute
 
 
@@ -1802,7 +1816,7 @@ async def chat_answer(request: Request, body: dict[str, Any] = Body(...)) -> Str
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@app.get("/api/chat/template")
+@app.get("/api/chat/template", deprecated=True)
 def chat_template(request: Request) -> dict[str, Any]:
     _require_agent_access(request)
     path = chat_template_file()
@@ -1830,7 +1844,7 @@ def _template_text(raw: bytes, suffix: str) -> str:
     return "\n".join(parts)
 
 
-@app.post("/api/chat/template")
+@app.post("/api/chat/template", deprecated=True)
 async def chat_template_upload(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
     _require_agent_config(request)
     suffix = Path(file.filename or "").suffix.lower()
@@ -1857,7 +1871,7 @@ async def chat_template_upload(request: Request, file: UploadFile = File(...)) -
     return _ok({"name": path.name, "chars": len(text), "size": path.stat().st_size})
 
 
-@app.delete("/api/chat/template")
+@app.delete("/api/chat/template", deprecated=True)
 def chat_template_delete(request: Request) -> dict[str, Any]:
     _require_agent_config(request)
     chat_template_file().unlink(missing_ok=True)
@@ -1971,6 +1985,112 @@ def agent_corrections_log(request: Request, limit: int = Query(200, ge=1, le=200
         return _ok({"exists": False, "text": ""})
     lines = text.splitlines()
     return _ok({"exists": True, "text": "\n".join(lines[-limit:])})
+
+
+@app.get("/api/agent/corrections/{corr_id}")
+def agent_correction_detail(request: Request, corr_id: str) -> dict[str, Any]:
+    _require_agent_access(request)
+    payload = agent_svc.load_correction(corr_id)
+    if payload is None:
+        raise HTTPException(404, "校正集不存在。")
+    raw_rows = payload.get("rows")
+    source = str(payload.get("source_file") or "")
+    rows = []
+    metrics: set[str] = set()
+    regions: set[str] = set()
+    years: set[int] = set()
+    for raw in raw_rows if isinstance(raw_rows, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        metric = str(raw.get("metric") or "").strip()
+        region = str(raw.get("region") or "").strip()
+        year = agent_svc._to_year(raw.get("year"))
+        if metric:
+            metrics.add(agent_svc._norm_metric(metric))
+        if region:
+            regions.add(agent_svc._norm_metric(region))
+        if year is not None:
+            years.add(year)
+        rows.append({
+            "metric": metric,
+            "region": region,
+            "year": year if year is not None else raw.get("year"),
+            "value": agent_svc._finite_number(raw.get("value")),
+            "unit": agent_svc._norm_unit(raw.get("unit")),
+            "source": source,
+        })
+    return _ok({
+        "id": str(payload.get("id") or corr_id),
+        "name": str(payload.get("name") or ""),
+        "rows": rows,
+        "coverage": {
+            "metrics": len(metrics),
+            "regions": len(regions),
+            "years": sorted(years),
+        },
+    })
+
+
+@app.get("/api/agent/corrections/{corr_id}/preview")
+def agent_correction_preview(
+    request: Request,
+    corr_id: str,
+    run_id: str = Query(...),
+) -> dict[str, Any]:
+    """Compare corrections with already-archived results; strictly read-only."""
+    _require_agent_access(request)
+    if not run_id.strip():
+        raise CodedHTTPException(400, "invalid_input", "run_id 不能为空。")
+    try:
+        return _ok(agent_previews.preview_correction(corr_id, run_id.strip()))
+    except agent_previews.PreviewError as exc:
+        status = 404 if exc.code in {"correction_not_found", "run_not_found"} else 400
+        raise CodedHTTPException(status, exc.code, exc.detail) from exc
+
+
+@app.get("/api/agent/templates/{tpl_id}")
+def agent_template_detail(request: Request, tpl_id: str) -> dict[str, Any]:
+    _require_agent_access(request)
+    payload = agent_svc.load_template(tpl_id)
+    if payload is None:
+        raise HTTPException(404, "模版不存在。")
+    text = _template_preview_text(payload)
+    schema = payload.get("table_schema")
+    columns = schema.get("columns") if isinstance(schema, dict) else []
+    sections = payload.get("sections")
+    return _ok({
+        "id": str(payload.get("id") or tpl_id),
+        "name": str(payload.get("name") or ""),
+        "sections": [str(item) for item in sections] if isinstance(sections, list) else [],
+        "columns": [str(item) for item in columns] if isinstance(columns, list) else [],
+        "text": text[:4000],
+        "chars": len(text),
+    })
+
+
+def _template_preview_text(payload: dict[str, Any]) -> str:
+    """Build preview text from the parsed payload without re-reading uploads."""
+    text = str(payload.get("text_excerpt") or "")
+    if text:
+        return text
+    parts: list[str] = []
+    sections = payload.get("sections")
+    if isinstance(sections, list):
+        parts.extend(str(item) for item in sections if str(item))
+    schema = payload.get("table_schema")
+    if isinstance(schema, dict):
+        columns = schema.get("columns")
+        if isinstance(columns, list) and columns:
+            parts.append("\t".join(str(item) for item in columns))
+        sample_rows = schema.get("sample_rows")
+        if isinstance(sample_rows, list):
+            for row in sample_rows:
+                if isinstance(row, list):
+                    parts.append("\t".join(str(item) for item in row))
+    style = str(payload.get("style_notes") or "")
+    if style:
+        parts.append(style)
+    return "\n".join(parts)
 
 
 @app.get("/api/agent/reports")
