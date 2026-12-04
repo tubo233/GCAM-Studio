@@ -154,7 +154,7 @@ export default function LanSection({ health, canEdit }: Props) {
 
       {note && <Note tone={note.tone}>{note.text}</Note>}
 
-      <span className="gs-set-version gs-num">{`GCAM-China Studio ${health?.version || '0.2.0'}`}</span>
+      <span className="gs-set-version gs-num">{`GCAM-China Studio ${health?.version || '0.3.0'}`}</span>
     </section>
   )
 }

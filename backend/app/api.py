@@ -51,7 +51,7 @@ from .services.diagnostics import tool_checks
 
 # 版本号以仓库根目录 package.json 为准（启动器显示的也是它），免得多处各改一次。
 # 打包成 exe 后没有 package.json，退回下面的固定值；发版时两处保持一致（有测试核对）。
-FALLBACK_VERSION = "0.2.0"
+FALLBACK_VERSION = "0.3.0"
 
 
 def _studio_version() -> str:

@@ -763,7 +763,7 @@ def _default_fetch_bytes(
     if not _is_allowed_repo_url(url):
         raise ValueError("不允许非 HTTPS 仓库地址。")
     opener = _build_opener(proxy_url)
-    req = urllib.request.Request(url, headers={"User-Agent": "GCAM-Studio/0.2.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "GCAM-Studio/0.3.0"})
     with opener.open(req, timeout=timeout) as resp:
         chunks: list[bytes] = []
         total = 0
@@ -790,7 +790,7 @@ def _default_download_to_part(
     if not _is_allowed_repo_url(url):
         raise ValueError("不允许非 HTTPS 包下载地址。")
     opener = _build_opener(proxy_url)
-    req = urllib.request.Request(url, headers={"User-Agent": "GCAM-Studio/0.2.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "GCAM-Studio/0.3.0"})
     part_path.parent.mkdir(parents=True, exist_ok=True)
     with opener.open(req, timeout=timeout) as resp, part_path.open("wb") as out:
         total = 0

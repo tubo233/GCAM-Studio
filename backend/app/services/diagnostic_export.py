@@ -256,7 +256,7 @@ def _safe_r_version(value: Any) -> str | None:
 
 def _safe_app_version(value: Any) -> str:
     text = str(value or "").strip()
-    return text if _ALLOWED_VERSION_RE.fullmatch(text) else "0.2.0"
+    return text if _ALLOWED_VERSION_RE.fullmatch(text) else "0.3.0"
 
 
 def _safe_int(value: Any, default: int) -> int:
@@ -265,7 +265,7 @@ def _safe_int(value: Any, default: int) -> int:
     return value
 
 
-def build_diagnostics_payload(*, app_version: str = "0.2.0") -> dict[str, Any]:
+def build_diagnostics_payload(*, app_version: str = "0.3.0") -> dict[str, Any]:
     """Build a strict allowlist diagnostic report without personal, path, host, or secret data."""
     settings = _config.SETTINGS
     paths = _config.PATHS
@@ -475,7 +475,7 @@ def register_routes(
     async def get_diagnostics_export(request: Request) -> Response:
         await _enforce_local(request, require_local, check_origin=True)
         try:
-            payload = build_diagnostics_payload(app_version=str(getattr(app, "version", "0.2.0")))
+            payload = build_diagnostics_payload(app_version=str(getattr(app, "version", "0.3.0")))
             content = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
         except DiagnosticApiError:
             raise

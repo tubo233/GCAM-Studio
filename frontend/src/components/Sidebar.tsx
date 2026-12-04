@@ -151,7 +151,7 @@ export default function Sidebar() {
         <span className="gs-side__brand-text">
           <span className="gs-side__brand-name">GCAM-China Studio</span>
           <span className="gs-side__brand-sub">
-            情景与数据工作台 · v{status.health?.version || '0.2.0'}
+            情景与数据工作台 · v{status.health?.version || '0.3.0'}
           </span>
         </span>
       </div>
