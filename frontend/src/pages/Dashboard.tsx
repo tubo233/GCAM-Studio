@@ -490,7 +490,7 @@ export default function Dashboard() {
                   <div key={row.key} className="gs-env__row">
                     <span className="gs-env__icon" aria-hidden="true">
                       {ok ? (
-                        <CheckOutlined style={{ fontSize: 15, color: 'var(--gs-accent)' }} />
+                        <CheckOutlined style={{ fontSize: 15, color: 'var(--gs-ok)' }} />
                       ) : (
                         <CloseOutlined style={{ fontSize: 15, color: 'var(--gs-err)' }} />
                       )}

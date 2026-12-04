@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import OrderedDict
+from contextlib import ExitStack, closing
 from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
+import pickle
+import sqlite3
+from tempfile import TemporaryFile
 from threading import RLock
 
 from lxml import etree
@@ -15,6 +19,19 @@ from ..config import PATHS
 from . import profiles, r_build, scenario_config
 
 EDIT_LOCK = RLock()
+# The ten editable techno-economic fields required by the 0.3 parameter view.
+PARAMETER_FIELDS = (
+    "capital-overnight",
+    "OM-fixed",
+    "OM-var",
+    "input-cost",
+    "efficiency",
+    "coefficient",
+    "share-weight",
+    "lifetime",
+    "income-elasticity",
+    "price-elasticity",
+)
 LABELS = {
     "totalPop": "人口",
     "GDP": "GDP",
@@ -28,8 +45,18 @@ LABELS = {
     "OM-var": "可变运维成本",
     "input-cost": "投入成本",
     "efficiency": "技术效率",
+    "coefficient": "投入系数",
+    "share-weight": "份额权重",
+    "lifetime": "寿命",
+    "income-elasticity": "收入弹性",
+    "price-elasticity": "价格弹性",
     "share-of-sector-output": "部门产出占比",
 }
+EDIT_FORMAT_VERSION = "byte-edit-v1"
+# Full, ordered classification context, shared by row indexing and summaries.
+SECTOR_CONTEXT_KEYS = (
+    "supplysector", "subsector", "technology", "resource", "subresource", "sector",
+)
 
 
 def read_tree(path):
@@ -82,24 +109,34 @@ def _landmark(node):
     )
 
 
-def _row_context(node, parent, ordinal, inherited):
-    tag, attrs = _landmark(node)
+def _row_context(node, landmark, parent, ordinal, inherited, include_path=False):
+    tag, attrs = landmark
     token = json.dumps(
         [parent, tag, attrs, ordinal], ensure_ascii=False, separators=(",", ":")
     )
     key = hashlib.blake2b(token.encode(), digest_size=16).hexdigest()
     context = inherited.copy()
+    if include_path:
+        # Year-independent structural path for series grouping only.
+        normal = tuple(
+            sorted(
+                (k, v)
+                for k, v in node.attrib.items()
+                if k not in ("unit", "units", "year")
+            )
+        )
+        context["_path"] = inherited.get("_path", ()) + ((tag, normal, ordinal),)
     name = node.get("name")
     if name:
-        if tag == "region":
+        local = _local_name(tag)
+        lowered = local.casefold()
+        if lowered == "region":
             context["region"] = name
-        if "sector" in tag:
-            context["sector"] = name
-        if "technology" in tag:
-            context["technology"] = name
-        if "policy" in tag:
+        for field in _structural_context_keys(tag):
+            context[field] = name
+        if "policy" in lowered:
             context["policy"] = name
-        if tag.startswith("input-") or tag.endswith("-input"):
+        if lowered.startswith("input-") or lowered.endswith("-input"):
             context["input"] = name
     if node.get("year"):
         context["year"] = node.get("year")
@@ -113,51 +150,228 @@ def _row_context(node, parent, ordinal, inherited):
     return key, context
 
 
-def _walk(events, wanted, release):
+def _local_name(tag):
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else tag
+
+
+@lru_cache(maxsize=4096)
+def _structural_context_keys(tag: str) -> tuple[str, ...]:
+    """Structural dimensions shared by parameter rows and sector summaries."""
+    lowered = _local_name(tag).casefold()
+    keys = []
+    if "sector" in lowered:
+        keys.append("sector")
+        if "supplysector" in lowered or lowered.endswith("pass-through-sector"):
+            keys.append("supplysector")
+        elif "subsector" in lowered:
+            keys.append("subsector")
+    if "technology" in lowered:
+        keys.append("technology")
+    # GCAM's renewable subresource tag spells out the sub- prefix.
+    if "subresource" in lowered or lowered == "sub-renewable-resource":
+        keys.append("subresource")
+    elif "resource" in lowered:
+        keys.append("resource")
+    return tuple(keys)
+
+
+def _is_input_container(tag):
+    local = _local_name(tag).casefold()
+    return local == "input" or local.endswith("-input")
+
+
+_TREE_MAX_BYTES = 8_000_000
+_CHILD_LANDMARK_LIMIT = 4096
+_PENDING_INPUT_ROWS = 128
+
+
+class _SiblingOrdinals:
+    """Keep exact row IDs even for a flat file with many distinct siblings."""
+
+    def __init__(self):
+        self.spill = None
+
+    def next(self, parent, landmark):
+        counts = parent["children"]
+        ordinal = counts.get(landmark)
+        if ordinal is not None or len(counts) < _CHILD_LANDMARK_LIMIT:
+            ordinal = ordinal or 0
+            counts[landmark] = ordinal + 1
+            return ordinal
+        if self.spill is None:
+            self.spill = sqlite3.connect("")  # A private, temporary on-disk database.
+            self.spill.execute("PRAGMA temp_store=FILE")
+            self.spill.execute("PRAGMA cache_size=-1024")
+            self.spill.execute("PRAGMA journal_mode=OFF")
+            self.spill.execute(
+                "CREATE TABLE siblings (parent TEXT, landmark TEXT, n INTEGER, "
+                "PRIMARY KEY (parent, landmark)) WITHOUT ROWID"
+            )
+        parent["spilled"] = True
+        key = (parent["key"], json.dumps(landmark, ensure_ascii=False))
+        (count,) = self.spill.execute(
+            "INSERT INTO siblings VALUES (?, ?, 1) "
+            "ON CONFLICT (parent, landmark) DO UPDATE SET n=n+1 RETURNING n", key
+        ).fetchone()
+        return count - 1
+
+    def finish(self, entry):
+        if entry.get("spilled"):
+            self.spill.execute("DELETE FROM siblings WHERE parent=?", (entry["key"],))
+
+    def close(self):
+        if self.spill is not None:
+            self.spill.close()
+
+
+class _PendingRows:
+    """Rows waiting for a later market name, in document order."""
+
+    def __init__(self):
+        self.head = []
+        self.tail = None
+
+    def append(self, record):
+        if len(self.head) < _PENDING_INPUT_ROWS:
+            self.head.append(record)
+        else:
+            if self.tail is None:
+                self.tail = TemporaryFile(mode="w+b")
+            pickle.dump(record, self.tail, protocol=pickle.HIGHEST_PROTOCOL)
+
+    def __iter__(self):
+        yield from self.head
+        if self.tail is not None:
+            self.tail.seek(0)
+            while True:
+                try:
+                    yield pickle.load(self.tail)
+                except EOFError:
+                    break
+
+    def close(self):
+        if self.tail is not None:
+            self.tail.close()
+
+
+def _route_input_row(inputs, key, row):
+    if inputs and (
+        "market" not in row or any(entry["pending"] is not None for entry in inputs)
+    ):
+        entry = inputs[-1]
+        if entry["pending"] is None:
+            entry["pending"] = _PendingRows()
+        entry["pending"].append((key, row))
+    else:
+        yield key, None, row
+
+
+def _flush_pending(entry, parents, market):
+    pending = entry["pending"]
+    if pending is None:
+        return
+    entry["pending"] = None
+    with closing(pending):
+        for key, row in pending:
+            if market:
+                row.setdefault("market", market)
+            yield from _route_input_row(parents, key, row)
+
+
+def _walk(events, wanted, release, include_path=False, *, row_ids=None, market=True):
+    inputs = []
+    with closing(_SiblingOrdinals()) as ordinals:
+        try:
+            yield from _walk_events(
+                events, wanted, release, include_path, row_ids, market, inputs, ordinals
+            )
+        finally:
+            for entry in inputs:
+                if entry["pending"] is not None:
+                    entry["pending"].close()
+
+
+def _walk_events(events, wanted, release, include_path, row_ids, market, inputs, ordinals):
     stack = []
     for event, node in events:
         if not isinstance(node.tag, str):
             continue
+        local = _local_name(node.tag)
         if event == "start":
-            parent, scope, siblings = stack[-1] if stack else ("", {}, Counter())
+            parent = stack[-1] if stack else None
             landmark = _landmark(node)
-            key, context = _row_context(node, parent, siblings[landmark], scope)
-            siblings[landmark] += 1
-            if "policy" in node.tag and node.findtext("market"):
-                context["market"] = node.findtext("market").strip()
-            stack.append((key, context, Counter()))
-            continue
-        key, context, children = stack.pop()
-        value = (node.text or "").strip()
-        if node.tag == "market" and stack:
-            stack[-1][1]["market"] = value
-        if not children and value and (not wanted or node.tag in wanted):
-            yield (
-                key,
+            ordinal = ordinals.next(parent, landmark) if parent else 0
+            key, context = _row_context(
                 node,
-                dict(
-                    context,
-                    field=node.tag,
-                    label=LABELS.get(node.tag, node.tag),
-                    value=value,
-                ),
+                landmark,
+                parent["key"] if parent else "",
+                ordinal,
+                parent["context"] if parent else {},
+                include_path,
             )
+            if market and "policy" in local and node.findtext("market"):
+                context["market"] = node.findtext("market").strip()
+            entry = {
+                "key": key,
+                "context": context,
+                "children": {},
+                "pending": None,
+                "input": market and _is_input_container(node.tag),
+            }
+            stack.append(entry)
+            if entry["input"]:
+                inputs.append(entry)
+            continue
+        entry = stack.pop()
+        if entry["input"]:
+            inputs.pop()
+        value = (node.text or "").strip()
+        if market and local in ("market", "market-name") and stack:
+            stack[-1]["context"]["market"] = value
+            if inputs and value:
+                # Resolve earlier rows as soon as their first later market is known.
+                yield from _flush_pending(inputs[-1], inputs[:-1], value)
+        if (
+            not entry["children"]
+            and not entry.get("spilled")
+            and value
+            and (not wanted or node.tag in wanted)
+            and (row_ids is None or entry["key"] in row_ids)
+        ):
+            row = dict(
+                entry["context"],
+                field=node.tag,
+                label=LABELS.get(node.tag, node.tag),
+                value=value,
+            )
+            if inputs:
+                yield from _route_input_row(inputs, entry["key"], row)
+            else:
+                yield entry["key"], node, row
+        if entry["input"]:
+            yield from _flush_pending(entry, inputs, entry["context"].get("market"))
+        ordinals.finish(entry)
         if release:
             node.clear()
-            while node.getprevious() is not None:
-                del node.getparent()[0]
+            parent_node = node.getparent()
+            if parent_node is not None:
+                while node.getprevious() is not None:
+                    del parent_node[0]
 
 
-def rows(root, wanted=None):
-    return _walk(etree.iterwalk(root, events=("start", "end")), wanted, False)
+def rows(root, wanted=None, include_path=False):
+    return _walk(
+        etree.iterwalk(root, events=("start", "end")), wanted, False, include_path
+    )
 
 
-def file_rows(path, wanted=None):
-    # Small policy files can place the market after the year/value records.
-    if path.stat().st_size <= 8_000_000:
-        yield from rows(read_tree(path).getroot(), wanted)
-    else:
-        with path.open("rb") as stream:
+def file_rows(path, wanted=None, include_path=False, *, row_ids=None, market=True):
+    """Yield rows in XML order. ID/value consumers can skip market lookahead."""
+    path = Path(path)
+    release = path.stat().st_size > _TREE_MAX_BYTES
+    with ExitStack() as resources:
+        if release:
+            stream = resources.enter_context(path.open("rb"))
             events = etree.iterparse(
                 stream,
                 events=("start", "end"),
@@ -165,32 +379,95 @@ def file_rows(path, wanted=None):
                 resolve_entities=False,
                 huge_tree=True,
             )
-            yield from _walk(events, wanted, True)
+        else:
+            # Small policy files may declare their market after the value records.
+            events = etree.iterwalk(read_tree(path).getroot(), events=("start", "end"))
+        parsed = resources.enter_context(closing(_walk(
+            events, wanted, release, include_path, row_ids=row_ids, market=market
+        )))
+        for key, _, row in parsed:
+            # File consumers get plain data and cannot hold the parse tree alive.
+            yield key, None, row
+
+
+# Pages and individual series share one budget. Cached objects contain only
+# original values and metadata, so edits can be applied at request time.
+_ROW_CACHE_LOCK = RLock()
+_ROW_CACHE = OrderedDict()
+_ROW_CACHE_ENTRIES = 128
+_ROW_CACHE_ENTRY_ROWS = 4096
+_ROW_CACHE_TOTAL_ROWS = 16_384
+_ROW_CACHE_TOTAL = 0
+
+
+def clear_row_cache(kind=None):
+    global _ROW_CACHE_TOTAL
+    with _ROW_CACHE_LOCK:
+        if kind is None:
+            _ROW_CACHE.clear()
+            _ROW_CACHE_TOTAL = 0
+        else:
+            for key in list(_ROW_CACHE):
+                if key[3] == kind:
+                    weight, _ = _ROW_CACHE.pop(key)
+                    _ROW_CACHE_TOTAL -= weight
+
+
+def _file_version(path):
+    path = Path(path).resolve()
+    stat = path.stat()
+    return path, stat.st_size, stat.st_mtime_ns
+
+
+def _version_matches(version):
+    try:
+        return _file_version(version[0]) == version
+    except FileNotFoundError:
+        return False
+
+
+def _cached_rows(key):
+    with _ROW_CACHE_LOCK:
+        cached = _ROW_CACHE.get(key)
+        if cached is not None:
+            _ROW_CACHE.move_to_end(key)
+            return cached[1]
+
+
+def _cache_rows(key, result, count):
+    global _ROW_CACHE_TOTAL
+    weight = max(1, count)
+    if weight > min(_ROW_CACHE_ENTRY_ROWS, _ROW_CACHE_TOTAL_ROWS):
+        return
+    with _ROW_CACHE_LOCK:
+        previous = _ROW_CACHE.pop(key, None)
+        if previous is not None:
+            _ROW_CACHE_TOTAL -= previous[0]
+        _ROW_CACHE[key] = (weight, result)
+        _ROW_CACHE_TOTAL += weight
+        while (
+            len(_ROW_CACHE) > _ROW_CACHE_ENTRIES
+            or _ROW_CACHE_TOTAL > _ROW_CACHE_TOTAL_ROWS
+        ):
+            _, (evicted, _) = _ROW_CACHE.popitem(last=False)
+            _ROW_CACHE_TOTAL -= evicted
 
 
 def apply_edits(source, changes, dest):
     if not changes:
         return 0
-    tree = read_tree(source)
-    remaining = set(changes)
-    for key, node, _ in rows(tree.getroot()):
-        if key in remaining:
-            node.text = changes[key]
-            remaining.remove(key)
-            if not remaining:
-                break
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    scenario_config.write_config(
-        dest, etree.tostring(tree, encoding="UTF-8", xml_declaration=True)
+    from . import parameter_xml_edit
+
+    return parameter_xml_edit.apply_edits(
+        source, changes, dest, rows=lambda path: file_rows(path, market=False)
     )
-    return len(remaining)
 
 
-def effective_file(pid, key, source, overrides, directory=None, warnings=None):
+def effective_file(pid, key, source, overrides, directory=None, warnings=None, warning_context=None):
     changes = overrides.get(key)
     if not changes or not source.is_file():
         return source
-    identity = [key, digest(source), changes]
+    identity = [key, digest(source), changes, EDIT_FORMAT_VERSION]
     checksum = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     dest = (
         (directory or profiles.profile_dir(pid) / "parameter-cache")
@@ -202,12 +479,16 @@ def effective_file(pid, key, source, overrides, directory=None, warnings=None):
     if not dest.is_file() or not marker.is_file():
         missing = apply_edits(source, changes, dest)
         scenario_config.write_config(marker, str(missing).encode("ascii"))
-    if warnings is not None:
+    if warnings is not None or warning_context is not None:
         missing = int(marker.read_text("ascii"))
         if missing:
-            warnings.append(
+            message = (
                 f"{source.name} 有 {missing} 项指定值已找不到对应参数。本次使用其余可匹配的指定值，可在统一参数表中清除此文件指定值。"
             )
+            if warnings is not None:
+                warnings.append(message)
+            if warning_context is not None:
+                warning_context.append({"message": message, "source": key})
     return dest
 
 
@@ -246,34 +527,118 @@ def source_for(pid, source, materialize=False):
     return path
 
 
-def search_rows(pid, source, query="", fields="", offset=0, limit=60):
+def search_rows(
+    pid,
+    source=None,
+    query="",
+    fields="",
+    offset=0,
+    limit=60,
+    region=None,
+    supplysector=None,
+    subsector=None,
+    technology=None,
+    node=None,
+):
+    words = query.replace("四川", "SC").replace("重庆", "CQ").casefold().split()
+    wanted = set(fields.split(",")) if fields else None
+    filters = [
+        (name, value)
+        for name, value in (
+            ("region", region),
+            ("supplysector", supplysector),
+            ("subsector", subsector),
+            ("technology", technology),
+        )
+        if value not in (None, "")
+    ]
+    if node is not None:
+        return _search_node_rows(pid, source, node, words, wanted, filters, offset, limit)
+
     path = source_for(pid, source)
     overrides = edits(pid).get(source, {})
-    words = query.replace("四川", "SC").replace("重庆", "CQ").casefold().split()
-    found = []
-    skipped = 0
-    for key, _, row in file_rows(path, set(fields.split(",")) if fields else None):
-        row.update(
-            id=key,
-            original=row["value"],
-            value=overrides.get(key, row["value"]),
-            specified=key in overrides,
+    # With keywords, overlays can affect whether a row matches at all.
+    # Scan that combination live rather than retaining overlay state in a cache.
+    cache_key = None
+    if not (words and overrides):
+        cache_key = (
+            *_file_version(path),
+            "page",
+            source if words else None,
+            tuple(words),
+            frozenset(wanted or ()),
+            tuple(filters),
+            offset,
+            limit,
         )
-        context = " ".join(str(v) for v in [source, *row.values()]).casefold()
-        if not all(word in context for word in words):
-            continue
-        if skipped < offset:
-            skipped += 1
-            continue
-        found.append(row)
-        if len(found) > limit:
-            break
+        path = cache_key[0]
+    page = _cached_rows(cache_key) if cache_key is not None else None
+    if page is None:
+        from . import parameter_index
+
+        found, total, more = parameter_index.query_page(
+            path,
+            source_key=source,
+            words=words,
+            fields=wanted,
+            filters=filters,
+            offset=offset,
+            limit=limit,
+            overrides=overrides,
+        )
+        page = (tuple(found), more, total)
+        if cache_key is not None and _version_matches(cache_key[:3]):
+            _cache_rows(cache_key, page, len(found))
+    found, more, total = page
     return {
-        "rows": found[:limit],
-        "more": len(found) > limit,
+        "rows": [_display_row(key, row, overrides) for key, row in found],
+        "more": more,
+        "total": total,
         "source": source,
         "overrides": len(overrides),
     }
+
+
+def _search_node_rows(pid, source, node, words, fields, filters, offset, limit):
+    from . import parameter_node_index, sector_tree
+
+    if node not in sector_tree.LEAF_IDS:
+        raise sector_tree.InvalidNode()
+    if source is None:
+        paths = {
+            key: path for key, path in sources(pid, materialize=False).items()
+            if path.is_file()
+        }
+    else:
+        paths = {source: source_for(pid, source)}
+    overrides = edits(pid)
+    found, total = parameter_node_index.query_page(
+        paths, node, words=words, fields=fields, filters=filters,
+        offset=offset, limit=limit, overrides=overrides, skip_invalid=source is None,
+    )
+    return {
+        "rows": [
+            dict(_display_row(key, row, overrides.get(name, {})), source=name)
+            for name, key, row in found
+        ],
+        "more": offset + len(found) < total,
+        "total": total,
+        "source": source,
+        "overrides": sum(len(overrides.get(name, {})) for name in paths),
+    }
+
+
+def _display_row(key, original, overrides):
+    row = {k: v for k, v in original.items() if not k.startswith("_")}
+    row.update(
+        id=key,
+        original=row["value"],
+        value=overrides.get(key, row["value"]),
+        specified=key in overrides,
+    )
+    row.setdefault("year", None)
+    row.setdefault("unit", None)
+    return row
 
 
 def save_rows(pid, source, updates, clear=False):
@@ -287,18 +652,17 @@ def save_rows(pid, source, updates, clear=False):
             requested = {r["id"]: r for r in updates}
             if not requested:
                 raise ValueError("请选择要修改的参数。")
-            for key, _, row in file_rows(path):
-                if key not in requested:
-                    continue
-                update = requested.pop(key)
-                if changes.get(key, row["value"]) != update["before"]:
-                    raise ValueError("该项已被修改，请刷新后重试。")
-                if update.get("value") in (None, row["value"]):
-                    changes.pop(key, None)
-                else:
-                    changes[key] = str(update["value"])
-                if not requested:
-                    break
+            with closing(file_rows(path, row_ids=requested, market=False)) as stream:
+                for key, _, row in stream:
+                    update = requested.pop(key)
+                    if changes.get(key, row["value"]) != update["before"]:
+                        raise ValueError("该项已被修改，请刷新后重试。")
+                    if update.get("value") in (None, row["value"]):
+                        changes.pop(key, None)
+                    else:
+                        changes[key] = str(update["value"])
+                    if not requested:
+                        break
             if requested:
                 raise ValueError("参数所在位置已改变，请刷新后重试。")
         if not changes:

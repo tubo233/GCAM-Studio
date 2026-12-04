@@ -1,0 +1,138 @@
+/* 运行前检查：问题条目 + 「去修改」按钮（设计说明 §7） */
+
+.pfx-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pfx-issue__text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--gs-err-ink);
+}
+
+/* 画板 PreflightFix：问题第一句作标题（500 字重），其余进灰色正文 */
+.pfx-issue__text--title {
+  font-weight: 500;
+}
+
+/* 处理建议：默认两行，超出用「展开 / 收起」 */
+.pfx-hint {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--gs-text-2);
+}
+
+.pfx-hint--clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+.pfx-hint__toggle {
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  color: var(--gs-text-3);
+  cursor: pointer;
+}
+
+.pfx-hint__toggle:hover {
+  color: var(--gs-text-2);
+  text-decoration: underline;
+}
+
+.pfx-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.pfx-primary {
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--gs-err);
+  color: #fff;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pfx-primary:hover {
+  background: var(--gs-err-ink);
+}
+
+.pfx-primary:focus-visible {
+  outline: 2px solid var(--gs-err-ink);
+  outline-offset: 2px;
+}
+
+.pfx-link {
+  height: 30px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--gs-err-ink);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.pfx-link:hover {
+  text-decoration: underline;
+}
+
+/* 提醒项右侧的「去看看」 */
+.pfx-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pfx-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--gs-text-2);
+}
+
+.pfx-warn__text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pfx-look {
+  flex: none;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  color: var(--gs-warn-ink);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pfx-look:hover {
+  text-decoration: underline;
+}

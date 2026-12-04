@@ -19,18 +19,25 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import math
 import re
 import shutil
+import sqlite3
+import threading
 import unicodedata
 import uuid
 import zipfile
+from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from ..config import PATHS
+from ..config import PATHS, chat_template_file
+from .region_names import region_match_key
+
+LOG = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_EXCERPT_CHARS = 6000
@@ -164,6 +171,33 @@ def _read_index(kind: str) -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
+def _read_index_strict(kind: str) -> list[dict[str, Any]] | None:
+    """Read an existing index without treating corruption as an empty library.
+
+    ``_read_index`` is deliberately tolerant for ordinary listing.  Destructive
+    callers such as the legacy migration must not confuse "unreadable" with
+    "empty" and overwrite a user's library, so they use this reader and skip
+    when it returns ``None``.
+    """
+    path = _index_path(kind)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None
+    if not isinstance(data, list):
+        return None
+    if not all(
+        isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and bool(item.get("id"))
+        for item in data
+    ):
+        return None
+    return data
+
+
 def _write_index(kind: str, items: list[dict[str, Any]]) -> None:
     _ensure_dirs()
     path = _index_path(kind)
@@ -247,8 +281,10 @@ def _rows_from_table(header: list[str], body: list[list[Any]]) -> tuple[list[dic
     """Turn a wide sheet into normalised long-form correction rows."""
     columns = [str(c or "").strip() for c in header]
     mapping = _detect_columns(columns)
-    region_cols = _axis_columns(columns, COLUMN_ALIASES["region"])
-    sector_cols = _axis_columns(columns, COLUMN_ALIASES["sector"])
+    level_columns = {_norm_key(col): col for col in columns if _norm_key(col) in {"regionlevel", "sectorlevel"}}
+    member_columns = [col for col in columns if col not in level_columns.values()]
+    region_cols = _axis_columns(member_columns, COLUMN_ALIASES["region"])
+    sector_cols = _axis_columns(member_columns, COLUMN_ALIASES["sector"])
     notes: list[str] = []
     missing = [f for f in ("metric", "year", "value") if f not in mapping]
     year_cols = [c for c in columns if YEAR_RE.fullmatch(c.strip())]
@@ -273,13 +309,28 @@ def _rows_from_table(header: list[str], body: list[list[Any]]) -> tuple[list[dic
             continue
         region_vals = {col: record.get(col) for col in region_cols}
         sector_vals = {col: record.get(col) for col in sector_cols}
-        region_scope = _axis_scope(region_vals, tuple(region_cols)) if region_cols else ("", "", "")
+        region_scope = (
+            _axis_scope(region_vals, tuple(region_cols), region_match_key)
+            if region_cols else ("", "", "")
+        )
         sector_scope = _axis_scope(sector_vals, tuple(sector_cols)) if sector_cols else ("", "", "")
         if region_scope is None or sector_scope is None:
             skipped_ambiguous += 1
             continue
-        region = region_scope[0]
-        sector = sector_scope[0]
+        region, _, region_column = region_scope
+        sector, _, sector_column = sector_scope
+        # Generic member headers are also used by older uploads. Specific
+        # axis headers or explicit level columns pin the correction's grain.
+        levels = {}
+        for axis, member_column, keys in (
+            ("region", region_column, _REGION_KEYS), ("sector", sector_column, _SECTOR_KEYS),
+        ):
+            level = _norm_metric(record.get(level_columns.get(f"{axis}level", "")))
+            column_level = _norm_key(member_column)
+            if not level and column_level in keys and column_level != axis:
+                level = column_level
+            if level:
+                levels[f"{axis}_level"] = level
         unit = _norm_unit(record.get(mapping["unit"], "")) if "unit" in mapping else ""
         note = str(record.get(mapping["note"], "") or "").strip() if "note" in mapping else ""
         value_raw = record.get(mapping["value"]) if "value" in mapping else None
@@ -292,7 +343,7 @@ def _rows_from_table(header: list[str], body: list[list[Any]]) -> tuple[list[dic
                     continue
                 rows.append({
                     "metric": metric_text, "region": region, "sector": sector,
-                    "year": year, "value": value, "unit": unit, "note": note,
+                    "year": year, "value": value, "unit": unit, "note": note, **levels,
                 })
                 if len(rows) >= MAX_ROWS:
                     notes.append(f"条目超过 {MAX_ROWS} 条，已截断")
@@ -307,7 +358,7 @@ def _rows_from_table(header: list[str], body: list[list[Any]]) -> tuple[list[dic
             continue
         rows.append({
             "metric": metric_text, "region": region, "sector": sector,
-            "year": year, "value": value, "unit": unit, "note": note,
+            "year": year, "value": value, "unit": unit, "note": note, **levels,
         })
         if len(rows) >= MAX_ROWS:
             notes.append(f"条目超过 {MAX_ROWS} 条，已截断")
@@ -576,7 +627,7 @@ def _metric_matches(section: str, metric: str) -> bool:
 
 
 def _region_matches(section_region: str, correction_region: str) -> bool:
-    return _norm_metric(section_region) == _norm_metric(correction_region)
+    return region_match_key(section_region) == region_match_key(correction_region)
 
 
 AGGREGATE_LABELS = {
@@ -645,6 +696,16 @@ def _has_basex_db(run: dict[str, Any], run_dir: Path | None) -> tuple[bool, bool
         if db_path.is_dir() and any(f.is_file() for f in db_path.glob("*.basex")):
             return True, True
     return bool(run.get("db") or run_dir is not None), False
+
+
+def has_results_database(run: dict[str, Any]) -> bool:
+    """Whether this run's own BaseX result database still exists on disk.
+
+    Uses the same run-directory validation and ``db``/``run_dir`` fallback as
+    :func:`run_scope`, so manifests written before ``db`` was recorded still
+    resolve.  A shared Studio archive index is deliberately not consulted.
+    """
+    return _has_basex_db(run, _safe_run_dir(run))[1]
 
 
 def _read_config_find_path(run_dir: Path | None) -> bool | None:
@@ -961,22 +1022,54 @@ class CorrectionHit:
     region_level: str = ""
     sector_level: str = ""
     scenario: str = ""
+    archive_result_id: str = ""
+    archive_result_name: str = ""
+    archive_file: str = ""
+    archive_created_at: str = ""
 
 
-def _index_corrections() -> dict[tuple[str, str, str, str, int], list[tuple[dict, dict]]]:
-    index: dict[tuple[str, str, str, str, int], list[tuple[dict, dict]]] = {}
+CorrectionIdentity = tuple[str, str, str, str, int]
+AxisLevels = tuple[str, str]
+ArchiveGrain = tuple[str, str, str, str, int, str, str, str]
+
+
+def correction_identity(row: dict[str, Any]) -> CorrectionIdentity | None:
+    """Matchable metric, unit, axis members and year before level selection."""
+    year = _to_year(row.get("year"))
+    value = _finite_number(row.get("value"))
+    unit = _norm_unit(row.get("unit"))
+    metric = _norm_metric(row.get("metric"))
+    if year is None or value is None or not metric or not unit:
+        return None
+    return (metric, unit, region_match_key(row.get("region")), _norm_metric(row.get("sector")), year)
+
+
+def correction_levels(row: dict[str, Any]) -> AxisLevels:
+    return _norm_metric(row.get("region_level")), _norm_metric(row.get("sector_level"))
+
+
+def levels_match(levels: AxisLevels, requested: AxisLevels) -> bool:
+    return all(not wanted or actual == wanted for actual, wanted in zip(levels, requested))
+
+
+def level_ambiguity(levels: set[AxisLevels]) -> str | None:
+    if len({region for region, _ in levels}) > 1:
+        return "region_level_ambiguous"
+    if len({sector for _, sector in levels}) > 1:
+        return "sector_level_ambiguous"
+    return None
+
+
+def _index_corrections() -> dict[CorrectionIdentity, list[tuple[dict, dict]]]:
+    index: dict[CorrectionIdentity, list[tuple[dict, dict]]] = {}
     for meta in _read_index("corrections"):
         if not meta.get("enabled", True):
             continue
         payload = load_correction(str(meta.get("id") or "")) or {}
         for row in payload.get("rows", []):
-            year = _to_year(row.get("year"))
-            value = _finite_number(row.get("value"))
-            unit = _norm_unit(row.get("unit"))
-            metric = _norm_metric(row.get("metric"))
-            if year is None or value is None or not metric or not unit:
+            key = correction_identity(row)
+            if key is None:
                 continue
-            key = (metric, unit, _norm_metric(row.get("region")), _norm_metric(row.get("sector")), year)
             index.setdefault(key, []).append((meta, row))
     return index
 
@@ -991,14 +1084,18 @@ def _finite_number(value: Any) -> float | None:
         return None
 
 
-def _axis_scope(dimensions: dict[str, Any], keys: tuple[str, ...]) -> tuple[str, str, str] | None:
+def _axis_scope(
+    dimensions: dict[str, Any],
+    keys: tuple[str, ...],
+    normalize: Callable[[Any], str] = _norm_metric,
+) -> tuple[str, str, str] | None:
     pairs = [
         (k, str(dimensions[k]).strip())
         for k in keys
         if dimensions.get(k) is not None and str(dimensions[k]).strip()
     ]
     detailed = [(k, value) for k, value in pairs if _norm_metric(value) not in AGGREGATE_LABELS]
-    if len({_norm_metric(v) for _, v in detailed}) > 1:
+    if len({normalize(v) for _, v in detailed}) > 1:
         # The correction schema can name one member per axis. Matching only
         # the first part of a hierarchy would broadcast a coarse correction.
         return None
@@ -1008,71 +1105,434 @@ def _axis_scope(dimensions: dict[str, Any], keys: tuple[str, ...]) -> tuple[str,
         level, shown = pairs[0]
     else:
         level, shown = "", ""
-    return shown, _norm_metric(shown), level
+    # The normalizer only supplies the match key; ``shown`` keeps the original spelling.
+    return shown, normalize(shown), level
 
 
-def apply_corrections_long(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[CorrectionHit]]:
+def _source_cell_scope(row: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """Return the correction-compatible grain of one source cell, or a reason.
+
+    Applying a correction and previewing it must agree on what counts as the
+    same grain.  Both call this read-only predicate, which encodes the existing
+    apply rules: no extra detailed dimensions (the correction schema cannot
+    describe them), one unambiguous region/sector hierarchy, an explicit and
+    unambiguous unit, and a finite original value.
+    """
+    if row.get("aggregation") not in (None, "source_cell") or "original_value" in row:
+        return None, "aggregation"
+    dimensions = row.get("dimensions")
+    if not isinstance(dimensions, dict):
+        # Display group labels alone do not identify geographic scope.
+        dimensions = {k: row[k] for k in (*_REGION_KEYS, *_SECTOR_KEYS, "scenario") if k in row}
+        if not any(k in dimensions for k in (*_REGION_KEYS, *_SECTOR_KEYS)):
+            return None, "no_scope"
+    dimensions = {str(k).casefold().strip(): v for k, v in dimensions.items()}
+    # The correction schema cannot distinguish extra detailed dimensions.
+    if any(v and _norm_metric(v) not in AGGREGATE_LABELS for k, v in dimensions.items()
+           if k not in (*_REGION_KEYS, *_SECTOR_KEYS, "scenario")):
+        return None, "unsupported_dimension"
+    region = _axis_scope(dimensions, _REGION_KEYS, region_match_key)
+    if region is None:
+        return None, "region_ambiguous"
+    sector = _axis_scope(dimensions, _SECTOR_KEYS)
+    if sector is None:
+        return None, "sector_ambiguous"
+    year = _to_year(row.get("year"))
+    if year is None:
+        return None, "invalid_year"
+    section = str(row.get("section") or "")
+    unit = _norm_unit(row.get("unit") or row.get("Units") or row.get("units") or "")
+    scope = {
+        "metric": _norm_metric(section),
+        "section": section,
+        "unit": unit,
+        "region": region[0],
+        "region_norm": region[1],
+        "region_level": region[2],
+        "sector": sector[0],
+        "sector_norm": sector[1],
+        "sector_level": sector[2],
+        "year": year,
+        "original": _finite_number(row.get("value")),
+        "scenario": str(dimensions.get("scenario") or "").strip(),
+    }
+    if row.get("__unit_conflict"):
+        # Keep the grain so the preview can attribute the conflict to this cell.
+        return scope, "ambiguous_unit"
+    if not unit:
+        return scope, "missing_unit"
+    if scope["original"] is None:
+        return scope, "missing_data"
+    return scope, None
+
+
+# --------------------------------------------------------------------------- archived query identity
+# Several archived queries can contain the very same grain.  The archive name,
+# the archive id, the unit or a coincidentally equal number are not evidence
+# that two archives came from the same query.  Identity comes from the stored
+# query-set id, else from the canonical bytes of the ``selected_queries.xml``
+# written next to the result CSV.  Without either, the archive stays unique so
+# two unrelated queries are never silently merged.
+_QUERY_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
+_QUERY_DIGEST_LOCK = threading.Lock()
+_QUERY_DIGEST_LIMIT = 64
+_ARCHIVE_SQLITE_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError)
+
+
+def _query_definition_digest(path: Path) -> str:
+    """A canonical digest of one archived ``selected_queries.xml`` file."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    with _QUERY_DIGEST_LOCK:
+        cached = _QUERY_DIGEST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        from lxml import etree
+
+        root = etree.parse(
+            str(path), etree.XMLParser(resolve_entities=False, no_network=True),
+        ).getroot()
+        data = etree.tostring(root, method="c14n")
+    except Exception:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return ""
+    digest = hashlib.sha256(data).hexdigest()
+    with _QUERY_DIGEST_LOCK:
+        _QUERY_DIGEST_CACHE[key] = digest
+        while len(_QUERY_DIGEST_CACHE) > _QUERY_DIGEST_LIMIT:
+            _QUERY_DIGEST_CACHE.pop(next(iter(_QUERY_DIGEST_CACHE)))
+    return digest
+
+
+def archive_query_identity(row: dict[str, Any], path: Path | None) -> str:
+    """The stable identity of the query that produced one archived CSV."""
+    query_set_id = str(row.get("query_set_id") or "").strip()
+    if query_set_id:
+        return f"query_set:{query_set_id}"
+    if path is not None:
+        digest = _query_definition_digest(path.parent / "selected_queries.xml")
+        if digest:
+            return f"query:{digest}"
+    # Unknown identity is kept unique: never merge two archives by result id.
+    return f"archive:{row.get('id') or ''}"
+
+
+def _archive_timestamp(row: dict[str, Any], path: Path | None) -> float:
+    raw = row.get("created_at")
+    if raw:
+        try:
+            parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    if path is not None:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            pass
+    return 0.0
+
+
+def _archive_order(cell: dict[str, Any]) -> tuple[float, str]:
+    """Newest archive wins; the result id is only a deterministic tie-breaker."""
+    try:
+        stamp = float(cell.get("_archive_time") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        stamp = 0.0
+    return (stamp, str(cell.get("result_id") or ""))
+
+
+def _archive_grain_key(
+    cell: dict[str, Any],
+) -> ArchiveGrain | None:
+    scope, reason = _source_cell_scope(cell)
+    if scope is None or reason is not None:
+        return None
+    return _scope_identity(scope), _norm_metric(scope["scenario"]), correction_levels(scope)
+
+
+def _scope_identity(scope: dict[str, Any]) -> CorrectionIdentity:
+    return scope["metric"], scope["unit"], scope["region_norm"], scope["sector_norm"], scope["year"]
+
+
+def select_archive_cells(
+    cells: list[dict[str, Any]],
+) -> tuple[dict[ArchiveGrain, dict[str, Any]], dict[ArchiveGrain, str]]:
+    """Collapse archived cells for one run to one authoritative cell per grain.
+
+    * Cells from the same query are folded to the newest archive first.
+    * Distinct queries with exactly equal values count as one place.
+    * Distinct queries with different values are ambiguous (``multiple_results``).
+    * Duplicate rows at one grain inside a single archive cannot be resolved.
+    """
+    grouped: dict[ArchiveGrain, list[dict[str, Any]]] = defaultdict(list)
+    for cell in cells:
+        key = _archive_grain_key(cell)
+        if key is not None:
+            grouped[key].append(cell)
+
+    resolved: dict[ArchiveGrain, dict[str, Any]] = {}
+    ambiguous: dict[ArchiveGrain, str] = {}
+    for key, entries in grouped.items():
+        by_query: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for entry in entries:
+            by_query[str(entry.get("_archive_query_id") or "")].append(entry)
+        winners: list[dict[str, Any]] = []
+        duplicate_in_archive = False
+        for items in by_query.values():
+            ids = [str(item.get("result_id") or "") for item in items]
+            if len(set(ids)) < len(ids):
+                duplicate_in_archive = True
+            winners.append(max(items, key=_archive_order))
+        if duplicate_in_archive:
+            ambiguous[key] = "ambiguous_match"
+            continue
+        if len(winners) == 1:
+            resolved[key] = winners[0]
+            continue
+        values = [_finite_number(item.get("value")) for item in winners]
+        if len(set(values)) == 1:
+            resolved[key] = max(winners, key=_archive_order)
+        else:
+            ambiguous[key] = "multiple_results"
+    return resolved, ambiguous
+
+
+def result_rows_for_run(run_id: str) -> list[dict[str, Any]] | None:
+    """Rows for one run, or ``None`` when the result library is missing/unreadable."""
+    from ..db import db_path, list_rows
+
+    if not db_path().is_file():
+        return None
+    try:
+        return list_rows(
+            "SELECT * FROM results WHERE run_id = ? ORDER BY created_at, id",
+            (str(run_id or ""),),
+        )
+    except _ARCHIVE_SQLITE_ERRORS:
+        return None
+
+
+def load_run_archive_cells(
+    run: dict[str, Any], rows: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Read every registered result CSV for one run, read-only, with metadata.
+
+    This is the single archive reader shared by the preview and the live agent
+    correction path, so both see the same query identities and timestamps.
+    """
+    from . import queries
+
+    def parse(path: Path) -> list[dict[str, Any]]:
+        # Reuse the preview module's bounded path+mtime+size cache so the read
+        # path and the live correction path never parse the same CSV twice.
+        from .agent_previews import _parse_result
+
+        return _parse_result(path)
+
+    run_id = str(run.get("run_id") or "")
+    if rows is None:
+        rows = result_rows_for_run(run_id)
+        if rows is None:
+            return [], [], 0
+
+    run_dir: Path | None = None
+    try:
+        run_dir = Path(run["run_dir"]).resolve()
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        run_dir = None
+
+    cells: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+    usable = 0
+    for row in rows:
+        result_id = str(row.get("id") or "")
+        try:
+            path = result_file(row, run)
+            records = parse(path)
+            prepared = [
+                {
+                    **cell,
+                    "result_id": result_id,
+                    "run_id": run_id,
+                    "name": str(row.get("name") or result_id),
+                    "_archive_query_id": archive_query_identity(row, path),
+                    "_archive_time": _archive_timestamp(row, path),
+                    "_archive_file": (
+                        path.relative_to(run_dir).as_posix()
+                        if run_dir is not None else path.name
+                    ),
+                    "archive_created_at": str(row.get("created_at") or ""),
+                }
+                for cell in queries.result_cells(records)
+            ]
+            if not prepared:
+                raise ValueError("result file has no usable cells")
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            issues.append({
+                "result_id": result_id,
+                "code": "result_unavailable",
+                "detail": "结果文件缺失或无法解析。",
+            })
+            continue
+        usable += 1
+        cells.extend(prepared)
+    return cells, issues, usable
+
+
+def resolve_archive_cells(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Public wrapper: fold duplicate archived queries for one run."""
+    return _resolve_archive_values(rows)
+
+
+def _resolve_archive_values(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace result cells with the authoritative archive cell for their grain."""
+    run_ids = {
+        str(row.get("run_id") or "")
+        for row in rows
+        if str(row.get("run_id") or "")
+    }
+    if not run_ids:
+        return rows
+
+    from . import gcam_run
+
+    selections: dict[str, tuple[
+        dict[ArchiveGrain, dict[str, Any]], dict[ArchiveGrain, str], dict[CorrectionIdentity, set[AxisLevels]],
+    ]] = {}
+    for run_id in run_ids:
+        try:
+            run = gcam_run.find_run(run_id)
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+        cells, _issues, usable = load_run_archive_cells(run)
+        if usable:
+            resolved, ambiguous = select_archive_cells(cells)
+            levels_by_identity: dict[CorrectionIdentity, set[AxisLevels]] = defaultdict(set)
+            for grains in (resolved, ambiguous):
+                for identity, _, levels in grains:
+                    levels_by_identity[identity].add(levels)
+            selections[run_id] = resolved, ambiguous, levels_by_identity
+    if not selections:
+        return rows
+
+    prepared: list[dict[str, Any]] = []
+    for row in rows:
+        selection = selections.get(str(row.get("run_id") or ""))
+        if selection is None:
+            prepared.append(row)
+            continue
+        resolved, ambiguous, levels_by_identity = selection
+        key = _archive_grain_key(row)
+        if key is None:
+            prepared.append(row)
+            continue
+        # Filters may already have selected just one level. Keep the other
+        # viable levels in this run visible when deciding if a correction fits.
+        identity, _, _ = key
+        row = {**row, "_archive_levels": tuple(sorted(levels_by_identity.get(identity, ())))}
+        reason = ambiguous.get(key)
+        if reason is not None:
+            prepared.append({**row, "__archive_skip": True, "__archive_reason": reason})
+            continue
+        entry = resolved.get(key)
+        if entry is None:
+            prepared.append(row)
+            continue
+        prepared.append({
+            **row,
+            "value": entry.get("value"),
+            "_archive_result_id": entry.get("result_id"),
+            "_archive_result_name": entry.get("name"),
+            "_archive_file": entry.get("_archive_file"),
+            "archive_created_at": entry.get("archive_created_at"),
+        })
+    return prepared
+
+
+def apply_corrections_long(
+    rows: list[dict[str, Any]], *, resolve_archives: bool = True,
+) -> tuple[list[dict[str, Any]], list[CorrectionHit]]:
     """Correct source cells with exact section, unit, geography, sector and year."""
     candidates = _index_corrections()
     if not candidates:
         return rows, []
+    if resolve_archives:
+        rows = _resolve_archive_values(rows)
+    levels_by_target: dict[tuple[str, CorrectionIdentity], set[AxisLevels]] = defaultdict(set)
+    eligible: list[tuple[int, dict[str, Any], tuple[str, CorrectionIdentity]]] = []
+    for i, row in enumerate(rows):
+        scope, reason = _source_cell_scope(row)
+        if scope is None or reason is not None:
+            continue
+        identity = _scope_identity(scope)
+        if identity not in candidates:
+            continue
+        target = (str(row.get("run_id") or ""), identity)
+        levels_by_target[target].add(correction_levels(scope))
+        levels_by_target[target].update(row.get("_archive_levels", ()))
+        eligible.append((i, scope, target))
+
     hits: list[CorrectionHit] = []
-    patched: list[dict[str, Any]] = []
-    for row in rows:
-        patched.append(row)
-        if row.get("aggregation") not in (None, "source_cell") or "original_value" in row:
-            continue
-        dimensions = row.get("dimensions")
-        if not isinstance(dimensions, dict):
-            # Display group labels alone do not identify geographic scope.
-            dimensions = {k: row[k] for k in (*_REGION_KEYS, *_SECTOR_KEYS, "scenario") if k in row}
-            if not any(k in dimensions for k in (*_REGION_KEYS, *_SECTOR_KEYS)):
+    patched = list(rows)
+    for i, scope, target in eligible:
+        row = rows[i]
+        levels = correction_levels(scope)
+        matches = []
+        for meta, correction in candidates[target[1]]:
+            requested = correction_levels(correction)
+            if not levels_match(levels, requested):
                 continue
-        dimensions = {str(k).casefold().strip(): v for k, v in dimensions.items()}
-        # The correction schema cannot distinguish extra detailed dimensions.
-        if any(v and _norm_metric(v) not in AGGREGATE_LABELS for k, v in dimensions.items()
-               if k not in (*_REGION_KEYS, *_SECTOR_KEYS, "scenario")):
-            continue
-        region = _axis_scope(dimensions, _REGION_KEYS)
-        sector = _axis_scope(dimensions, _SECTOR_KEYS)
-        year = _to_year(row.get("year"))
-        original = _finite_number(row.get("value"))
-        if region is None or sector is None or year is None or original is None:
-            continue
-        section = str(row.get("section") or "")
-        unit = _norm_unit(row.get("unit") or row.get("Units") or row.get("units") or "")
-        if not unit:
-            continue
-        matches = candidates.get((_norm_metric(section), unit, region[1], sector[1], year), [])
-        if not matches:
+            matching_levels = {level for level in levels_by_target[target] if levels_match(level, requested)}
+            reason = level_ambiguity(matching_levels)
+            if reason is not None:
+                axis = "region" if reason == "region_level_ambiguous" else "sector"
+                raise MetricAggregationError(
+                    reason, f"Specify {axis}_level for {scope['section']} ({scope[axis]}, {scope['year']}, {scope['unit']}).",
+                )
+            matches.append((meta, correction))
+        if not matches or row.get("__archive_skip"):
             continue
         if len(matches) > 1:
             raise MetricAggregationError(
                 "ambiguous_correction",
-                f"Multiple enabled corrections match {section} ({region[0] or 'all'}, {sector[0] or 'all'}, {year}, {unit}).",
+                f"Multiple enabled corrections match {scope['section']} "
+                f"({scope['region'] or 'all'}, {scope['sector'] or 'all'}, {scope['year']}, {scope['unit']}).",
             )
         meta, correction = matches[0]
         value = float(correction["value"])
-        patched[-1] = {**row, "value": value, "original_value": original}
+        patched[i] = {**row, "value": value, "original_value": scope["original"]}
         hits.append(CorrectionHit(
-            section=section,
-            region=region[0],
-            region_level=region[2],
-            sector=sector[0],
-            sector_level=sector[2],
-            scenario=str(dimensions.get("scenario") or "").strip(),
-            year=year,
+            section=scope["section"],
+            region=scope["region"],
+            region_level=scope["region_level"],
+            sector=scope["sector"],
+            sector_level=scope["sector_level"],
+            scenario=scope["scenario"],
+            year=scope["year"],
             value=value,
             corrected_value=value,
-            original=original,
-            original_value=original,
-            unit=unit,
+            original=scope["original"],
+            original_value=scope["original"],
+            unit=scope["unit"],
             correction_id=str(meta.get("id") or ""),
             correction_name=str(meta.get("name") or ""),
             source_file=str(meta.get("source_file") or ""),
             note=str(correction.get("note") or ""),
             result_id=str(row.get("result_id") or ""),
             run_id=str(row.get("run_id") or ""),
+            archive_result_id=str(row.get("_archive_result_id") or row.get("result_id") or ""),
+            archive_result_name=str(row.get("_archive_result_name") or row.get("name") or ""),
+            archive_file=str(row.get("_archive_file") or ""),
+            archive_created_at=str(row.get("archive_created_at") or ""),
         ))
     return patched, hits
 
@@ -1084,6 +1544,9 @@ def apply_corrections(
     region_keys: tuple[str, ...] = ("region", "province"),
     sector_keys: tuple[str, ...] = ("sector", "subsector", "fuel"),
     year_keys: tuple[str, ...] = (),
+    run_id: str = "",
+    result_id: str = "",
+    name: str = "",
 ) -> tuple[list[dict[str, Any]], list[CorrectionHit]]:
     """Overlay the same source-cell corrections on a preview without editing CSVs."""
     from .queries import result_cells
@@ -1101,7 +1564,10 @@ def apply_corrections(
                         elif str(val).strip() and _norm_metric(val) != _norm_metric(cell["dimensions"][canonical]):
                             # Preserve both values on a synthetic axis key so _axis_scope rejects ambiguity.
                             cell["dimensions"][alias_key] = val
-            cells.append({**cell, "row_index": index})
+            cells.append({
+                **cell, "row_index": index,
+                "run_id": run_id, "result_id": result_id, "name": name,
+            })
     corrected, hits = apply_corrections_long(cells)
     if not hits:
         return rows, hits
@@ -1222,29 +1688,39 @@ def parse_template_file(name: str, raw: bytes) -> dict[str, Any]:
         raise ValueError(f"暂不支持的文件格式：{suffix or name}")
     payload.setdefault("modes", ["reference"])
     if not payload.get("text_excerpt") and not payload.get("table_schema") and not payload.get("sections"):
-        raise ValueError("未能从模版文件中提取到结构信息。")
+        raise ValueError("未能从模板文件中提取到结构信息。")
     return payload
 
 
-def add_template(name: str, filename: str, raw: bytes) -> dict[str, Any]:
+def add_template(
+    name: str,
+    filename: str,
+    raw: bytes,
+    *,
+    tpl_id: str | None = None,
+    legacy_source: str = "",
+    index: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     _ensure_dirs()
     digest = hashlib.sha256(raw).hexdigest()[:16]
-    tpl_id = f"tpl_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{digest[:6]}"
+    template_id = tpl_id or f"tpl_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{digest[:6]}"
     parsed = parse_template_file(filename, raw)
     payload = {
-        "id": tpl_id,
+        "id": template_id,
         "name": name.strip() or Path(filename).stem,
         "source_file": filename,
         "uploaded_at": _now(),
         **parsed,
     }
-    _write_json(templates_dir() / "parsed" / f"{tpl_id}.json", payload)
-    original = templates_dir() / "originals" / f"{tpl_id}_{Path(filename).name}"
+    _write_json(templates_dir() / "parsed" / f"{template_id}.json", payload)
+    original = templates_dir() / "originals" / f"{template_id}_{Path(filename).name}"
     original.parent.mkdir(parents=True, exist_ok=True)
     original.write_bytes(raw)
-    index = _read_index("templates")
-    index.append({
-        "id": tpl_id,
+    current = _read_index("templates") if index is None else index
+    if any(item.get("id") == template_id for item in current):
+        return payload
+    entry: dict[str, Any] = {
+        "id": template_id,
         "name": payload["name"],
         "source_file": filename,
         "uploaded_at": payload["uploaded_at"],
@@ -1252,9 +1728,122 @@ def add_template(name: str, filename: str, raw: bytes) -> dict[str, Any]:
         "sections": payload.get("sections", [])[:12],
         "columns": (payload.get("table_schema") or {}).get("columns", [])[:20],
         "original": original.name,
-    })
-    _write_index("templates", index)
+    }
+    if legacy_source:
+        entry["legacy_source"] = legacy_source
+    current.append(entry)
+    _write_index("templates", current)
     return payload
+
+
+# --------------------------------------------------------------------------- legacy template migration
+LEGACY_TEMPLATE_ID = "tpl_legacy_chat_template"
+LEGACY_TEMPLATE_NAME = "回答范例（旧）"
+LEGACY_TEMPLATE_SOURCE = "chat/template.txt"
+_LEGACY_TEMPLATE_LOCK = threading.Lock()
+
+
+def _legacy_migration_marker() -> Path:
+    return agent_root() / "migrations" / "legacy_chat_template.json"
+
+
+_MARKER_RESERVED = "reserved"
+_MARKER_COMPLETED = "completed"
+
+
+def _legacy_marker_payload(template_id: str, state: str) -> dict[str, Any]:
+    return {
+        "source": LEGACY_TEMPLATE_SOURCE,
+        "template_id": template_id,
+        "state": state,
+        "imported_at": _now(),
+    }
+
+
+def _legacy_marker_state(marker: Path) -> str | None:
+    """Return ``completed`` only when the marker proves a committed import."""
+    if not marker.is_file():
+        return None
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return _MARKER_RESERVED
+    if isinstance(payload, dict) and payload.get("state") == _MARKER_COMPLETED:
+        return _MARKER_COMPLETED
+    # Markers written before the two-phase state existed were reserved before
+    # the index commit, so they cannot prove success on their own.
+    return _MARKER_RESERVED
+
+
+def _index_legacy_template_id(index: list[dict[str, Any]]) -> str:
+    for item in index:
+        if item.get("legacy_source") == LEGACY_TEMPLATE_SOURCE:
+            return str(item.get("id") or "")
+        if item.get("id") == LEGACY_TEMPLATE_ID:
+            return LEGACY_TEMPLATE_ID
+    return ""
+
+
+def import_legacy_chat_template() -> str | None:
+    """Import ``chat/template.txt`` into the template library exactly once.
+
+    The legacy file is kept in place and is never rewritten here.  The marker
+    has two states: ``reserved`` is written before the index commit and never
+    stands in for success, ``completed`` is written only after the commit.  A
+    crash between the two is healed from the deterministic template id, while
+    a user deleting the imported template later is respected.  An unreadable
+    or structurally invalid index is never treated as an empty library: the
+    migration is skipped and the existing bytes are left untouched.  Failures
+    are logged without file content or paths so startup is never blocked.
+    """
+    try:
+        with _LEGACY_TEMPLATE_LOCK:
+            marker = _legacy_migration_marker()
+            if _legacy_marker_state(marker) == _MARKER_COMPLETED:
+                return None
+            path = chat_template_file()
+            if not path.is_file():
+                return None
+            raw = path.read_bytes()
+            if not raw.strip():
+                return None
+
+            index = _read_index_strict("templates")
+            if index is None:
+                LOG.warning(
+                    "Legacy chat template migration skipped: template index is unreadable or malformed"
+                )
+                return None
+
+            existing_id = _index_legacy_template_id(index)
+            if existing_id:
+                _write_json(marker, _legacy_marker_payload(existing_id, _MARKER_COMPLETED))
+                return existing_id
+
+            # Reserve, commit the index, then mark complete.  If the import
+            # itself fails the reservation is removed so a later startup can
+            # retry; if the process dies after the commit, the next startup
+            # finds the deterministic id and heals the marker without a
+            # duplicate.
+            _write_json(marker, _legacy_marker_payload(LEGACY_TEMPLATE_ID, _MARKER_RESERVED))
+            try:
+                payload = add_template(
+                    LEGACY_TEMPLATE_NAME,
+                    path.name,
+                    raw,
+                    tpl_id=LEGACY_TEMPLATE_ID,
+                    legacy_source=LEGACY_TEMPLATE_SOURCE,
+                    index=index,
+                )
+            except Exception:
+                marker.unlink(missing_ok=True)
+                raise
+            template_id = str(payload.get("id") or LEGACY_TEMPLATE_ID)
+            _write_json(marker, _legacy_marker_payload(template_id, _MARKER_COMPLETED))
+            return template_id
+    except Exception as exc:  # noqa: BLE001 - startup must never be blocked
+        LOG.warning("Legacy chat template migration failed (%s)", type(exc).__name__)
+        return None
 
 
 def delete_template(tpl_id: str) -> None:
@@ -1298,7 +1887,7 @@ def templates_summary() -> str:
     templates = list_templates()
     if not templates:
         return ""
-    lines = ["可用的参考输出模版："]
+    lines = ["可用的参考输出模板："]
     for item in templates[:10]:
         modes = item.get("modes") or ["reference"]
         mode_text = "、".join("填充式（保留原表头写入数据）" if m == "fill" else "参考式（模仿结构与风格）" for m in modes)

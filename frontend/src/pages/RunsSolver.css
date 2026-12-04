@@ -1,0 +1,135 @@
+/* F19 · 运行页：分期不收敛告警（B9）、自动停止选项与退出原因（B10）
+   颜色一律走 --gs-* 变量；红=必须处理，琥珀=提醒，与 .gs-runs__pf--err / 提醒条一致。 */
+
+/* ===== 运行卡片上的不收敛告警条 ===== */
+.gs-runs__solver {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--gs-warn-border);
+  background: var(--gs-warn-soft);
+}
+
+.gs-runs__solver--err {
+  border-color: var(--gs-err-border);
+  background: var(--gs-err-soft);
+}
+
+.gs-runs__solver-icon {
+  flex: none;
+  margin-top: 2px;
+  font-size: 16px;
+  color: var(--gs-warn);
+}
+
+.gs-runs__solver--err .gs-runs__solver-icon {
+  color: var(--gs-err);
+}
+
+.gs-runs__solver-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.gs-runs__solver-text {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--gs-warn-ink);
+}
+
+.gs-runs__solver--err .gs-runs__solver-text {
+  color: var(--gs-err-ink);
+}
+
+.gs-runs__solver-detail {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--gs-text-3);
+}
+
+.gs-runs__solver-note {
+  flex: 0 1 260px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--gs-text-3);
+}
+
+.gs-runs__solver-cancel {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--gs-err-border);
+  background: var(--gs-card);
+  color: var(--gs-err-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.gs-runs__solver-cancel:hover:not(:disabled) {
+  border-color: var(--gs-err);
+  background: var(--gs-err-soft);
+}
+
+.gs-runs__solver-cancel:disabled {
+  border-color: var(--gs-border);
+  color: var(--gs-muted-ink);
+  cursor: not-allowed;
+}
+
+/* ===== 「连续两期不收敛时自动停止」勾选项（单次运行 / 批量弹窗共用） ===== */
+.gs-runs__opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+/* 勾选项变成两个时允许换行；单行时仍与 40px 输入框对齐。 */
+.gs-runs__rebuild.gs-runs__rebuild--stop {
+  flex-wrap: wrap;
+  align-content: flex-end;
+  height: auto;
+  min-height: 40px;
+  row-gap: 2px;
+}
+
+/* ===== 运行历史里的「不收敛」小标记 ===== */
+.gs-runs__alert-chip {
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+/* 勾选项旁的「提前停止的运行不会生成结果库。」（B10） */
+.gs-runs__opt:has(.gs-runs__opt-note) {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.gs-runs__opt-note {
+  flex-basis: 100%;
+  padding-left: 24px;
+  white-space: normal;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--gs-text-3);
+}
+
+/* 运行历史：提前结束、没有结果库的记录（代替「查看结果」，不可点） */
+.gs-runs__nodb {
+  font-size: 13px;
+  color: var(--gs-text-3);
+  cursor: help;
+  border-bottom: 1px dashed var(--gs-border);
+}

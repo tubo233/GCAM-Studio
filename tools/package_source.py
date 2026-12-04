@@ -7,14 +7,15 @@ import zipfile
 from pathlib import Path
 
 from start_source import ROOT, prepare_web, web_ready
-from source_update import STATE, revision, snapshot
+from source_update import STATE, program_file, revision, snapshot
 
 
 def source_files(root: Path) -> list[Path]:
     paths = set()
     for folder in ('backend', 'frontend/src', 'desktop', 'tools'):
         for path in (root / folder).rglob('*'):
-            if path.is_file() and '__pycache__' not in path.parts and path.suffix in {'.py', '.txt', '.ts', '.tsx', '.css', '.js', '.cjs', '.ps1'}:
+            # Same rule the updater uses, so an overlay never ships less than an automatic update.
+            if path.is_file() and program_file(path.relative_to(root).as_posix()):
                 paths.add(path)
     for name in ('frontend/index.html', 'frontend/tsconfig.json', 'frontend/vite.config.ts', 'build/backend.spec',
                  'package.json', 'package-lock.json', 'README.md', '.gitignore', '.gitattributes', '启动.bat'):

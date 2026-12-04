@@ -436,7 +436,7 @@ def test_template_binding_export_and_missing_template_error(env, monkeypatch):
     assert filename == f"GCAM-report-{done['report_id']}.docx" and len(exported) > 0
 
     err_events = _collect(chat.stream_answer("报告排放", [], PROFILE_ID, template_id="tpl_nonexistent"))
-    assert err_events == [("error", {"message": "所选报告模版不存在。"})]
+    assert err_events == [("error", {"message": "所选报告模板不存在。"})]
 
 
 def test_nondata_discovery_handles_safe_and_unsafe_drafts(env, monkeypatch):

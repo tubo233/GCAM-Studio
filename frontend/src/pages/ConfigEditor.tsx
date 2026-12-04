@@ -2,13 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Card, Collapse, Drawer, Form, Input, Modal, Select, Space, Table, Typography, message } from 'antd'
 import { ArrowRightOutlined, DeleteOutlined, PlusOutlined, UploadOutlined } from '@ant-design/icons'
 import { apiGet, apiPost, apiPut, http } from '../api'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import InputChanges, { changed, filename } from '../components/InputChanges'
 import PreflightPanel from '../components/PreflightPanel'
 import ScenarioSettings from './ScenarioSettings'
 import { StepHeader } from '../components/WorkflowChrome'
 import { useProfiles } from '../context/ProfileContext'
 import { useWorkflowStatus } from '../context/WorkflowStatusContext'
+import { useFocusFlash } from '../utils/useFocusFlash'
 import type { PreflightReport, XmlItem } from '../types'
 
 const { Text } = Typography
@@ -54,6 +55,8 @@ function ProfileConfig({ activeId }: { activeId: string }) {
   const navigate = useNavigate()
   const { active, setActiveId, reload } = useProfiles()
   const { refresh, inputChanges } = useWorkflowStatus()
+  const [searchParams] = useSearchParams()
+  useFocusFlash(searchParams.get('focus'))
   const fileRef = useRef<HTMLInputElement>(null)
   const [error, setError] = useState('')
   const [config, setConfig] = useState<any>(null)
@@ -272,7 +275,7 @@ function ProfileConfig({ activeId }: { activeId: string }) {
               changedPolicies={changedPolicies}
             />
 
-            <button type="button" className="gs-adv" onClick={() => setAdvancedOpen(true)}>
+            <button type="button" className="gs-adv" data-focus="components" onClick={() => setAdvancedOpen(true)}>
               <span className="gs-adv__text">
                 <span className="gs-adv__title">高级：主配置 XML</span>
                 <span className="gs-adv__sub">

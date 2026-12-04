@@ -1,0 +1,164 @@
+/* ===== 第 2 步「参数与数据」：子导航（ParamHead.dc.html）与 2.1 类别行（Params21.dc.html）=====
+   F13：子导航改成两行（编号 + 名称 / 一行说明），让 2.1–2.5 的分工在界面上写清楚。
+   选择器带 .gs-param__subnav 前缀，确保不受其它文件里旧子导航规则的影响。 */
+
+/* ---------- §1.1 编号子导航：两行一项，高 52 ---------- */
+.gs-param__subnav {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.gs-param__subnav .gs-param__subnav-track {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 11px;
+  background: var(--gs-seg-bg);
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex: 0 1 auto;
+  min-width: 0;
+  scrollbar-width: none;
+}
+
+.gs-param__subnav .gs-param__subnav-track::-webkit-scrollbar {
+  height: 0;
+}
+
+.gs-param__subnav .gs-param__subnav-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 1px;
+  flex: none;
+  height: 52px;
+  padding: 0 16px;
+  border-radius: 8px;
+  color: var(--gs-text-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  box-shadow: none;
+}
+
+.gs-param__subnav .gs-param__subnav-btn[aria-pressed='true'] {
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.1);
+}
+
+.gs-param__subnav .gs-param__subnav-btn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.gs-param__subnav .gs-param__subnav-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: inherit;
+}
+
+.gs-param__subnav .gs-param__subnav-num {
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-param__subnav .gs-param__subnav-btn[aria-pressed='true'] .gs-param__subnav-num {
+  color: var(--gs-accent);
+  font-weight: 600;
+}
+
+/* 说明行缩进 28px，对齐到名称的左边缘（编号列宽 + 间距） */
+.gs-param__subnav .gs-param__subnav-desc {
+  padding-left: 28px;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--gs-muted-ink);
+}
+
+.gs-param__subnav .gs-param__subnav-btn[aria-pressed='true'] .gs-param__subnav-desc {
+  color: var(--gs-text-3);
+}
+
+.gs-param__subnav .gs-param__subnav-next {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  margin-left: auto;
+  flex: none;
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--gs-input-border);
+  border-radius: 10px;
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.gs-param__subnav .gs-param__subnav-next:hover {
+  border-color: var(--gs-accent-mid);
+  color: var(--gs-accent-ink);
+}
+
+.gs-param__subnav .gs-param__subnav-next:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+/* ---------- 2.1 模型参数：类别行右侧的「去 2.2/2.3/2.4」链接 + 灰色说明 ---------- */
+.gs-param__catsblock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gs-param__catsblock .gs-param__cats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gs-param__catsblock .gs-param__catslink {
+  margin-left: auto;
+  align-self: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gs-accent-ink);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.gs-param__catsblock .gs-param__catslink:hover {
+  color: var(--gs-accent);
+  text-decoration: none;
+}
+
+.gs-param__catsblock .gs-param__catslink:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.gs-param__catsblock .gs-param__catsnote {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--gs-muted-ink);
+}

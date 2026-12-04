@@ -9,6 +9,7 @@ import tempfile
 import unicodedata
 import uuid
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -306,26 +307,47 @@ def _nested_dicts(record: dict) -> list[dict]:
     return sources
 
 
-def _source_links(record: dict) -> list[dict]:
-    links = {}
-    for item in _nested_dicts(record):
-        for field, route in (("result_id", "results"), ("run_id", "runs")):
-            identifier = item.get(field)
-            if isinstance(identifier, str) and _SOURCE_ID.fullmatch(identifier):
-                url = f"/api/{route}/{quote(identifier, safe='')}"
-                if route == "results":
-                    url += "/preview"
-                links.setdefault(url, {"id": identifier, "label": str(item.get("name") or identifier), "url": url})
-    return list(links.values())
+def _source_links(details: dict[str, Any]) -> list[dict]:
+    links = []
+    result_ids = details["result_ids"]
+    requested_ids = details["requested_result_ids"]
+    for identifier in dict.fromkeys([*result_ids, *requested_ids]):
+        if not _SOURCE_ID.fullmatch(identifier):
+            continue
+        actual = identifier in result_ids
+        requested = identifier in requested_ids
+        label = "实际来源" if actual else "请求档"
+        if actual and requested:
+            label += "（亦为请求档）"
+        links.append({
+            "id": identifier,
+            "label": f"{label} {identifier}",
+            "url": f"/api/results/{quote(identifier, safe='')}/preview",
+            "role": "actual_source" if actual else "requested_result",
+            "also_requested": actual and requested,
+        })
+    for identifier in details["run_ids"]:
+        if _SOURCE_ID.fullmatch(identifier):
+            links.append({"id": identifier, "label": identifier, "url": f"/api/runs/{quote(identifier, safe='')}"})
+    return links
 
 
 def _unique_strings(items: list[dict], *fields: str) -> list[str]:
     seen: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, (list, tuple)):
+            for entry in value:
+                add(entry)
+            return
+        if isinstance(value, str):
+            text = value.strip()
+            if text and text not in seen:
+                seen.append(text)
+
     for item in items:
         for field in fields:
-            val = item.get(field)
-            if isinstance(val, str) and val.strip() and val.strip() not in seen:
-                seen.append(val.strip())
+            add(item.get(field))
     return seen
 
 
@@ -509,31 +531,37 @@ def _record_scope_details(record: dict, fallback_id: str = "") -> dict[str, Any]
     else:
         metric_display = section or raw_label or "记录值"
 
-    # Run/Result provenance & cross-run detection
-    run_ids = _unique_strings(nested, "run_id")
-    result_ids = _unique_strings(nested, "result_id")
-    source_files = _unique_strings(nested, "source_file", "result_file", "source_path", "path")
+    # Archive plurality is independent of run plurality. An explicit run ID
+    # takes precedence over the legacy result/scope heuristic.
+    run_ids = _unique_strings(nested, "run_id", "run_ids")
+    archive_hits = [item for item in nested if item.get("archive_result_id")]
+    source_nested = [item for item in nested if not item.get("archive_result_id")]
+    result_ids = _unique_strings(
+        source_nested, "result_id", "source_result_id", "source_result_ids", "result_ids",
+    )
+    _append_unique(result_ids, _unique_strings(archive_hits, "archive_result_id"))
+    source_files = _unique_strings(
+        source_nested, "source_file", "result_file", "source_path", "path", "source_files",
+    )
+    _append_unique(source_files, _unique_strings(archive_hits, "archive_file"))
+    requested_result_ids = _unique_strings(nested, "requested_result_id", "requested_result_ids")
+    _append_unique(requested_result_ids, _unique_strings(archive_hits, "result_id"))
     paths = _unique_strings(nested, "path", "source_path")
-    distinct_op_sources = {
-        (str(op.get("result_id") or "").strip(), str(op.get("run_id") or "").strip())
-        for op in operands
-        if op.get("result_id") or op.get("run_id")
-    }
-    is_cross_run = len(result_ids) > 1 or len(run_ids) > 1 or len(scopes) > 1 or len(distinct_op_sources) > 1
+    is_cross_run = len(run_ids) > 1 or (not run_ids and (len(result_ids) > 1 or len(scopes) > 1))
     cross_run_parts: list[str] = []
+    comparison_operands = [op for op in operands if op.get("run_id" if run_ids else "result_id")]
     if is_cross_run:
-        if len(operands) >= 2 and any(op.get("run_id") or op.get("result_id") for op in operands):
-            op_years = {str(op.get("year") or "") for op in operands if op.get("year") is not None}
-            for op in operands:
-                src_tag = str(op.get("run_id") or op.get("result_id") or "").strip()
-                if not src_tag:
-                    continue
+        operand_ids = _unique_strings(comparison_operands, "run_id" if run_ids else "result_id")
+        if len(operand_ids) > 1 and (not run_ids or set(operand_ids) == set(run_ids)):
+            op_years = {str(op["year"]) for op in comparison_operands if op.get("year") is not None}
+            for op in comparison_operands:
+                tag = str(op["run_id" if run_ids else "result_id"]).strip()
                 if len(op_years) > 1 and op.get("year") is not None:
-                    src_tag = f"{src_tag}({op['year']})"
-                if src_tag not in cross_run_parts:
-                    cross_run_parts.append(src_tag)
-        if not cross_run_parts:
-            cross_run_parts = run_ids if len(run_ids) > 1 else (result_ids if len(result_ids) > 1 else [])
+                    tag = f"{tag}({op['year']})"
+                if tag not in cross_run_parts:
+                    cross_run_parts.append(tag)
+        else:
+            cross_run_parts = run_ids or result_ids
 
     # Basis
     basis_val = str(record.get("basis") or "").strip().lower()
@@ -671,6 +699,7 @@ def _record_scope_details(record: dict, fallback_id: str = "") -> dict[str, Any]
         "basis_conflict": basis_conflict,
         "run_ids": run_ids,
         "result_ids": result_ids,
+        "requested_result_ids": requested_result_ids,
         "source_files": source_files,
         "paths": paths,
         "is_cross_run": is_cross_run,
@@ -744,10 +773,13 @@ def _canonical_records(evidence: Any, report_id: str, *, basis: str = "raw") -> 
             record["result_id"] = details["result_ids"][0]
         if len(details["result_ids"]) > 1:
             record["result_ids"] = details["result_ids"]
-        if not record.get("source_file") and details["source_files"]:
+        if not record.get("source_file") and len(details["source_files"]) == 1:
             record["source_file"] = details["source_files"][0]
         if details["source_files"]:
             record["source_files"] = details["source_files"]
+        if details["run_ids"] or details["is_cross_run"]:
+            record["is_cross_run"] = details["is_cross_run"]
+            record["cross_run_parts"] = details["cross_run_parts"]
 
         raw_status = str(record.get("status") or "").strip()
         if details["is_unavailable"]:
@@ -776,7 +808,7 @@ def _canonical_records(evidence: Any, report_id: str, *, basis: str = "raw") -> 
             if details["is_target_achieved"]:
                 record["target_met"] = True
 
-        record["source_links"] = _source_links(record)
+        record["source_links"] = _source_links(details)
         record["evidence_url"] = f"/api/agent/reports/{report_id}/evidence/{identifier}"
         result[identifier] = record
     return result
@@ -933,6 +965,8 @@ def _reference(record: dict, *, fallback_id: str = "") -> str:
         parts.append(op_label)
     if details["is_cross_run"] and details["cross_run_parts"]:
         parts.append(f"对比：{' vs '.join(_plain(p) for p in details['cross_run_parts'])}")
+    elif details["operation"] == "sum" and len(details["run_ids"]) == 1 and len(details["result_ids"]) > 1:
+        parts.append(f"运行：{_plain(details['run_ids'][0])}")
     if details["is_input"] and details["paths"]:
         parts.append(f"输入：{_plain(details['paths'][0])}")
     parts.append("校正口径" if details["basis"] == "corrected" else "原始口径")
@@ -1731,9 +1765,9 @@ def _apply_template_presentation(
     if heading:
         lines.append(f"# {heading}")
     scope_line = _scope_summary_line(eligible_list, basis=basis, require_target=require_target)
-    lines.append(f"报告模版：{_plain(template['name'])} · {scope_line}")
+    lines.append(f"报告模板：{_plain(template['name'])} · {scope_line}")
     if heading_warn:
-        lines.append("注意：模版章节名称仅作结构参考，实际筛选条件、年份与目标状态以本行及下列查证记录为准。")
+        lines.append("注意：模板章节名称仅作结构参考，实际筛选条件、年份与目标状态以本行及下列查证记录为准。")
     if clean_body:
         lines.append(clean_body)
     if len(sections) > 1:
@@ -1744,7 +1778,7 @@ def _apply_template_presentation(
             rendered_headings.add(_norm_text(sec_heading))
             lines.append(f"## {sec_heading}")
             if sec_warn:
-                lines.append("注意：模版章节名称仅作结构参考，实际数据范围与结论见上述查证数值及数据来源与计算明细。")
+                lines.append("注意：模板章节名称仅作结构参考，实际数据范围与结论见上述查证数值及数据来源与计算明细。")
             elif eligible:
                 lines.append("参见上述查证数值及数据来源与计算明细。")
             else:
@@ -1917,9 +1951,9 @@ def _artifacts(
         )
         tpl_columns = (template or {}).get("columns") or []
         if tpl_columns:
-            tpl_title = f"按模版填充 · {template['name']}"
+            tpl_title = f"按模板填充 · {template['name']}"
             if tpl_title in {RESULTS_TITLE, APPENDIX_TITLE}:
-                tpl_title = f"模版结果 · {template['id']}"
+                tpl_title = f"模板结果 · {template['id']}"
             artifacts.append(
                 {
                     "type": "table",
@@ -1949,6 +1983,91 @@ def _directory() -> Path:
     return directory
 
 
+def _short_summary_text(value: Any, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    text = re.sub(r"^#{1,6}\s*", "", text)
+    if len(text) > limit:
+        return text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _report_summary(payload: dict[str, Any]) -> dict[str, Any]:
+    answer = str(payload.get("answer") or "")
+    lines = [line.strip() for line in answer.splitlines() if line.strip()]
+    title = ""
+    heading_index = None
+    for index, line in enumerate(lines):
+        heading = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+        if heading:
+            title = heading.group(1)
+            heading_index = index
+            break
+    if not title and lines:
+        title = re.sub(r"^[-*•]\s*", "", lines[0])
+    template = payload.get("template") if isinstance(payload.get("template"), dict) else {}
+    if not title:
+        title = str(template.get("name") or "智能体报告")
+    summary_lines = lines[heading_index + 1:] if heading_index is not None else lines
+    summary_source = " ".join(re.sub(r"^#{1,6}\s*", "", line) for line in summary_lines)
+    return {
+        "report_id": str(payload.get("report_id") or ""),
+        "created_at": str(payload.get("created_at") or ""),
+        "title": _short_summary_text(title, 80),
+        "summary": _short_summary_text(summary_source, 160),
+        "template_id": str(payload.get("template_id") or ""),
+        "template_name": str(template.get("name") or ""),
+        "basis": str(payload.get("basis") or ""),
+        "require_target": bool(payload.get("require_target")),
+        "answer_source": str(payload.get("answer_source") or ""),
+        "evidence_count": len(payload.get("evidence") or []),
+        "artifact_count": len(payload.get("artifacts") or []),
+        "report_url": str(payload.get("report_url") or f"/api/agent/reports/{payload.get('report_id') or ''}"),
+    }
+
+
+@lru_cache(maxsize=512)
+def _summary_from_stat(path_text: str, mtime_ns: int, size: int) -> dict[str, Any] | None:
+    """Parse one report file once per (path, mtime_ns, size) combination."""
+    path = Path(path_text)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or not _ID.fullmatch(str(payload.get("report_id") or "")):
+        return None
+    if payload.get("report_id") != path.stem or payload.get("version") != 1:
+        return None
+    return _report_summary(payload)
+
+
+def clear_report_summary_cache() -> None:
+    _summary_from_stat.cache_clear()
+
+
+def list_reports(limit: int = 200) -> list[dict[str, Any]]:
+    """Return lightweight, newest-first summaries without report bodies or paths."""
+    folder = _directory()
+    if not folder.is_dir():
+        return []
+    folder_resolved = folder.resolve()
+    items: list[dict[str, Any]] = []
+    for path in folder.iterdir():
+        if not path.is_file() or path.suffix.lower() != ".json" or not _ID.fullmatch(path.stem):
+            continue
+        try:
+            resolved = path.resolve()
+            if resolved.parent != folder_resolved or resolved.name != path.name:
+                continue
+            stat = resolved.stat()
+        except OSError:
+            continue
+        summary = _summary_from_stat(str(resolved), int(stat.st_mtime_ns), int(stat.st_size))
+        if summary is not None:
+            items.append(dict(summary))
+    items.sort(key=lambda item: (item.get("created_at", ""), item.get("report_id", "")), reverse=True)
+    return items[: max(1, int(limit))]
+
+
 def create_report(
     *,
     question: str,
@@ -1967,11 +2086,11 @@ def create_report(
     if not isinstance(require_target, bool):
         raise ValueError("require_target must be a boolean.")
     if not isinstance(template_id, str):
-        raise ValueError("所选报告模版无效。")
+        raise ValueError("所选报告模板无效。")
     template_id = template_id.strip()
     loaded_template = agent_assets.load_template(template_id) if template_id else None
     if template_id and loaded_template is None:
-        raise ValueError("所选报告模版不存在。")
+        raise ValueError("所选报告模板不存在。")
     frozen_template = _freeze_template(loaded_template)
 
     report_id = uuid.uuid4().hex

@@ -16,7 +16,7 @@ from lxml import etree
 
 from ..config import PATHS, SETTINGS, alias_path, env_for_tools, require_file
 from . import input_history, parameter_editor, preflight, profiles, r_build, run_progress, scenario_config, target_progress
-from .processes import JobCancelled, run_streaming
+from .processes import JobCancelled, NonconvergenceStop, NONCONVERGENCE_STOP_MESSAGE, run_streaming
 
 FILE_KEYS = {
     "xmlInputFileName": "modeltime.xml", "xmldb-location": "database_basexdb",
@@ -85,12 +85,17 @@ def generate_config(profile_id: str, build: dict[str, Any], run_dir: Path,
         stop_period = -1
     overrides = parameter_editor.edits(profile_id)
     if captured_inputs is not None:
-        captured_inputs.update(config=parameter_editor.config_values(root), order=[parameter_editor.file_key(n.text) for n in root.findall('ScenarioComponents/Value') if n.text], files={}, warnings=[])
-    def component(text, record=True):
+        captured_inputs.update(config=parameter_editor.config_values(root), order=[parameter_editor.file_key(n.text) for n in root.findall('ScenarioComponents/Value') if n.text], files={}, warnings=[], path_context={})
+    def component(text, record=True, component_name=""):
         path = Path(_resolve_component(text, build_xml, profile_id))
         key = parameter_editor.file_key(text)
-        resolved = parameter_editor.effective_file(profile_id, key, path, overrides, run_dir / 'inputs', warnings=captured_inputs['warnings'] if captured_inputs is not None else None)
-        if captured_inputs is not None and record: captured_inputs['files'][key] = resolved
+        resolved = parameter_editor.effective_file(profile_id, key, path, overrides, run_dir / 'inputs', warning_context=captured_inputs['warnings'] if captured_inputs is not None else None)
+        if captured_inputs is not None:
+            if record:
+                captured_inputs['files'][key] = resolved
+            captured_inputs['path_context'][str(resolved).casefold()] = {
+                "file": key, "config": text, "component": component_name,
+            }
         return str(alias_path(resolved))
 
     for value in root.findall("./Files/Value"):
@@ -98,7 +103,7 @@ def generate_config(profile_id: str, build: dict[str, Any], run_dir: Path,
         if name in FILE_KEYS:
             if name == "xmlInputFileName":
                 raw_modeltime = value.text or "../input/gcamdata/xml/modeltime.xml"
-                value.text = component(raw_modeltime)
+                value.text = component(raw_modeltime, component_name="")
                 if captured_inputs is not None:
                     captured_inputs["modeltime_path"] = captured_inputs["files"].get(
                         parameter_editor.file_key(raw_modeltime)
@@ -106,10 +111,10 @@ def generate_config(profile_id: str, build: dict[str, Any], run_dir: Path,
             else:
                 value.text = str(alias_path(run_dir / FILE_KEYS[name]))
         elif name in ("policy-target-file", "GHGInputFileName") and value.text:
-            value.text = component(value.text, record=name != "policy-target-file" or scenario_config.summary(root)["find_path"])
+            value.text = component(value.text, record=name != "policy-target-file" or scenario_config.summary(root)["find_path"], component_name="")
     for value in root.findall("./ScenarioComponents/Value"):
         if value.text:
-            value.text = component(value.text)
+            value.text = component(value.text, component_name=value.get("name", ""))
     _set_value(root, "Strings", "scenarioName", scenario_name or root.findtext("./Strings/Value[@name='scenarioName']") or "Reference")
     _set_value(root, "Ints", "stop-year", stop_year)
     _set_value(root, "Ints", "stop-period", -1 if stop_year is not None and stop_period is None else stop_period)
@@ -173,6 +178,11 @@ _PERIOD = run_progress.PERIOD_RE
 _FAILED_PERIOD = run_progress.FAILED_PERIOD_RE
 _FINAL_TARGET = "Target finding for all years completed with status"
 _FINAL_STATUS = re.compile(r"\s+(\d+)(?=\.|\s|$)")
+# GCAM's own end-of-solve report for a nonconverged run, e.g.
+# "The following model periods did not solve: 11, 12".
+_NONCONVERGENCE_SUMMARY = re.compile(
+    r"The following model periods did not solve:\s*\d+(?:(?:\s*,\s*|\s+)\d+)*\.?\s*$"
+)
 _TRIAL_RESULT_NOTE = "未达标试算 · 仅供诊断用途。最后一次试算的各计算期已求解，BaseX 结果数据库可查询。"
 _SOLVER_TARGET_ERROR_SNIPPETS = (
     "无效的试算价格",
@@ -200,6 +210,18 @@ def _is_solver_target_error(message: Any) -> bool:
     return any(snippet in text for snippet in _SOLVER_TARGET_ERROR_SNIPPETS)
 
 
+def _explicit_target_error(run: dict[str, Any]) -> str | None:
+    """Only an engine-emitted business error, never a missing/truncated log hint."""
+    value = run.get("target_error")
+    source = run.get("target_error_source")
+    if source == "solver":
+        return str(value) if value else None
+    if source == "status_log":
+        return None
+    # Older manifests have no source: accept only the known solver messages.
+    return str(value) if value and _is_solver_target_error(value) else None
+
+
 def _starts_dispatch(line: str) -> bool:
     return run_progress.starts_dispatch(line)
 
@@ -219,6 +241,7 @@ class _DispatchEvidence:
     started: bool = False
     solved: bool = False
     failed: bool = False
+    nonconvergence_summary: bool = False
     current_year: int | None = None
     last_year: int | None = None
     target_error: str | None = None
@@ -226,7 +249,7 @@ class _DispatchEvidence:
     def observe(self, line: str) -> None:
         if _starts_dispatch(line):
             self.started = True
-            self.solved = self.failed = False
+            self.solved = self.failed = self.nonconvergence_summary = False
             self.current_year = self.last_year = None
             self.target_error = None
         year = _PERIOD.search(line)
@@ -238,6 +261,8 @@ class _DispatchEvidence:
             self.solved = True
         if _FAILED_PERIOD.search(line):
             self.failed = True
+        if _NONCONVERGENCE_SUMMARY.search(line):
+            self.nonconvergence_summary = True
         self.target_error = _target_solver_error(line) or self.target_error
 
 
@@ -319,7 +344,7 @@ def _has_target_evidence(run: dict[str, Any], enabled: bool | None,
                          report: Path | None, dispatch: _DispatchEvidence | None) -> bool:
     if enabled is True:
         return True
-    if bool(run.get("target_error")) or bool(dispatch and dispatch.target_error):
+    if bool(_explicit_target_error(run)) or bool(dispatch and dispatch.target_error):
         return True
     if enabled is False:
         return False
@@ -361,15 +386,15 @@ def results_usable(run: dict[str, Any]) -> bool:
     report = _target_report(run)
     dispatch = _read_dispatch(run)
     if run.get("status") == "success":
-        if enabled is False and not run.get("target_error") and not (dispatch and dispatch.target_error):
+        if enabled is False and not _explicit_target_error(run) and not (dispatch and dispatch.target_error):
             return True
         if not _has_target_evidence(run, enabled, report, dispatch):
             # Historical unknown run without target evidence remains queryable,
             # while its target_status stays unknown/unconfirmed.
             return True
         status = _read_final_target(report)[0] if report is not None else None
-        target_err = run.get("target_error") or (dispatch.target_error if dispatch else None)
-        if status == "1" and not target_err and (dispatch is None or (dispatch.solved and not dispatch.failed)):
+        target_error = _explicit_target_error(run) or (dispatch.target_error if dispatch else None)
+        if status == "1" and not target_error and (dispatch is None or (dispatch.solved and not dispatch.failed)):
             return True
         if status == "0" or (status != "1" and bool(dispatch and dispatch.target_error)):
             simulated = dict(run, status="failed", target_outcome="not_achieved")
@@ -409,7 +434,7 @@ def _annotate_target_and_results(run: dict[str, Any]) -> None:
             run.setdefault("target_status", "unknown")
         return
 
-    target_err = run.get("target_error") or (dispatch.target_error if dispatch else None)
+    target_err = _explicit_target_error(run) or (dispatch.target_error if dispatch else None)
     has_evidence = _has_target_evidence(run, enabled, report, dispatch)
 
     # Explicitly disabled target search (and no target solver error).
@@ -515,12 +540,45 @@ def _target_failure_message(meta: dict[str, Any], code: int, report: Path, log_p
     return " ".join(parts)
 
 
+def _failure_exit_reason(
+    meta: dict[str, Any],
+    exc: Exception,
+    cancelled: bool,
+    *,
+    dispatch: _DispatchEvidence | None = None,
+    final_target_status: str | None = None,
+) -> str:
+    """Require an explicit engine business failure to classify a nonzero exit as run_error.
+
+    Solver alerts, progress markers and missing target status can all precede
+    a process exit. Classify an unexplained nonzero code without assigning a cause.
+    """
+    if cancelled:
+        return "user_cancelled"
+    if isinstance(exc, NonconvergenceStop):
+        return "nonconvergence_stop"
+    code = meta.get("exit_code")
+    if not (
+        isinstance(code, int)
+        and not isinstance(code, bool)
+        and code != 0
+    ):
+        return "run_error"
+    explicit_current_failure = (
+        final_target_status == "0"
+        or _explicit_target_error(meta)
+        or (dispatch and (dispatch.target_error or dispatch.nonconvergence_summary))
+    )
+    return "run_error" if explicit_current_failure else "process_exit"
+
+
 def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
              scenario_name: str | None = None, stop_year: int | None = None,
              stop_period: int | None = None, max_parallelism: int | None = None,
              fast_mode: bool = False, log_fn: Callable[[str], None] | None = None,
              process_cb=None, dry_run: bool = False, timeout: int = 24 * 3600, rebuild: bool = False,
-             config_revision: str | None = None) -> dict[str, Any]:
+             config_revision: str | None = None,
+             stop_on_nonconvergence: bool = False) -> dict[str, Any]:
     profiles.load_profile(profile_id)
     if fast_mode:
         stop_year, stop_period = min(stop_year or 2025, 2025), -1
@@ -534,15 +592,20 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             "stop_period": stop_period, "fast_mode": fast_mode, "validation_only": fast_mode,
             "solver_precision": "standard", "model_root": str(PATHS.root), "failed_periods": [],
             "completed_periods": [], "period_years": [], "current_year": None, "progress_updated_at": None,
-            "calibration_warnings": [], "target_progress_warnings": []}
+            "calibration_warnings": [], "target_progress_warnings": [], "solver_alert": None,
+            "stop_on_nonconvergence": bool(stop_on_nonconvergence), "exit_reason": None}
     started = time.monotonic()
-    tracker = run_progress.RunProgressTracker(run_dir, meta, save_fn=_save_manifest)
+    tracker = run_progress.RunProgressTracker(
+        run_dir, meta, save_fn=_save_manifest, stop_on_nonconvergence=stop_on_nonconvergence,
+    )
 
     def log(msg):
         if log_fn:
             log_fn(msg)
 
     tracker.flush_now()
+    dispatch = _DispatchEvidence()
+    final_target_status: str | None = None
     try:
         initial_preflight = preflight.check_profile(
             profile_id, build=build, fast_mode=fast_mode, rebuild=rebuild,
@@ -605,6 +668,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             extra_warnings=captured_inputs["warnings"],
             profile_id=profile_id,
             include_provincial=True,
+            path_context=captured_inputs.get("path_context"),
         )
         meta["preflight"] = final_preflight
         meta["input_errors"] = list(final_preflight.get("error_messages") or [])
@@ -641,7 +705,6 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
         meta.update(command=cmd, db=str(run_dir / "database_basexdb"))
         tracker.begin_solve()
         log("启动 GCAM：" + " ".join(cmd))
-        dispatch = _DispatchEvidence()
 
         def on_line(line):
             if tracker.observe_line(line, dispatch, log_fn=log):
@@ -682,6 +745,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
                 cwd=alias_path(PATHS.exe_dir), env=env_for_tools(SETTINGS),
                 log_path=log_path, log_fn=on_line, process_cb=process_cb,
                 on_started=on_process_started, timeout=timeout,
+                stop_requested=lambda: tracker.stop_requested,
             )
             if target_tick is not None:
                 stream_kwargs["on_tick"] = target_tick
@@ -711,6 +775,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
         if info["find_path"] or dispatch.target_error:
             if info["find_path"]:
                 status, status_error = _read_final_target(report)
+                final_target_status = status
                 if status is not None:
                     meta["target_status"] = status
             else:
@@ -728,6 +793,7 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
                 )
                 meta.update(
                     target_error=target_error,
+                    target_error_source="solver" if dispatch.target_error else "status_log",
                     target_outcome="not_achieved" if explicit_failure else "unconfirmed",
                     results_available=usable_trial,
                 )
@@ -751,12 +817,18 @@ def run_gcam(profile_id: str, build: dict[str, Any] | None = None,
             raise RuntimeError(f"历史期校准检查未通过：{meta['calibration_warnings']}；请检查 CSV 数据和单位。")
         if info["find_path"]:
             meta["target_outcome"] = "achieved"
-        meta.update(status="success", stage="complete", results_available=True)
+        meta.update(status="success", stage="complete", results_available=True, exit_reason="completed")
         log(f"{'快速验证通过' if meta['validation_only'] else 'GCAM 运行成功'}，数据库：{database}")
         return meta
     except Exception as exc:
         cancelled = isinstance(exc, JobCancelled) or bool(getattr(getattr(process_cb, "__self__", None), "cancel_requested", False))
         meta.update(status="cancelled" if cancelled else "failed", error=str(exc))
+        if isinstance(exc, NonconvergenceStop) and not cancelled:
+            meta["error"] = f"{NONCONVERGENCE_STOP_MESSAGE}日志：{log_path}"
+        meta["exit_reason"] = _failure_exit_reason(
+            meta, exc, cancelled,
+            dispatch=dispatch, final_target_status=final_target_status,
+        )
         if cancelled:
             meta["results_available"] = False
             meta.pop("result_note", None)

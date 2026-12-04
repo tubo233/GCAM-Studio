@@ -33,6 +33,7 @@ import { useProfiles } from '../context/ProfileContext'
 import { ParameterGrid } from './ParameterTable'
 import type { PreflightReport, XmlItem } from '../types'
 import { analyzePolicyXml, detectPolicyConflicts, type PolicyAnalysis } from '../utils/policyXml'
+import { useFocusFlash } from '../utils/useFocusFlash'
 
 const { Text } = Typography
 
@@ -141,6 +142,7 @@ export default function ScenarioSettings({
   const [preflight, setPreflight] = useState<PreflightReport | null>(null)
   const [policyInfo, setPolicyInfo] = useState<{ source: string; file: string; description: string }[]>([])
   const version = useInputVersion()
+  useFocusFlash(searchParams.get('focus'))
 
   useEffect(() => {
     if (searchParams.get('openPolicy') === '1') setLibrary(true)
@@ -692,7 +694,7 @@ export default function ScenarioSettings({
         </section>
 
         {/* 卡片 2：政策与约束 */}
-        <section className="gs-card gs-sec gs-sec--policy" aria-labelledby="policy-title">
+        <section className="gs-card gs-sec gs-sec--policy" data-focus="policies" aria-labelledby="policy-title">
           <div className="gs-policy__head">
             <div className="gs-sec__head">
               <div className="gs-sec__title-row">
@@ -904,7 +906,7 @@ export default function ScenarioSettings({
 
         {/* 卡片 3：全球气候目标搜索 */}
         <section className="gs-card gs-sec gs-sec--target" aria-labelledby="target-title">
-          <div className="gs-target__head">
+          <div className="gs-target__head" data-focus="find-path">
             <div className="gs-sec__head">
               <h2 id="target-title" className="gs-section-title gs-sec__title">
                 全球气候目标搜索
@@ -923,7 +925,7 @@ export default function ScenarioSettings({
           </div>
 
           {findPath && (
-            <div className="gs-target__row">
+            <div className="gs-target__row" data-focus="target-file">
               <div className="gs-target__field">
                 <label htmlFor="target-file" className="gs-field__label">
                   目标定义文件

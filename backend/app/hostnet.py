@@ -10,7 +10,7 @@ import string
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,8 +18,26 @@ from typing import Any
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IPV6 = re.compile(r"[0-9a-fA-F:]+:[0-9a-fA-F:]*")
 _CACHE_SECONDS = 30.0
-_cached_ips: tuple[tuple[int, ...], float, set[str]] | None = None
+_cached_ips: tuple[tuple[int, ...], float, _LocalAddresses] | None = None
 _MAX_ENTRIES = 4000
+
+# Explicit ranges that may use the shared agent interface. Deliberately not
+# ``is_private``: Python also classifies documentation, benchmarking, CGNAT and
+# other reserved blocks as private, and those must stay outside this boundary.
+_AGENT_IPV4_NETWORKS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+)
+_AGENT_IPV6_NETWORKS = (
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+)
+
+AGENT_CLIENT_LOCAL = "local"
+AGENT_CLIENT_LAN = "lan"
+AGENT_CLIENT_DENIED = "denied"
 
 _VIRTUAL_NAME_RE = re.compile(
     r"(?:virtual|vethernet|hyper-v|vmware|virtualbox|vbox|qemu|parallels|"
@@ -55,6 +73,12 @@ class _AdapterInfo:
     ipv6_gateways: tuple[str, ...]
     dns_servers: tuple[str, ...]
     ipv4_metric: int = 9999
+
+
+@dataclass(frozen=True)
+class _LocalAddresses:
+    for_local_permissions: set[str]
+    link_local_ipv4: set[str]
 
 
 @dataclass(frozen=True)
@@ -108,6 +132,11 @@ def _usable_lan_ipv4(ip: str) -> bool:
         return False
     first = obj.packed[0]
     return first not in (0, 127, 255)
+
+
+def _is_link_local_ipv4(ip: str) -> bool:
+    obj = _parse_ip(ip)
+    return isinstance(obj, ipaddress.IPv4Address) and obj.is_link_local
 
 
 def _usable_local_ipv6(ip: str) -> bool:
@@ -351,10 +380,10 @@ def _parse_ipconfig(text: str) -> list[_AdapterInfo]:
             clean = re.sub(r"\((?:Preferred|首选|Tentative|暂定|Deprecated|已弃用)\)", "", value, flags=re.I).strip()
             v4_hits = _IPV4.findall(clean)
             v6_hits = [m for m in _IPV6.findall(clean) if ":" in m]
-            if field == "ipv4_uni":
+            if field in ("ipv4_uni", "ipv4_link_local"):
                 for ip in v4_hits:
                     norm = normalize_client_host(ip)
-                    if norm:
+                    if norm and (field == "ipv4_uni" or _is_link_local_ipv4(norm)):
                         v4_uni.append(norm)
             elif field == "ipv6_uni":
                 for ip in v6_hits:
@@ -393,6 +422,8 @@ def _parse_ipconfig(text: str) -> list[_AdapterInfo]:
                     has_mac = bool(val)
                 elif any(k in key for k in ("autoconfiguration ipv4", "自动配置 ipv4")):
                     last_field = ""
+                    if not re.search(r"\((?:Tentative|Duplicate|暂定|重复)\)", val, flags=re.I):
+                        record_ips("ipv4_link_local", val)
                 elif "ipv4" in key:
                     last_field = "ipv4_uni"
                     record_ips(last_field, val)
@@ -463,7 +494,7 @@ def _excluded_peer_ips(adapters: Sequence[_AdapterInfo] | None) -> set[str]:
     return excluded
 
 
-def _probe_route_ipv4() -> str:
+def _route_ipv4_candidates() -> Iterator[str]:
     for target in (("8.8.8.8", 80), ("192.168.255.255", 9)):
         try:
             probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -474,9 +505,12 @@ def _probe_route_ipv4() -> str:
                 probe.close()
         except OSError:
             continue
-        if _usable_lan_ipv4(ip):
-            return ip
-    return ""
+        if ip:
+            yield ip
+
+
+def _probe_route_ipv4() -> str:
+    return next((ip for ip in _route_ipv4_candidates() if _usable_lan_ipv4(ip)), "")
 
 
 def _ranked_physical_ipv4s(adapters: Sequence[_AdapterInfo] | None) -> list[str]:
@@ -519,8 +553,16 @@ def _ranked_physical_ipv4s(adapters: Sequence[_AdapterInfo] | None) -> list[str]
     return sorted(found)
 
 
-def _collect_local_ips() -> set[str]:
+def _collect_local_ips() -> _LocalAddresses:
     found: set[str] = {"127.0.0.1", "::1"}
+    link_local: set[str] = set()
+
+    def record_ipv4(ip: str) -> None:
+        if _usable_lan_ipv4(ip):
+            found.add(ip)
+        elif _is_link_local_ipv4(ip):
+            link_local.add(ip)
+
     adapters = _discover_adapters()
     if adapters is not None:
         excluded = _excluded_peer_ips(adapters)
@@ -529,30 +571,34 @@ def _collect_local_ips() -> set[str]:
                 continue
             for raw_ip in adapter.ipv4_unicast:
                 ip = normalize_client_host(raw_ip)
-                if _usable_lan_ipv4(ip) and ip not in excluded:
-                    found.add(ip)
+                if ip not in excluded:
+                    record_ipv4(ip)
             for raw_ip in adapter.ipv6_unicast:
                 ip = normalize_client_host(raw_ip)
                 if _usable_local_ipv6(ip) and ip not in excluded:
                     found.add(ip)
-        return found
+        return _LocalAddresses(found, link_local)
 
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None):
             ip = normalize_client_host(info[4][0])
             parsed = _parse_ip(ip)
             if isinstance(parsed, ipaddress.IPv4Address):
-                if _usable_lan_ipv4(ip):
-                    found.add(ip)
-            elif isinstance(parsed, ipaddress.IPv6Address):
-                if _usable_local_ipv6(ip):
-                    found.add(ip)
+                record_ipv4(ip)
+            elif _usable_local_ipv6(ip):
+                found.add(ip)
     except OSError:
         pass
-    route_src = _probe_route_ipv4()
-    if route_src:
-        found.add(route_src)
-    return found
+    # Preserve the normal route source preference while recording link-local
+    # sources separately, even when another route has an ordinary IPv4 source.
+    route_src_found = False
+    for ip in _route_ipv4_candidates():
+        if _is_link_local_ipv4(ip):
+            link_local.add(ip)
+        elif not route_src_found and _usable_lan_ipv4(ip):
+            found.add(ip)
+            route_src_found = True
+    return _LocalAddresses(found, link_local)
 
 
 def clear_network_cache() -> None:
@@ -560,7 +606,7 @@ def clear_network_cache() -> None:
     _cached_ips = None
 
 
-def local_ip_addresses() -> set[str]:
+def _local_addresses() -> _LocalAddresses:
     global _cached_ips
     cache_key = (
         id(_collect_local_ips),
@@ -568,14 +614,19 @@ def local_ip_addresses() -> set[str]:
         id(_windows_adapters_win32),
         id(subprocess.run),
         id(socket.getaddrinfo),
+        id(_route_ipv4_candidates),
         id(socket.socket),
     )
     now = time.monotonic()
     if _cached_ips and _cached_ips[0] == cache_key and now - _cached_ips[1] < _CACHE_SECONDS:
-        return set(_cached_ips[2])
+        return _cached_ips[2]
     found = _collect_local_ips()
     _cached_ips = (cache_key, now, found)
-    return set(found)
+    return found
+
+
+def local_ip_addresses() -> set[str]:
+    return set(_local_addresses().for_local_permissions)
 
 
 def is_local_client(host: str | None, local_ips: set[str] | None = None) -> bool:
@@ -597,6 +648,72 @@ def is_local_client(host: str | None, local_ips: set[str] | None = None) -> bool
         if norm:
             normalized_ips.add(norm)
     return text in normalized_ips
+
+
+def _normalized_local_ips(local_ips: set[str] | None) -> set[str]:
+    ips = local_ips if local_ips is not None else local_ip_addresses()
+    normalized: set[str] = set()
+    for raw in ips:
+        parsed = _parse_ip(raw)
+        if parsed is not None:
+            normalized.add(str(parsed))
+    return normalized
+
+
+def is_trusted_server_host(host: str | None, local_ips: set[str] | None = None) -> bool:
+    """True only for ``localhost``, loopback literals, or a real local NIC IP.
+
+    This is deliberately narrower than :func:`is_local_client`: arbitrary
+    private/link-local literals are valid client peers but are not trusted
+    Host values unless the machine actually owns them. DNS names other than
+    the exact name ``localhost`` are always rejected.
+    """
+    text = normalize_client_host(host).rstrip(".")
+    if not text:
+        return False
+    if text == "localhost":
+        return True
+    parsed = _parse_ip(text)
+    if parsed is None:
+        return False
+    if parsed.is_loopback:
+        return True
+    if local_ips is None and isinstance(parsed, ipaddress.IPv4Address) and parsed.is_link_local:
+        # A link-local Host may serve shared agent requests. Keep the TCP peer
+        # classification on the existing list used for local-only permissions.
+        return str(parsed) in _local_addresses().link_local_ipv4
+    return str(parsed) in _normalized_local_ips(local_ips)
+
+
+def classify_agent_client(host: str | None, local_ips: set[str] | None = None) -> str:
+    """Classify the real TCP peer for agent access.
+
+    Returns ``local`` for this computer, ``lan`` for the explicitly allowed
+    private/link-local ranges, and ``denied`` for everything else. Hostnames,
+    invalid values, unspecified addresses and multicast are denied: the
+    caller must pass the TCP peer address, never a forwarded header.
+    """
+    parsed = _parse_ip(host)
+    if parsed is None:
+        name = normalize_client_host(host).rstrip(".")
+        return AGENT_CLIENT_LOCAL if name == "localhost" else AGENT_CLIENT_DENIED
+    normalized = str(parsed)
+    if parsed.is_loopback:
+        return AGENT_CLIENT_LOCAL
+    if normalized in _normalized_local_ips(local_ips):
+        return AGENT_CLIENT_LOCAL
+    if isinstance(parsed, ipaddress.IPv4Address):
+        if any(parsed in network for network in _AGENT_IPV4_NETWORKS):
+            return AGENT_CLIENT_LAN
+    elif isinstance(parsed, ipaddress.IPv6Address):
+        if any(parsed in network for network in _AGENT_IPV6_NETWORKS):
+            return AGENT_CLIENT_LAN
+    return AGENT_CLIENT_DENIED
+
+
+def is_agent_client_allowed(host: str | None, local_ips: set[str] | None = None) -> bool:
+    """True when the peer may use the shared agent read/chat interface."""
+    return classify_agent_client(host, local_ips) in (AGENT_CLIENT_LOCAL, AGENT_CLIENT_LAN)
 
 
 def lan_ipv4_addresses() -> list[str]:

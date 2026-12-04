@@ -1,13 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, Button, Input, Modal, Select, Spin, Upload, message } from 'antd'
-import { DeleteOutlined, UploadOutlined } from '@ant-design/icons'
+import { Alert, Drawer, Input, Modal, Select, Spin, message } from 'antd'
 import { Link } from 'react-router-dom'
 import ReactECharts from 'echarts-for-react'
-import { apiGet, apiStream, fmtSize } from '../api'
+import { apiGet, apiStream } from '../api'
 import { useProfiles } from '../context/ProfileContext'
+import { useCapabilities } from '../context/CapabilitiesContext'
 import { describeRunStatus, RunLike } from '../utils/runStatus'
-import AssetDropzone from '../components/AssetDropzone'
-import { CorrectionList, TemplateList, CorrectionItem, TemplateItem } from '../components/AgentAssetLists'
+import { CorrectionItem, TemplateItem } from '../components/AgentAssetLists'
+import HistoryRail, { HistoryRailState } from './agent/HistoryRail'
+import CorrectionCard from './agent/CorrectionCard'
+import TemplateCard from './agent/TemplateCard'
+import CorrectionPreviewModal from './agent/CorrectionPreviewModal'
+import TemplatePreviewModal from './agent/TemplatePreviewModal'
+import {
+  createSessionId, deleteSession, fetchSession, isMissingEndpoint, listSessions,
+  renameSession, saveSession, sessionConflictDetail, sessionLimitDetail, titleFromQuestion,
+  SessionDetail, SessionSummary,
+} from './agent/sessions'
+import './agent/Agent.css'
 
 type Basis = 'raw' | 'corrected'
 type ReportRequest = { basis: Basis; template_id: string; require_target: boolean }
@@ -48,7 +58,7 @@ type ChatMessage = {
   error?: string
 }
 
-const BASIS_LABELS: Record<Basis, string> = { raw: '原始数据', corrected: '校正数据' }
+const BASIS_LABELS: Record<Basis, string> = { raw: '模型原始值', corrected: '用校正值替换' }
 
 const EVIDENCE_LABELS: Record<string, string> = {
   id: '来源编号', evidence_id: '来源编号', operands: '操作数', formula: '公式', operation: '计算方式',
@@ -63,7 +73,10 @@ const EVIDENCE_LABELS: Record<string, string> = {
   target_error: '目标搜索错误', result_note: '诊断说明', error: '错误信息', error_code: '错误码', note: '说明',
 }
 
-const CHART_COLORS = ['#0E7C6B', '#D9622B', '#4F5BD5', '#B54A9C']
+/** §10.1：多序列图表的固定分类色顺序 */
+const CHART_COLORS = ['#257DE0', '#F47230', '#00B894', '#F2A600', '#EE7FAC', '#008A17', '#6A4CE2', '#EC4647']
+/** 表格超过这个行数就限高滚动（§8.3） */
+const TABLE_SCROLL_ROWS = 12
 
 /** 展示层统一用词：界面上不出现「证据」，后端/模型文本里的旧用词显示为「来源」（只替换这一个词）。 */
 function cleanText(value: unknown): string {
@@ -244,18 +257,32 @@ const SUGGESTIONS = [
 let seq = 0
 const nextId = () => `m${Date.now()}-${seq++}`
 
+/** 历史栏第二行的灰字：最后一条消息的前 40 字。 */
+function previewText(list: ChatMessage[]): string {
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const content = String(list[index].content || '').replace(/\s+/g, ' ').trim()
+    if (content) return cleanText(content).slice(0, 40)
+  }
+  return ''
+}
+
+/** 后端存的是不透明 JSON，读回来时只认这里用到的字段。 */
+function normalizeMessages(raw: unknown): ChatMessage[] {
+  const list = Array.isArray(raw) ? raw : []
+  return list.map((item: any, index) => ({
+    id: typeof item?.id === 'string' && item.id ? item.id : `srv-${index}`,
+    role: item?.role === 'user' ? 'user' : 'assistant',
+    content: typeof item?.content === 'string' ? item.content : '',
+    request: item?.request && typeof item.request === 'object' ? item.request as ReportRequest : undefined,
+    report: item?.report && typeof item.report === 'object' ? item.report as Report : undefined,
+    error: typeof item?.error === 'string' && item.error ? item.error : undefined,
+  }))
+}
+
 function IconLock() {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <rect x="3" y="11" width="18" height="11" rx="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" />
-    </svg>
-  )
-}
-
-function IconPlus() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M5 12h14" /><path d="M12 5v14" />
     </svg>
   )
 }
@@ -269,23 +296,6 @@ function IconSparkle() {
   )
 }
 
-function IconDoc({ color = 'currentColor' }: { color?: string }) {
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
-      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
-    </svg>
-  )
-}
-
-function IconDownload() {
-  return (
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m7 10 5 5 5-5" /><path d="M12 15V3" />
-    </svg>
-  )
-}
-
 function IconSend() {
   return (
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -294,18 +304,9 @@ function IconSend() {
   )
 }
 
-function IconWarning() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
-      <path d="M12 9v4" /><path d="M12 17h.01" />
-    </svg>
-  )
-}
-
 function IconCheck() {
   return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M20 6 9 17l-5-5" />
     </svg>
   )
@@ -313,16 +314,8 @@ function IconCheck() {
 
 function IconChevron() {
   return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="m6 9 6 6 6-6" />
-    </svg>
-  )
-}
-
-function IconUpload() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m17 8-5-5-5 5" /><path d="M12 3v12" />
     </svg>
   )
 }
@@ -354,6 +347,7 @@ export default function Chat() {
 }
 
 function ChatSession({ activeId }: { activeId: string }) {
+  const { canConfigureAgent } = useCapabilities()
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [basis, setBasis] = useState<Basis>('raw')
@@ -363,23 +357,51 @@ function ChatSession({ activeId }: { activeId: string }) {
   const [status, setStatus] = useState('')
   const [chatStatus, setChatStatus] = useState<{ configured: boolean; model: string } | null>(null)
   const [loadError, setLoadError] = useState(false)
-  const [template, setTemplate] = useState<{ exists: boolean; name: string; content: string; size: number } | null>(null)
-  const [templateModal, setTemplateModal] = useState(false)
-  const [uploadOpen, setUploadOpen] = useState(false)
+
+  // 历史对话
+  const [sessions, setSessions] = useState<SessionSummary[]>([])
+  const [railState, setRailState] = useState<HistoryRailState>('loading')
+  const [sessionId, setSessionId] = useState('')
+  const [sessionTitle, setSessionTitle] = useState('')
+  const [previews, setPreviews] = useState<Record<string, string>>({})
+  const [historyOpen, setHistoryOpen] = useState(false)
+
+  // 资料库（校正数据 / 报告模板）
   const [corrections, setCorrections] = useState<CorrectionItem[]>([])
   const [templates, setTemplates] = useState<TemplateItem[]>([])
   const [assetsError, setAssetsError] = useState(false)
   const [assetBusy, setAssetBusy] = useState(false)
+  const [correctionPreview, setCorrectionPreview] = useState<CorrectionItem | null>(null)
+  const [templatePreview, setTemplatePreview] = useState<TemplateItem | null>(null)
   const [logModal, setLogModal] = useState(false)
   const [corrLog, setCorrLog] = useState('')
+
+  // 数据来源
   const [selected, setSelected] = useState<{ reportId: string; evidenceId: string } | null>(null)
   const [detailCache, setDetailCache] = useState<Record<string, Evidence>>({})
   const [detailLoadingKey, setDetailLoadingKey] = useState('')
   const [toolsOpen, setToolsOpen] = useState<Record<string, boolean>>({})
   const [artifactView, setArtifactView] = useState<Record<string, 'table' | 'chart'>>({})
+
   const abortRef = useRef<AbortController | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const detailRequested = useRef<Set<string>>(new Set())
+  const railStateRef = useRef<HistoryRailState>('loading')
+  const mountedRef = useRef(true)
+  /** 切换对话时递增：防止上一轮的收尾把消息写进新对话。 */
+  const epochRef = useRef(0)
+  /** 当前对话在服务端的版本时间（`updated_at`），发给后端做并发校验。 */
+  const sessionBaseRef = useRef<{ id: string; updatedAt: string }>({ id: '', updatedAt: '' })
+
+  const updateRailState = (next: HistoryRailState) => {
+    railStateRef.current = next
+    setRailState(next)
+  }
+
+  /** 记住服务端版本时间；空字符串表示“这个对话还没存过”。 */
+  const setSessionBase = (id: string, updatedAt?: string) => {
+    sessionBaseRef.current = { id, updatedAt: updatedAt || '' }
+  }
 
   const loadAssets = async () => {
     try {
@@ -392,25 +414,41 @@ function ChatSession({ activeId }: { activeId: string }) {
       setTemplates(t.items || [])
       setTemplateId((id) => (t.items?.some((item) => item.id === id) ? id : ''))
     } catch {
-      /* the libraries are optional; a failure must not break the chat */
+      /* 资料库是可选的；读取失败不影响继续提问 */
       setAssetsError(true)
     }
   }
 
   const loadStatus = async () => {
-    const [s, t] = await Promise.all([
-      apiGet<{ configured: boolean; model: string }>('/api/chat/status'),
-      apiGet<{ exists: boolean; name: string; content: string; size: number }>('/api/chat/template'),
-    ])
-    setChatStatus(s)
-    setTemplate(t)
+    const status = await apiGet<{ configured: boolean; model: string }>('/api/chat/status')
+    setChatStatus(status)
     setLoadError(false)
   }
 
   useEffect(() => {
+    mountedRef.current = true
     loadStatus().catch(() => setLoadError(true))
     loadAssets()
-    return () => abortRef.current?.abort()
+    return () => {
+      mountedRef.current = false
+      abortRef.current?.abort()
+    }
+  }, [])
+
+  // 打开页面时载入历史对话，并自动打开最近一次
+  useEffect(() => {
+    ;(async () => {
+      try {
+        const items = await listSessions()
+        if (!mountedRef.current) return
+        setSessions(items)
+        updateRailState('ok')
+        if (items.length) await openSession(items[0].id)
+      } catch (err) {
+        if (!mountedRef.current) return
+        updateRailState(isMissingEndpoint(err) ? 'missing' : 'error')
+      }
+    })()
   }, [])
 
   useEffect(() => {
@@ -419,8 +457,8 @@ function ChatSession({ activeId }: { activeId: string }) {
   }, [messages, status])
 
   const latestReport = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      if (messages[i].report) return messages[i].report as Report
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index].report) return messages[index].report as Report
     }
     return null
   }, [messages])
@@ -458,12 +496,10 @@ function ChatSession({ activeId }: { activeId: string }) {
     setDetailLoadingKey(key)
     apiGet<Evidence>(`/api/agent/reports/${selectedReport.report_id}/evidence/${encodeURIComponent(selected.evidenceId)}`)
       .then((record) => {
-        if (record && typeof record === 'object') {
-          setDetailCache((prev) => ({ ...prev, [key]: record }))
-        }
+        if (record && typeof record === 'object') setDetailCache((prev) => ({ ...prev, [key]: record }))
       })
       .catch(() => {
-        /* keep the summary when the full record cannot be loaded */
+        /* 取不到明细时保留摘要 */
       })
       .finally(() => setDetailLoadingKey((current) => (current === key ? '' : current)))
   }, [selected, selectedReport, selectedSummary, detailCache])
@@ -472,21 +508,220 @@ function ChatSession({ activeId }: { activeId: string }) {
     setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)))
   }
 
+  const stop = () => {
+    abortRef.current?.abort()
+    setStatus('')
+  }
+
+  /** 保存整份对话；只在消息都结束后调用（streaming 标记不落盘）。 */
+  const persistTurn = (id: string, title: string, list: ChatMessage[]) => {
+    if (railStateRef.current === 'missing') return
+    const payload = list
+      .filter((item) => !item.streaming)
+      .map((item) => {
+        const { streaming, ...rest } = item
+        return rest
+      })
+    const base = sessionBaseRef.current.id === id ? sessionBaseRef.current.updatedAt : ''
+    saveSession(id, title, payload, base)
+      .then((saved: SessionSummary | null) => {
+        if (!mountedRef.current) return
+        if (saved?.updated_at) setSessionBase(id, saved.updated_at)
+        else void syncSessionBase(id)
+        const preview = previewText(list)
+        setSessions((prev) => {
+          const existing = prev.find((item) => item.id === id)
+          const next: SessionSummary = {
+            id,
+            title,
+            created_at: saved?.created_at || existing?.created_at,
+            updated_at: saved?.updated_at || new Date().toISOString(),
+            message_count: payload.length,
+          }
+          return [next, ...prev.filter((item) => item.id !== id)]
+        })
+        setPreviews((prev) => ({ ...prev, [id]: preview }))
+      })
+      .catch((err) => {
+        if (!mountedRef.current) return
+        const conflict = sessionConflictDetail(err)
+        if (conflict) {
+          message.warning(conflict)
+          void reloadAfterConflict(id)
+          return
+        }
+        const limit = sessionLimitDetail(err)
+        if (limit) {
+          message.warning(limit)
+          return
+        }
+        if (isMissingEndpoint(err)) {
+          updateRailState('missing')
+          return
+        }
+        message.warning('本轮对话未能保存到历史记录。')
+      })
+  }
+
+  /** 只同步服务端版本时间（重命名会改 `updated_at`），不动本地消息。 */
+  const syncSessionBase = async (id: string) => {
+    try {
+      const detail = await fetchSession(id)
+      if (!mountedRef.current) return
+      if (sessionBaseRef.current.id !== id) return
+      setSessionBase(id, detail.updated_at)
+    } catch {
+      /* 取不到版本时下一次保存不带 base_updated_at，按旧行为整份覆盖 */
+    }
+  }
+
+  /**
+   * 409 `session_conflict`：这份对话已被同事改过。
+   * 用服务端的副本替换本地消息（刚完成的一轮可能丢失，这是接受的），并刷新历史列表。
+   */
+  const reloadAfterConflict = async (id: string) => {
+    try {
+      const detail = await fetchSession(id)
+      if (!mountedRef.current) return
+      // 新一轮问答已经开始了：不要用旧副本盖掉它
+      if (abortRef.current) return
+      const restored = normalizeMessages(detail.messages)
+      setSessionId(detail.id)
+      setSessionTitle(detail.title || '')
+      setMessages(restored)
+      setSelected(null)
+      setDetailCache({})
+      detailRequested.current = new Set()
+      setPreviews((prev) => ({ ...prev, [detail.id]: previewText(restored) }))
+      setSessionBase(detail.id, detail.updated_at)
+    } catch {
+      /* 取不到服务端副本时保留本地内容，下次保存会继续提示冲突 */
+    }
+    try {
+      const items = await listSessions()
+      if (!mountedRef.current) return
+      setSessions(items)
+      updateRailState('ok')
+    } catch (err) {
+      if (!mountedRef.current) return
+      updateRailState(isMissingEndpoint(err) ? 'missing' : 'error')
+    }
+  }
+
+  /** 切换/新建对话前停掉正在流的回答。 */
+  const abortStream = () => {
+    abortRef.current?.abort()
+    setStatus('')
+  }
+
+  const openSession = async (id: string) => {
+    abortStream()
+    epochRef.current += 1
+    try {
+      const detail: SessionDetail = await fetchSession(id)
+      if (!mountedRef.current) return
+      const restored = normalizeMessages(detail.messages)
+      setSessionId(detail.id)
+      setSessionTitle(detail.title || '')
+      setSessionBase(detail.id, detail.updated_at)
+      setMessages(restored)
+      setSelected(null)
+      setDetailCache({})
+      detailRequested.current = new Set()
+      setPreviews((prev) => ({ ...prev, [detail.id]: previewText(restored) }))
+    } catch (err) {
+      if (!mountedRef.current) return
+      if (isMissingEndpoint(err)) updateRailState('missing')
+      else message.error('打开历史对话失败，请稍后重试。')
+    }
+  }
+
+  const startNewSession = () => {
+    abortStream()
+    epochRef.current += 1
+    setSessionId('')
+    setSessionTitle('')
+    setSessionBase('', '')
+    setMessages([])
+    setSelected(null)
+    setHistoryOpen(false)
+  }
+
+  const handleRename = async (id: string, title: string) => {
+    try {
+      const saved = await renameSession(id, title)
+      setSessions((prev) => prev.map((item) => (item.id === id ? { ...item, title } : item)))
+      if (id === sessionId) {
+        setSessionTitle(title)
+        // 重命名也会改服务端的 updated_at，同步一下免得上一次保存被判成冲突
+        if (saved?.updated_at) setSessionBase(id, saved.updated_at)
+        else void syncSessionBase(id)
+      }
+      message.success('已重命名')
+    } catch (err) {
+      if (isMissingEndpoint(err)) updateRailState('missing')
+      else message.error('重命名失败，请稍后重试。')
+    }
+  }
+
+  const handleDelete = (id: string) => {
+    Modal.confirm({
+      title: '删除这个对话？',
+      content: '删除后无法恢复。报告本体已经单独存盘，不受影响。',
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await deleteSession(id)
+          setSessions((prev) => prev.filter((item) => item.id !== id))
+          setPreviews((prev) => {
+            const next = { ...prev }
+            delete next[id]
+            return next
+          })
+          if (id === sessionId) startNewSession()
+          message.success('对话已删除')
+        } catch (err) {
+          if (isMissingEndpoint(err)) updateRailState('missing')
+          else message.error('删除失败，请稍后重试。')
+        }
+      },
+    })
+  }
+
   const send = async (text?: string) => {
     const question = (text ?? input).trim()
     if (!question || busy || abortRef.current) return
     if (!chatStatus?.configured) {
-      message.warning('请先在「环境设置」的 AI 智能体部分填写接口地址、模型和 API Key。')
+      message.warning(
+        canConfigureAgent
+          ? '请先在「环境设置」的 AI 智能体部分填写接口地址、模型和 API Key。'
+          : 'AI 服务由主机管理员在主机上配置，尚未启用。',
+      )
       return
     }
     const userMsg: ChatMessage = { id: nextId(), role: 'user', content: question }
     const assistantId = nextId()
     const request: ReportRequest = { basis, template_id: templateId, require_target: requireTarget }
-    const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', streaming: true, request }
+    let assistant: ChatMessage = { id: assistantId, role: 'assistant', content: '', streaming: true, request }
     const history = messages
       .filter((m) => m.content && (m.role === 'user' || m.report))
       .map((m) => ({ role: m.role, content: m.content }))
-    setMessages((prev) => [...prev, userMsg, assistantMsg])
+    const base = messages
+    const sid = sessionId || createSessionId()
+    const title = sessionTitle || titleFromQuestion(question) || '新对话'
+    const epoch = epochRef.current
+    if (!sessionId) {
+      setSessionId(sid)
+      setSessionTitle(title)
+      setSessionBase(sid, '')
+    }
+    const patchAssistant = (patch: Partial<ChatMessage>) => {
+      assistant = { ...assistant, ...patch }
+      updateAssistant(assistantId, patch)
+    }
+    setMessages((prev) => [...prev, userMsg, assistant])
     setInput('')
     setBusy(true)
     setStatus('正在分析')
@@ -501,29 +736,29 @@ function ChatSession({ activeId }: { activeId: string }) {
         { question, history, profile_id: activeId || '', ...request },
         (evt) => {
           if (finished) return
-          const d = evt.data || {}
+          const data = evt.data || {}
           if (evt.event === 'status') {
-            setStatus(d.message || '正在分析')
+            setStatus(data.message || '正在分析')
           } else if (evt.event === 'delta') {
-            acc += d.text || ''
-            updateAssistant(assistantId, { content: acc })
+            acc += data.text || ''
+            patchAssistant({ content: acc })
           } else if (evt.event === 'error') {
             finished = true
-            updateAssistant(assistantId, { error: cleanText(d.message || '发生错误'), streaming: false })
+            patchAssistant({ error: cleanText(data.message || '发生错误'), streaming: false })
             setStatus('')
           } else if (evt.event === 'done') {
             finished = true
             const report: Report = {
-              report_id: typeof d.report_id === 'string' ? d.report_id : '',
-              answer: typeof d.answer === 'string' ? d.answer : '',
-              artifacts: Array.isArray(d.artifacts) ? d.artifacts : [],
-              evidence: Array.isArray(d.evidence) ? d.evidence : [],
-              tools: Array.isArray(d.tools) ? d.tools : [],
-              template_id: typeof d.template_id === 'string' ? d.template_id : undefined,
-              basis: d.basis === 'raw' || d.basis === 'corrected' ? d.basis : undefined,
-              require_target: typeof d.require_target === 'boolean' ? d.require_target : undefined,
+              report_id: typeof data.report_id === 'string' ? data.report_id : '',
+              answer: typeof data.answer === 'string' ? data.answer : '',
+              artifacts: Array.isArray(data.artifacts) ? data.artifacts : [],
+              evidence: Array.isArray(data.evidence) ? data.evidence : [],
+              tools: Array.isArray(data.tools) ? data.tools : [],
+              template_id: typeof data.template_id === 'string' ? data.template_id : undefined,
+              basis: data.basis === 'raw' || data.basis === 'corrected' ? data.basis : undefined,
+              require_target: typeof data.require_target === 'boolean' ? data.require_target : undefined,
             }
-            updateAssistant(assistantId, { content: report.answer, report, streaming: false })
+            patchAssistant({ content: report.answer, report, streaming: false })
             setStatus('')
           }
         },
@@ -532,65 +767,31 @@ function ChatSession({ activeId }: { activeId: string }) {
       if (!finished) throw new Error('连接提前结束，请重试。')
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
-        updateAssistant(assistantId, { error: cleanText(err?.message || '连接失败'), streaming: false })
+        patchAssistant({ error: cleanText(err?.message || '连接失败'), streaming: false })
       } else {
-        updateAssistant(assistantId, { content: acc, error: '已停止生成，报告未完成。', streaming: false })
+        patchAssistant({ content: acc, error: '已停止生成，报告未完成。', streaming: false })
       }
       setStatus('')
     } finally {
       abortRef.current = null
       setBusy(false)
-    }
-  }
-
-  const stop = () => {
-    abortRef.current?.abort()
-    setStatus('')
-  }
-
-  const clear = () => {
-    if (busy) return
-    setMessages([])
-    setSelected(null)
-    setStatus('')
-  }
-
-  const uploadTemplate = async (options: any) => {
-    const file = options.file as File
-    const formData = new FormData()
-    formData.append('file', file)
-    try {
-      const res = await fetch('/api/chat/template', { method: 'POST', body: formData })
-      const json = await res.json()
-      if (!res.ok) throw new Error(json?.detail || '上传失败')
-      message.success(`范例已上传：${json.data.chars} 字`)
-      await loadStatus()
-      setTemplateModal(true)
-    } catch (err: any) {
-      message.error(err?.message || '上传失败')
-    }
-    return false
-  }
-
-  const deleteTemplate = async () => {
-    try {
-      const res = await fetch('/api/chat/template', { method: 'DELETE' })
-      if (!res.ok) throw new Error('删除失败')
-      message.success('范例已删除')
-      await loadStatus()
-    } catch (err: any) {
-      message.error(err?.message || '删除失败')
+      if (epoch === epochRef.current) {
+        assistant = { ...assistant, streaming: false }
+        updateAssistant(assistantId, { streaming: false })
+        persistTurn(sid, title, [...base, userMsg, assistant])
+      }
     }
   }
 
   const toggleCorrection = async (id: string, enabled: boolean) => {
     setAssetBusy(true)
     try {
-      await fetch(`/api/agent/corrections/${id}/toggle`, {
+      const res = await fetch(`/api/agent/corrections/${id}/toggle`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
       })
+      if (!res.ok) throw new Error('操作失败')
       await loadAssets()
       message.success(enabled ? '已启用该校正集' : '已停用该校正集')
     } catch {
@@ -600,32 +801,50 @@ function ChatSession({ activeId }: { activeId: string }) {
     }
   }
 
-  const deleteCorrection = async (id: string) => {
-    setAssetBusy(true)
-    try {
-      const res = await fetch(`/api/agent/corrections/${id}`, { method: 'DELETE' })
-      if (!res.ok) throw new Error('删除失败')
-      await loadAssets()
-      message.success('校正集已删除')
-    } catch (err: any) {
-      message.error(err?.message || '删除失败')
-    } finally {
-      setAssetBusy(false)
-    }
+  const deleteCorrection = (item: CorrectionItem) => {
+    Modal.confirm({
+      title: `删除校正集「${cleanText(item.name)}」？`,
+      content: '删除后需要重新上传才能再次使用。',
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        setAssetBusy(true)
+        try {
+          const res = await fetch(`/api/agent/corrections/${item.id}`, { method: 'DELETE' })
+          if (!res.ok) throw new Error('删除失败')
+          await loadAssets()
+          message.success('校正集已删除')
+        } catch (err: any) {
+          message.error(err?.message || '删除失败')
+        } finally {
+          setAssetBusy(false)
+        }
+      },
+    })
   }
 
-  const deleteTemplateAsset = async (id: string) => {
-    setAssetBusy(true)
-    try {
-      const res = await fetch(`/api/agent/templates/${id}`, { method: 'DELETE' })
-      if (!res.ok) throw new Error('删除失败')
-      await loadAssets()
-      message.success('模板已删除')
-    } catch (err: any) {
-      message.error(err?.message || '删除失败')
-    } finally {
-      setAssetBusy(false)
-    }
+  const deleteTemplateAsset = (item: TemplateItem) => {
+    Modal.confirm({
+      title: `删除报告模板「${cleanText(item.name)}」？`,
+      content: '删除后，「报告格式」会回到默认格式。',
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        setAssetBusy(true)
+        try {
+          const res = await fetch(`/api/agent/templates/${item.id}`, { method: 'DELETE' })
+          if (!res.ok) throw new Error('删除失败')
+          await loadAssets()
+          message.success('模板已删除')
+        } catch (err: any) {
+          message.error(err?.message || '删除失败')
+        } finally {
+          setAssetBusy(false)
+        }
+      },
+    })
   }
 
   const openCorrLog = async () => {
@@ -653,8 +872,8 @@ function ChatSession({ activeId }: { activeId: string }) {
       if (!res.ok) {
         let detail = '导出失败'
         try {
-          const j = await res.json()
-          if (j?.detail) detail = j.detail
+          const json = await res.json()
+          if (json?.detail) detail = json.detail
         } catch { /* ignore */ }
         throw new Error(detail)
       }
@@ -796,36 +1015,38 @@ function ChatSession({ activeId }: { activeId: string }) {
           {view === 'table' && group.table ? (
             tableRows.length ? (
               <>
-                <div className="gs-agent__tblscroll">
-                  <table className="gs-tbl">
-                    <thead>
-                      <tr>
-                        {tableColumns.map((column, columnIndex) => (
-                          <th key={`${column}-${columnIndex}`} scope="col">{column}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {tableRows.map((row, rowIndex) => (
-                        <tr key={rowIndex}>
-                          {tableColumns.map((column, columnIndex) => {
-                            const goal = column === '目标状态' || column.toLowerCase() === 'target_status'
-                            const value = row[column]
-                            return (
-                              <td key={`${column}-${columnIndex}`} style={columnIndex === 0 ? { fontWeight: 500 } : undefined}>
-                                {goal ? (
-                                  <span className={`gs-agent__goal${goalStatus(value).tone === 'ok' ? '' : ` is-${goalStatus(value).tone}`}`}>
-                                    <i aria-hidden="true" />
-                                    {goalStatus(value).label}
-                                  </span>
-                                ) : formatCell(value)}
-                              </td>
-                            )
-                          })}
+                <div className={`gsagt-tblwrap${tableRows.length > TABLE_SCROLL_ROWS ? ' is-scroll' : ''}`}>
+                  <div className="gs-agent__tblscroll">
+                    <table className="gs-tbl">
+                      <thead>
+                        <tr>
+                          {tableColumns.map((column, columnIndex) => (
+                            <th key={`${column}-${columnIndex}`} scope="col">{column}</th>
+                          ))}
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {tableRows.map((row, rowIndex) => (
+                          <tr key={rowIndex}>
+                            {tableColumns.map((column, columnIndex) => {
+                              const goal = column === '目标状态' || column.toLowerCase() === 'target_status'
+                              const value = row[column]
+                              return (
+                                <td key={`${column}-${columnIndex}`} style={columnIndex === 0 ? { fontWeight: 500 } : undefined}>
+                                  {goal ? (
+                                    <span className={`gs-agent__goal${goalStatus(value).tone === 'ok' ? '' : ` is-${goalStatus(value).tone}`}`}>
+                                      <i aria-hidden="true" />
+                                      {goalStatus(value).label}
+                                    </span>
+                                  ) : formatCell(value)}
+                                </td>
+                              )
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
                 {citation && citation.url && (
                   <div className="gs-agent__artifact-source">
@@ -845,7 +1066,7 @@ function ChatSession({ activeId }: { activeId: string }) {
               <div className="gs-agent__chart">
                 <ReactECharts
                   option={{ ...(group.chart.option || {}), color: CHART_COLORS }}
-                  style={{ height: 300 }}
+                  style={{ height: 260 }}
                   notMerge
                   lazyUpdate
                 />
@@ -863,13 +1084,16 @@ function ChatSession({ activeId }: { activeId: string }) {
     if (m.role === 'user') {
       const request = m.request
       return (
-        <div key={m.id} className="gs-agent__user">
-          <div className="gs-agent__bubble">{m.content}</div>
-          {request && (
-            <span className="gs-agent__req">
-              {BASIS_LABELS[request.basis]} · {request.require_target ? '只用确认达标' : '允许诊断结果'} · 模板：{templateName(request.template_id)}
-            </span>
-          )}
+        <div key={m.id} className="gsagt-turn gsagt-turn--user">
+          <div className="gsagt-turn__wrap">
+            <div className="gs-agent__bubble">{m.content}</div>
+            {request && (
+              <span className="gs-agent__req">
+                {BASIS_LABELS[request.basis]} · {request.require_target ? '只用确认达标' : '允许诊断结果'}
+                {request.template_id ? ` · 报告格式：${templateName(request.template_id)}` : ''}
+              </span>
+            )}
+          </div>
         </div>
       )
     }
@@ -881,119 +1105,117 @@ function ChatSession({ activeId }: { activeId: string }) {
       ? report.evidence.filter(isDiagnosticEvidence).map(evidenceIdOf).filter(Boolean)
       : []
     const hasDiagnostic = Boolean(evidenceSummary?.hasDiagnosticFailure)
-    const toolsVisible = Boolean(report?.tools.length)
     const toolsExpanded = Boolean(toolsOpen[m.id])
     const answerNodes = report ? renderAnswerText(report, cleanText(report.answer || ''), m.id) : null
 
     return (
-      <div key={m.id} className="gs-agent__assistant">
+      <div key={m.id} className="gsagt-turn gsagt-turn--assistant">
         <span className="gs-agent__avatar" aria-hidden="true"><IconSparkle /></span>
-        <article className="gs-agent__report" aria-label="分析报告">
-          <div className="gs-agent__report-head">
-            <span className="gs-agent__report-title"><IconDoc color="var(--gs-text-3)" />分析报告</span>
-            {report ? (
-              <span className="gs-agent__report-id gs-mono">{report.report_id || '服务端未返回报告 ID，无法下载。'}</span>
-            ) : null}
+        <div className="gsagt-body">
+          <div className="gsagt-meta">
+            <span className="gsagt-meta__title gs-num">
+              分析报告{report?.report_id ? ` · ${report.report_id}` : ''}
+            </span>
+            {!report && <span className="gsagt-meta__title">服务端未返回报告 ID，无法下载。</span>}
             {hasDiagnostic && (
               <span className="gs-agent__diagpill"><i aria-hidden="true" />含诊断数据</span>
             )}
-            <span className="gs-agent__exports">
-              <button type="button" className="gs-agent__ghost" disabled={!report?.report_id} onClick={() => exportMessage(m, 'docx')}>
-                <IconDownload />Word
+            <span className="gsagt-meta__exports">
+              <button type="button" className="gsagt-textlink" disabled={!report?.report_id} onClick={() => exportMessage(m, 'docx')}>
+                Word
               </button>
-              <button type="button" className="gs-agent__ghost" disabled={!report?.report_id} onClick={() => exportMessage(m, 'xlsx')}>
+              <span className="gsagt-dot">·</span>
+              <button type="button" className="gsagt-textlink" disabled={!report?.report_id} onClick={() => exportMessage(m, 'xlsx')}>
                 Excel
               </button>
-              <button type="button" className="gs-agent__ghost" disabled={!report?.report_id} onClick={() => exportMessage(m, 'csv')}>
+              <span className="gsagt-dot">·</span>
+              <button type="button" className="gsagt-textlink" disabled={!report?.report_id} onClick={() => exportMessage(m, 'csv')}>
                 CSV
               </button>
             </span>
           </div>
-          <div className="gs-agent__report-body">
-            {m.streaming && !m.content && (
-              <div className="gs-agent__loading">
-                <Spin size="small" />
-                <span>{status || '正在生成报告'}</span>
-              </div>
-            )}
 
-            {hasDiagnostic && evidenceSummary && (
-              <div className="gs-agent__note" role="note">
-                <IconWarning />
-                <span>
-                  <strong>
-                    {diagnosticIds.length
-                      ? `${diagnosticIds.join('、')} 来自仅供诊断的运行。`
-                      : '报告包含来自未达标或仅供诊断运行的数据。'}
-                  </strong>
-                  {evidenceSummary.diagnosticNotes.length
-                    ? ` ${evidenceSummary.diagnosticNotes.join(' ')}`
-                    : '这些数字可以用来分析原因，但不能作为「已达标」的结论。'}
-                </span>
-              </div>
-            )}
+          {m.streaming && !m.content && (
+            <div className="gs-agent__loading">
+              <Spin size="small" />
+              <span>{status || '正在生成报告'}</span>
+            </div>
+          )}
 
-            {evidenceSummary && !evidenceSummary.hasNumericEvidence && (
-              <div className={`gs-agent__note${evidenceSummary.blockedByTarget ? '' : ' gs-agent__note--info'}`} role="note">
-                <IconWarning />
-                <span>
-                  <strong>
-                    {evidenceSummary.blockedByTarget
-                      ? '未满足目标已确认约束，没有可报告的达标数值来源'
-                      : '本次查证未得到可用于定量结论的数值来源'}
-                  </strong>
-                  {evidenceSummary.noDataReasons.length
-                    ? ` ${evidenceSummary.noDataReasons.join('；')}`
-                    : ' 请查看数据来源明细。'}
-                </span>
-              </div>
-            )}
-
-            {m.content && (
-              <div className="gs-agent__answer">
-                {report ? answerNodes : cleanText(m.content)}
-                {m.streaming && <span className="chat-cursor">▋</span>}
-              </div>
-            )}
-
-            {report && report.artifacts.length > 0 && renderArtifacts(m, report)}
-
-            {toolsVisible && report && (
-              <div className="gs-agent__tools">
-                <button
-                  type="button"
-                  className="gs-agent__tools-toggle"
-                  aria-expanded={toolsExpanded}
-                  onClick={() => setToolsOpen((prev) => ({ ...prev, [m.id]: !toolsExpanded }))}
-                >
-                  <span className="gs-agent__tools-check" aria-hidden="true"><IconCheck /></span>
-                  数据查证过程 · {report.tools.length} 步
-                  <span className="gs-agent__chev" aria-hidden="true"><IconChevron /></span>
-                </button>
-                {toolsExpanded && (
-                  <ol className="gs-agent__tools-list">
-                    {report.tools.map((tool, index) => (
-                      <li key={index}>
-                        {cleanText(tool.label || tool.name)}
-                        {Object.keys(tool.args || {}).length > 0 && (
-                          <span className="gs-agent__tools-args gs-mono">{cleanText(JSON.stringify(tool.args))}</span>
-                        )}
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              </div>
-            )}
-
-            {m.error && <Alert type="error" showIcon message={m.error} />}
-
-            {report && (
-              <span className="gs-agent__footnote">
-                导出的 Word / Excel 会自动附上「数据来源与计算明细」，列出每条来源的运行 ID、结果 ID、来源文件、筛选条件和公式。
+          {hasDiagnostic && evidenceSummary && (
+            <div className="gs-agent__note" role="note">
+              <span>
+                <strong>
+                  {diagnosticIds.length
+                    ? `${diagnosticIds.join('、')} 来自仅供诊断的运行。`
+                    : '报告包含来自未达标或仅供诊断运行的数据。'}
+                </strong>
+                {evidenceSummary.diagnosticNotes.length
+                  ? ` ${evidenceSummary.diagnosticNotes.join(' ')}`
+                  : '这些数字可以用来分析原因，但不能作为「已达标」的结论。'}
               </span>
-            )}
-          </div>
-        </article>
+            </div>
+          )}
+
+          {evidenceSummary && !evidenceSummary.hasNumericEvidence && (
+            <div className={`gs-agent__note${evidenceSummary.blockedByTarget ? '' : ' gs-agent__note--info'}`} role="note">
+              <span>
+                <strong>
+                  {evidenceSummary.blockedByTarget
+                    ? '未满足目标已确认约束，没有可报告的达标数值来源'
+                    : '本次查证未得到可用于定量结论的数值来源'}
+                </strong>
+                {evidenceSummary.noDataReasons.length
+                  ? ` ${evidenceSummary.noDataReasons.join('；')}`
+                  : ' 请查看数据来源明细。'}
+              </span>
+            </div>
+          )}
+
+          {m.content && (
+            <div className="gs-agent__answer">
+              {report ? answerNodes : cleanText(m.content)}
+              {m.streaming && <span className="chat-cursor">▋</span>}
+            </div>
+          )}
+
+          {report && report.artifacts.length > 0 && renderArtifacts(m, report)}
+
+          {report && report.tools.length > 0 && (
+            <div className="gs-agent__tools">
+              <button
+                type="button"
+                className="gs-agent__tools-toggle"
+                aria-expanded={toolsExpanded}
+                onClick={() => setToolsOpen((prev) => ({ ...prev, [m.id]: !toolsExpanded }))}
+              >
+                <span className="gs-agent__tools-check" aria-hidden="true"><IconCheck /></span>
+                <span>查证 {report.tools.length} 步</span>
+                <span className="gs-agent__chev" aria-hidden="true"><IconChevron /></span>
+              </button>
+              {toolsExpanded && (
+                <ol className="gs-agent__tools-list">
+                  {report.tools.map((tool, index) => (
+                    <li key={index}>
+                      {cleanText(tool.label || tool.name)}
+                      {Object.keys(tool.args || {}).length > 0 && (
+                        <span className="gs-agent__tools-args gs-mono">{cleanText(JSON.stringify(tool.args))}</span>
+                      )}
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+          )}
+
+          {m.error && <Alert type="error" showIcon message={m.error} />}
+
+          {report && (
+            <span className="gs-agent__footnote">
+              导出的 Word / Excel 会自动附上「数据来源与计算明细」，列出每条来源的运行 ID、结果 ID、来源文件、筛选条件和公式。
+            </span>
+          )}
+        </div>
       </div>
     )
   }
@@ -1020,7 +1242,7 @@ function ChatSession({ activeId }: { activeId: string }) {
       ? formatDetail('target_status', selectedEntry.target_status)
       : '未提供')
   const targetTone = runView?.target?.tone || 'muted'
-  const runLabel = runView && runView.run.label !== '未知'
+  const runLabelText = runView && runView.run.label !== '未知'
     ? runView.run.label
     : selectedEntry?.run_status != null && selectedEntry.run_status !== ''
       ? statusLabel('run_status', selectedEntry.run_status)
@@ -1046,12 +1268,6 @@ function ChatSession({ activeId }: { activeId: string }) {
         : undefined
     )
     : undefined
-  const detailRows: [string, string | null][] = selectedEntry ? [
-    ['公式', formatDetail('formula', selectedEntry.formula ?? selectedEntry.operation ?? selectedEntry.formula_result)],
-    ['操作数', formatDetail('operands', selectedEntry.operands)],
-    ['原始值', formatDetail('original_value', rawValue)],
-    ['筛选', formatDetail('filters', selectedEntry.filters ?? selectedEntry.requested_filters)],
-  ] : []
   const valueText = selectedEntry
     ? selectedEntry.value != null && selectedEntry.value !== ''
       ? formatCell(selectedEntry.value)
@@ -1061,6 +1277,22 @@ function ChatSession({ activeId }: { activeId: string }) {
     : '—'
   const unitText = selectedEntry ? cleanText(selectedEntry.unit ?? '') : ''
   const selectedLoading = Boolean(selectedKey && detailLoadingKey === selectedKey && !detailCache[selectedKey])
+
+  const detailRows: { label: string; value: string; mono?: boolean; tone?: string }[] = selectedEntry
+    ? [
+      { label: '公式', value: formatDetail('formula', selectedEntry.formula ?? selectedEntry.operation ?? selectedEntry.formula_result) || '' },
+      { label: '操作数', value: formatDetail('operands', selectedEntry.operands) || '' },
+      { label: '原始值', value: formatDetail('original_value', rawValue) || '' },
+      { label: '筛选', value: formatDetail('filters', selectedEntry.filters ?? selectedEntry.requested_filters) || '' },
+      { label: '所属运行', value: cleanText(selectedEntry.run_name || selectedEntry.scenario_name || runId || '未提供') },
+      { label: '运行 ID', value: runId || '—', mono: true },
+      { label: '运行状态', value: runLabelText },
+      { label: '目标', value: targetLabel, tone: targetTone },
+      { label: '用途', value: useLabel },
+      { label: '结果 ID', value: resultId || '—', mono: true },
+      { label: '来源文件', value: sourceFile || '—', mono: true },
+    ].filter((row) => Boolean(row.value))
+    : []
 
   const copySelected = async () => {
     if (!selectedEntry) return
@@ -1076,28 +1308,51 @@ function ChatSession({ activeId }: { activeId: string }) {
   }
 
   const enabledCorrections = corrections.filter((item) => item.enabled).length
-  const targetHint = requireTarget
-    ? '只引用目标已确认的运行；未达标的运行不会出现在报告里'
-    : '未达标或未确认的运行也会被引用，并在报告里标为仅供诊断'
+  /** 输入区左下角的灰字（AgentV3 画板第 143 行）：说明回答会用到哪一次运行和几套校正数据 */
+  const composerHint = enabledCorrections
+    ? `回答会使用最近一次成功运行和 ${enabledCorrections} 套已启用的校正数据。`
+    : '回答会使用最近一次成功运行。'
+
+  const historyRail = (variant: 'rail' | 'drawer') => (
+    <HistoryRail
+      variant={variant}
+      sessions={sessions}
+      currentId={sessionId}
+      state={railState}
+      busy={busy}
+      previews={previews}
+      onNew={startNewSession}
+      onSelect={(id) => {
+        setHistoryOpen(false)
+        void openSession(id)
+      }}
+      onRename={handleRename}
+      onDelete={handleDelete}
+    />
+  )
 
   return (
     <div className="gs-agent">
       <header className="gs-agent__head">
         <div className="gs-agent__head-main">
-          <span className="gs-agent__eyebrow"><IconLock />只读查证，不会修改情景或启动模型计算</span>
+          <span className="gs-agent__eyebrow"><IconLock />只读查证，不会修改情景或启动模型计算 · 局域网同事共用对话记录</span>
           <h1 className="gs-agent__title">AI 智能体</h1>
           <p className="gs-agent__desc">用自然语言询问模型输入和运行结果。回答里的每个数字都带来源编号，点开就能看到原值、公式和出处文件。</p>
         </div>
         <div className="gs-agent__head-actions">
-          <button type="button" className="gs-agent__new" onClick={clear} disabled={busy || messages.length === 0}>
-            <IconPlus />新对话
+          <button type="button" className="gsagt-history-btn" onClick={() => setHistoryOpen(true)}>
+            历史对话（{sessions.length}）
           </button>
         </div>
       </header>
 
-      <div className="gs-agent__cols">
-        <section className="gs-agent__chat gs-card gs-card--lg" aria-label="对话">
-          <div className="gs-agent__stream" ref={scrollRef}>
+      <div className="gsagt-cols">
+        <aside className="gs-card gsagt-history-rail" aria-label="历史对话">
+          {historyRail('rail')}
+        </aside>
+
+        <section className="gs-card gs-card--lg gsagt-chat" aria-label="对话">
+          <div className="gs-agent__stream gsagt-stream" ref={scrollRef}>
             {messages.length === 0 ? (
               <div className="gs-agent__empty">
                 <p className="gs-agent__empty-title">试着问一个问题</p>
@@ -1132,7 +1387,7 @@ function ChatSession({ activeId }: { activeId: string }) {
                     disabled={busy}
                     onClick={() => setBasis('raw')}
                   >
-                    原始数据
+                    模型原始值
                   </button>
                   <button
                     type="button"
@@ -1141,7 +1396,7 @@ function ChatSession({ activeId }: { activeId: string }) {
                     disabled={busy}
                     onClick={() => setBasis('corrected')}
                   >
-                    校正数据 · {enabledCorrections}
+                    用校正值替换
                   </button>
                 </span>
               </span>
@@ -1169,22 +1424,22 @@ function ChatSession({ activeId }: { activeId: string }) {
                 </span>
               </span>
               <span className="gs-agent__opt">
-                <span className="gs-agent__opt-label">模板</span>
+                <span className="gs-agent__opt-label">报告格式</span>
                 <Select<string>
                   className="gs-agent__template"
-                  aria-label="报告模板"
+                  aria-label="报告格式"
                   value={templateId}
                   onChange={setTemplateId}
                   disabled={busy || assetBusy}
                   popupMatchSelectWidth={false}
                   options={[
                     { value: '', label: '默认格式' },
-                    ...templates.map((item) => ({ value: item.id, label: item.name })),
+                    ...templates.map((item) => ({ value: item.id, label: cleanText(item.name) })),
                   ]}
                 />
               </span>
               {basis === 'corrected' && enabledCorrections === 0 && (
-                <span className="gs-agent__opt-warn">资料库中未显示已启用的校正集。</span>
+                <span className="gs-agent__opt-warn">还没有启用任何校正集，可在右侧「校正数据」里打开一个。</span>
               )}
             </div>
 
@@ -1206,7 +1461,7 @@ function ChatSession({ activeId }: { activeId: string }) {
             />
 
             <div className="gs-agent__sendrow">
-              <span className="gs-agent__scopehint">{targetHint}</span>
+              <span className="gs-agent__scopehint">{composerHint}</span>
               <span className="gs-agent__sendactions">
                 {busy && (
                   <button type="button" className="gs-agent__stop" onClick={stop}>停止</button>
@@ -1224,10 +1479,13 @@ function ChatSession({ activeId }: { activeId: string }) {
           </div>
         </section>
 
-        <aside className="gs-agent__rail" aria-label="数据来源与资料">
-          <section className={`gs-agent__panel${selectedDiagnostic ? ' gs-agent__panel--warn' : ''}`} aria-labelledby="gs-agent-ev-title">
-            <div className="gs-agent__panel-head">
-              <h2 id="gs-agent-ev-title" className="gs-agent__panel-title">
+        <aside className="gsagt-rail" aria-label="数据来源与资料">
+          <section
+            className={`gs-card gsagt-card${selectedDiagnostic ? ' is-warn' : ''}`}
+            aria-labelledby="gs-agent-ev-title"
+          >
+            <div className="gsagt-card__head">
+              <h2 id="gs-agent-ev-title" className="gsagt-card__title">
                 数据来源
                 {selectedEntry && <span className="gs-agent__ev-id gs-mono"> {evidenceIdOf(selectedEntry)}</span>}
               </h2>
@@ -1256,37 +1514,18 @@ function ChatSession({ activeId }: { activeId: string }) {
                   </div>
                 )}
 
-                {detailRows.some(([, value]) => value) && (
-                  <dl className="gs-agent__ev-dl">
-                    {detailRows.map(([label, value]) => (
-                      value ? (
-                        <React.Fragment key={label}>
-                          <dt>{label}</dt>
-                          <dd>{value}</dd>
-                        </React.Fragment>
-                      ) : null
+                {detailRows.length > 0 && (
+                  <dl className="gsagt-dl">
+                    {detailRows.map((row) => (
+                      <div key={row.label} className="gsagt-dl__row">
+                        <dt>{row.label}</dt>
+                        <dd className={`${row.mono ? 'gs-mono' : ''}${row.tone && row.tone !== 'muted' ? ` is-${row.tone}` : ''}`}>
+                          {row.value}
+                        </dd>
+                      </div>
                     ))}
                   </dl>
                 )}
-
-                <div className="gs-agent__run">
-                  <span className="gs-agent__run-row">
-                    <span>所属运行</span>
-                    <span>{cleanText(selectedEntry.run_name || selectedEntry.scenario_name || runId || '未提供')}</span>
-                  </span>
-                  <span className="gs-agent__run-id">{runId || '—'}</span>
-                  <span className="gs-agent__metas">
-                    <span className="gs-agent__meta">运行 · {runLabel}</span>
-                    <span className={`gs-agent__meta${targetTone !== 'muted' ? ` is-${targetTone}` : ''}`}>目标 · {targetLabel}</span>
-                    <span className="gs-agent__meta">用途 · {useLabel}</span>
-                  </span>
-                  <span className="gs-agent__run-result">
-                    <span>结果 ID</span>
-                    <span className="gs-mono">{resultId || '—'}</span>
-                  </span>
-                  <span className="gs-agent__run-file-label">来源文件</span>
-                  <span className="gs-agent__run-file gs-mono">{sourceFile || '—'}</span>
-                </div>
 
                 <div className="gs-agent__actions">
                   {runLinkId ? (
@@ -1302,53 +1541,32 @@ function ChatSession({ activeId }: { activeId: string }) {
             <span className="gs-agent__hint">点正文里的编号查看对应来源。</span>
           </section>
 
-          <section className="gs-agent__panel gs-agent__panel--lib" aria-labelledby="gs-agent-lib-title">
-            <div className="gs-agent__lib-head">
-              <h2 id="gs-agent-lib-title" className="gs-agent__panel-title">分析资料库</h2>
-              <span className="gs-agent__lib-links">
-                <button type="button" onClick={openCorrLog}>校正记录</button>
-                <button type="button" onClick={() => setTemplateModal(true)}>回答范例</button>
-              </span>
-            </div>
+          <CorrectionCard
+            items={corrections}
+            busy={assetBusy}
+            failed={assetsError}
+            canManage={canConfigureAgent}
+            onToggle={toggleCorrection}
+            onPreview={(item) => setCorrectionPreview(item)}
+            onDelete={deleteCorrection}
+            onUploaded={loadAssets}
+            onOpenLog={openCorrLog}
+          />
 
-            <div className="gs-agent__libgroup">
-              <div className="gs-agent__libgroup-head">
-                <strong>真实数据校正</strong>
-                <span>{enabledCorrections} / {corrections.length} 启用</span>
-              </div>
-              <CorrectionList
-                items={corrections}
-                onToggle={toggleCorrection}
-                onDelete={deleteCorrection}
-                busy={assetBusy}
-              />
-            </div>
+          <TemplateCard
+            items={templates}
+            activeId={templateId}
+            busy={assetBusy}
+            failed={assetsError}
+            canManage={canConfigureAgent}
+            onPreview={(item) => setTemplatePreview(item)}
+            onDelete={deleteTemplateAsset}
+            onUploaded={loadAssets}
+          />
 
-            <div className="gs-agent__libgroup">
-              <div className="gs-agent__libgroup-head">
-                <strong>报告模板</strong>
-                <span>{templates.length} 份</span>
-              </div>
-              <TemplateList
-                items={templates}
-                onDelete={deleteTemplateAsset}
-                busy={assetBusy}
-                activeId={templateId}
-              />
-            </div>
-
-            {assetsError && (
-              <span className="gs-agent__libempty">读取校正集与模板列表失败（不影响继续提问），请稍后刷新重试。</span>
-            )}
-
-            <button type="button" className="gs-agent__upload" onClick={() => setUploadOpen(true)}>
-              <IconUpload />上传校正资料或模板
-            </button>
-          </section>
-
-          <section className="gs-agent__model" aria-labelledby="gs-agent-model-title">
-            <div className="gs-agent__model-head">
-              <h2 id="gs-agent-model-title" className="gs-agent__model-title">模型服务</h2>
+          <section className="gs-card gsagt-card" aria-labelledby="gs-agent-model-title">
+            <div className="gsagt-card__head">
+              <h2 id="gs-agent-model-title" className="gsagt-card__title">模型服务</h2>
               {chatStatus ? (
                 chatStatus.configured ? (
                   <span className="gs-agent__model-status is-on">
@@ -1361,13 +1579,21 @@ function ChatSession({ activeId }: { activeId: string }) {
                 <span className="gs-agent__model-status"><i aria-hidden="true" />读取中</span>
               )}
             </div>
-            <p>
-              发送时，问题和查证用到的数据片段会提交给这个服务。
-              <Link to="/settings">在环境设置中修改</Link>
+            <p className="gsagt-model-text">
+              {canConfigureAgent ? (
+                <>
+                  发送时，问题和查证用到的数据片段会提交给主机上配置的 AI 服务。
+                  <Link to="/settings">在环境设置中修改</Link>
+                </>
+              ) : (
+                'AI 服务由主机管理员在主机上配置，发送时问题和查证用到的数据片段会提交给该服务。'
+              )}
             </p>
             {chatStatus && !chatStatus.configured && (
               <p className="gs-agent__model-warn">
-                请到「环境设置」的 AI 智能体部分填写接口地址、模型和 API Key，保存后即可使用。
+                {canConfigureAgent
+                  ? '请到「环境设置」的 AI 智能体部分填写接口地址、模型和 API Key，保存后即可使用。'
+                  : 'AI 服务由主机管理员在主机上配置，尚未启用。'}
               </p>
             )}
             {loadError && (
@@ -1377,9 +1603,33 @@ function ChatSession({ activeId }: { activeId: string }) {
         </aside>
       </div>
 
+      <Drawer
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        placement="left"
+        width={300}
+        title="历史对话"
+        rootClassName="gsagt-drawer"
+        styles={{ body: { padding: '10px' } }}
+      >
+        {historyRail('drawer')}
+      </Drawer>
+
+      <CorrectionPreviewModal
+        open={Boolean(correctionPreview)}
+        item={correctionPreview}
+        onClose={() => setCorrectionPreview(null)}
+      />
+
+      <TemplatePreviewModal
+        open={Boolean(templatePreview)}
+        item={templatePreview}
+        onClose={() => setTemplatePreview(null)}
+      />
+
       <Modal
         open={logModal}
-        title="真实数据校正记录"
+        title="替换记录"
         onCancel={() => setLogModal(false)}
         footer={null}
         width={780}
@@ -1393,58 +1643,6 @@ function ChatSession({ activeId }: { activeId: string }) {
           readOnly
           style={{ fontFamily: 'var(--gs-font-mono)', fontSize: 12 }}
         />
-      </Modal>
-
-      <Modal
-        open={templateModal}
-        title="回答范例模板"
-        onCancel={() => setTemplateModal(false)}
-        footer={null}
-        width={720}
-      >
-        <p className="gs-agent__modal-text">
-          上传一份历史报告作为范例（.md / .txt / .docx），助手会模仿它的章节结构与用语风格来组织回答；数值仍来自当前查证的真实数据。
-        </p>
-        <div className="gs-agent__template-tools">
-          <Upload accept=".md,.txt,.docx" showUploadList={false} customRequest={uploadTemplate}>
-            <Button icon={<UploadOutlined />}>上传范例</Button>
-          </Upload>
-          {template?.exists && <Button danger icon={<DeleteOutlined />} onClick={deleteTemplate}>删除</Button>}
-          {template?.exists && <span className="gs-agent__hint">{template.name} · {fmtSize(template.size || 0)}</span>}
-        </div>
-        <Input.TextArea
-          value={template?.content || ''}
-          autoSize={{ minRows: 8, maxRows: 20 }}
-          placeholder="尚未上传范例。上传后可在此预览内容。"
-          readOnly
-        />
-      </Modal>
-
-      <Modal
-        open={uploadOpen}
-        title="上传校正资料或报告模板"
-        onCancel={() => setUploadOpen(false)}
-        footer={null}
-        width={900}
-      >
-        <div className="gs-agent__uploadgrid">
-          <AssetDropzone
-            title="真实数据校正上传"
-            endpoint="/api/agent/corrections"
-            buttonText="上传校正数据"
-            onUploaded={loadAssets}
-            description="上传实测数据（如统计年鉴、行业实绩），用于替换模型输出中的对应数值。"
-            hint="仅影响 AI 智能体的分析与导出结果，不会修改 GCAM-CHINA 模型原数据，也不会在其他栏目覆写既有数据。"
-          />
-          <AssetDropzone
-            title="报告模板上传"
-            endpoint="/api/agent/templates"
-            buttonText="上传报告模板"
-            onUploaded={loadAssets}
-            description="上传历史报告或表格模板，并在报告选项中选用。模板可用于参考结构，也可用于保留原表头填入数据。"
-            hint="模板只提供输出形式，数值仍来自查证到的真实数据与校正值。"
-          />
-        </div>
       </Modal>
     </div>
   )

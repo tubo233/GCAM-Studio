@@ -115,6 +115,13 @@ export interface ProvincialCoverage {
   generation_validation?: Record<string, any>
 }
 
+/** 运行前检查问题附带的「去修改」目标（后端约定 B2）。 */
+export interface PreflightFix {
+  label: string
+  view: 'scenario' | 'policy' | 'config' | 'xml' | 'csv' | 'parameter'
+  params?: Record<string, string | number | null | undefined>
+}
+
 export interface PreflightIssue {
   severity: 'error' | 'warning'
   code: string
@@ -124,6 +131,24 @@ export interface PreflightIssue {
   certainty?: 'definite' | 'uncertain'
   counts?: ProvincialCoverageCounts
   missing?: string[]
+  fixes?: PreflightFix[]
+}
+
+/** 后端 B11：一个省的陆上 CO₂ 封存容量（当前有效配置中各有效档位初始 available 合计）。 */
+export interface CcsStorageProvince {
+  region: string
+  market?: string | null
+  available: number | null
+  unit: string | null
+  source_files?: string[]
+  reference_available?: number | null
+  risk?: 'historical_exhaustion' | 'zero_capacity' | null
+}
+
+/** 后端 B11：预检里的封存容量汇总；老记录可能没有。 */
+export interface CcsStorage {
+  status: 'available' | 'partial' | 'unavailable'
+  provinces: CcsStorageProvince[]
 }
 
 export interface PreflightReport {
@@ -134,6 +159,7 @@ export interface PreflightReport {
   errors: PreflightIssue[]
   warnings: PreflightIssue[]
   issues?: PreflightIssue[]
+  ccs_storage?: CcsStorage | null
   error_count?: number
   warning_count?: number
   error_messages?: string[]
@@ -160,6 +186,18 @@ export interface PreflightReport {
   revision?: string
   cached?: boolean
   checked_at?: string
+}
+
+/** 分期不收敛告警（后端 B9）：最近一次明确的单期求解失败。 */
+export interface SolverAlert {
+  code: string
+  severity: string
+  dispatch?: number | null
+  period?: number | null
+  year?: number | null
+  iterations?: number | null
+  consecutive_failed_periods?: number | null
+  message?: string | null
 }
 
 export interface RunInfo {
@@ -200,6 +238,12 @@ export interface RunInfo {
   /** `period_years[period]` 是该期的公历年 */
   period_years?: number[]
   progress_updated_at?: string | null
+  /** 分期不收敛告警（B9）；后端未提供时为 null */
+  solver_alert?: SolverAlert | null
+  /** 提交时是否勾选「连续两期不收敛时自动停止」（B10）；老记录为 false */
+  stop_on_nonconvergence?: boolean
+  /** 退出原因（B10）；运行中与老记录为 null */
+  exit_reason?: string | null
 }
 
 export interface PreflightFinding {

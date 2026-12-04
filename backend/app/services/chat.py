@@ -18,9 +18,10 @@ import json
 import logging
 import math
 import re
+import threading
 import unicodedata
 from dataclasses import asdict, fields as dataclass_fields, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 from urllib.parse import urlencode, urlsplit
@@ -29,6 +30,7 @@ import httpx
 
 from ..config import PATHS, SETTINGS, chat_template_file
 from ..db import db_path, get_row, list_rows
+from ..hostnet import normalize_client_host
 from . import agent_assets
 from . import catalog as catalog_svc
 from . import csv_engine
@@ -53,13 +55,13 @@ def log_corrections(question: str, hits: list[agent_assets.CorrectionHit]) -> No
 
     The corrections library changes over time, so the log keeps the original
     model value next to the corrected one - that is the only durable trace of
-    what was replaced.
+    what was replaced. The user's question is intentionally not persisted.
     """
     if not hits:
         return
     path = _correction_log_path()
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    lines = [f"\n[{stamp}] 问题：{question[:200]}"]
+    lines = [f"\n[{stamp}] 已应用 {len(hits)} 处真实数据校正"]
     for hit in hits:
         original = "—" if hit.original is None else f"{hit.original:g}"
         lines.append(
@@ -76,6 +78,104 @@ def log_corrections(question: str, hits: list[agent_assets.CorrectionHit]) -> No
             stream.write("\n".join(lines) + "\n")
     except OSError:
         LOG.warning("Could not write the correction audit log")
+
+
+# --------------------------------------------------------------------------- usage log
+class UsageTracker:
+    """Collect the final usage snapshot of each upstream call.
+
+    Stream providers may repeat cumulative usage frames for a single HTTP
+    request. Keeping only the last snapshot per call avoids counting the same
+    tokens again, while separate tool rounds are summed. Missing fields stay
+    ``None`` so they remain distinguishable from zero.
+    """
+
+    _FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+    def __init__(self) -> None:
+        self._totals: dict[str, int | None] = {field: None for field in self._FIELDS}
+        self._calls = 0
+        self._reported_calls = 0
+        self._complete_calls = 0
+        self._current: dict[str, int | None] | None = None
+        self._current_reported = False
+        self.started = False
+
+    def mark_call(self) -> None:
+        self._finish_call()
+        self._calls += 1
+        self._current = {field: None for field in self._FIELDS}
+        self._current_reported = False
+        self.started = True
+
+    def _finish_call(self) -> None:
+        if self._current is None:
+            return
+        if self._current_reported:
+            self._reported_calls += 1
+            for field in self._FIELDS:
+                value = self._current[field]
+                if value is not None:
+                    self._totals[field] = int(self._totals[field] or 0) + value
+            if all(self._current[field] is not None for field in self._FIELDS):
+                self._complete_calls += 1
+        self._current = None
+        self._current_reported = False
+
+    def add(self, usage: Any) -> bool:
+        if not isinstance(usage, dict):
+            return False
+        if self._current is None:
+            self.mark_call()
+        snapshot: dict[str, int | None] = {field: None for field in self._FIELDS}
+        found = False
+        for field in self._FIELDS:
+            value = usage.get(field)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                snapshot[field] = int(value)
+                found = True
+        if found:
+            # Usage frames within one call are cumulative snapshots, so the
+            # final frame (including a ``choices: []`` usage-only frame) wins.
+            self._current = snapshot
+            self._current_reported = True
+        return found
+
+    def snapshot(self) -> dict[str, Any]:
+        self._finish_call()
+        totals = dict(self._totals)
+        reported = self._reported_calls > 0
+        return {
+            **totals,
+            "source": "upstream" if reported else "unknown",
+            "complete": bool(self._calls > 0 and self._complete_calls == self._calls),
+            "calls": self._calls,
+            "reported_calls": self._reported_calls,
+        }
+
+
+_USAGE_LOG_LOCK = threading.Lock()
+
+
+def usage_log_path() -> Path:
+    return agent_assets.agent_root() / "logs" / "usage.log"
+
+
+def log_usage(client_ip: str, usage: dict[str, Any]) -> None:
+    """Append one source-IP-and-usage record; never include prompts or answers."""
+    entry = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "ip": normalize_client_host(client_ip),
+        "usage": usage,
+    }
+    path = usage_log_path()
+    try:
+        with _USAGE_LOG_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError:
+        LOG.warning("Could not write the chat usage log")
 
 
 # --------------------------------------------------------------------------- tool schemas
@@ -227,7 +327,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "list_output_templates",
             "description": (
-                "列出参考输出模版库：每个模版的名称、来源文件、章节结构、表格列，"
+                "列出参考输出模板库：每个模板的名称、来源文件、章节结构、表格列，"
                 "以及支持的方式（参考式=模仿结构风格；填充式=保留原表头写入数据）。"
                 "用户要求特定格式的报告时，先查这里。"
             ),
@@ -238,11 +338,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_output_template",
-            "description": "读取指定模版的完整结构与样式说明，用于按模版组织输出。",
+            "description": "读取指定模板的完整结构与样式说明，用于按模板组织输出。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "template_id": {"type": "string", "description": "模版 ID，来自 list_output_templates。"},
+                    "template_id": {"type": "string", "description": "模板 ID，来自 list_output_templates。"},
                 },
                 "required": ["template_id"],
             },
@@ -515,6 +615,9 @@ def _tool_preview_result(args: dict[str, Any]) -> dict[str, Any]:
         preview["rows"], hits = agent_assets.apply_corrections(
             preview.get("rows") or [],
             year_keys=tuple(c for c in preview.get("columns", []) if YEAR_RE.fullmatch(str(c))),
+            run_id=str(row["run_id"]),
+            result_id=result_id,
+            name=str(row.get("name") or result_id),
         )
         hits = [replace(hit, result_id=result_id, run_id=row["run_id"]) for hit in hits]
     return {**preview, **scope, "result_id": result_id, "name": row.get("name"),
@@ -630,7 +733,7 @@ def _tool_read_output_template(args: dict[str, Any]) -> dict[str, Any]:
     tpl_id = str(args.get("template_id") or "").strip()
     payload = agent_assets.load_template(tpl_id)
     if not payload:
-        return {"error": f"找不到模版：{tpl_id}"}
+        return {"error": f"找不到模板：{tpl_id}"}
     return {
         "id": payload.get("id"),
         "name": payload.get("name"),
@@ -670,8 +773,8 @@ TOOL_LABELS: dict[str, str] = {
     "compare_results": "对比多个结果",
     "list_corrections": "查看真实数据校正集",
     "preview_correction": "核对校正值",
-    "list_output_templates": "查看参考输出模版",
-    "read_output_template": "读取模版结构",
+    "list_output_templates": "查看参考输出模板",
+    "read_output_template": "读取模板结构",
 }
 
 
@@ -1550,9 +1653,9 @@ def _deterministic_discovery_answer(
         elif name == "list_output_templates":
             items = payload.get("templates") or []
             if not items:
-                sections.append("当前未上传任何参考输出模版。")
+                sections.append("当前未上传任何参考输出模板。")
             else:
-                lines = [f"共有 {len(items)} 个参考输出模版："]
+                lines = [f"共有 {len(items)} 个参考输出模板："]
                 for item in items[:15]:
                     lines.append(f"- {item.get('id')}: {item.get('name')}（{item.get('source_file')}）")
                 sections.append("\n".join(lines))
@@ -1560,7 +1663,7 @@ def _deterministic_discovery_answer(
             secs = "、".join(payload.get("sections") or []) or "无"
             cols = "、".join((payload.get("table_schema") or {}).get("columns") or []) or "无"
             sections.append(
-                f"模版「{payload.get('name')}」（{payload.get('id')}）：\n"
+                f"模板「{payload.get('name')}」（{payload.get('id')}）：\n"
                 f"- 章节：{secs}\n- 表格列：{cols}"
             )
     return "\n\n".join(sections) or "已完成数据目录检索，但未匹配到条目。"
@@ -1683,6 +1786,22 @@ def _build_provenance(
                     "result_file": item.get("result_file") or item.get("source_file"),
                     "section": item.get("section"),
                 }
+            extra_ids = item.get("source_result_ids")
+            extra_files = item.get("source_files")
+            if isinstance(extra_ids, list):
+                for index, extra_id in enumerate(extra_ids):
+                    if not isinstance(extra_id, str) or not extra_id or extra_id in results:
+                        continue
+                    results[extra_id] = {
+                        "result_id": extra_id,
+                        "run_id": rid,
+                        "result_file": (
+                            extra_files[index]
+                            if isinstance(extra_files, list) and index < len(extra_files)
+                            else item.get("source_file")
+                        ),
+                        "section": item.get("section"),
+                    }
         input_path = item.get("path")
         if isinstance(input_path, str) and input_path and input_path not in inputs:
             inputs[input_path] = {
@@ -1736,6 +1855,7 @@ async def stream_answer(
     basis: str = "raw",
     template_id: str = "",
     require_target: bool = False,
+    usage_tracker: UsageTracker | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Yield (event, payload) pairs for SSE forwarding.
 
@@ -1761,10 +1881,10 @@ async def stream_answer(
         return
     template_value = "" if template_id is None else template_id
     if not isinstance(template_value, str):
-        yield "error", {"message": "所选报告模版无效。"}
+        yield "error", {"message": "所选报告模板无效。"}
         return
     if template_value and agent_assets.load_template(template_value) is None:
-        yield "error", {"message": "所选报告模版不存在。"}
+        yield "error", {"message": "所选报告模板不存在。"}
         return
     if not isinstance(require_target, bool):
         yield "error", {"message": "目标范围参数无效。"}
@@ -1807,6 +1927,8 @@ async def stream_answer(
     async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=20.0)) as client:
         # ---- phase 1: tool-calling decision loop (non-streaming)
         for round_idx in range(max_rounds):
+            if usage_tracker is not None:
+                usage_tracker.mark_call()
             try:
                 resp = await client.post(
                     url,
@@ -1827,7 +1949,10 @@ async def stream_answer(
                 yield "error", {"message": _safe_stream_http_error(resp.status_code)}
                 return
             try:
-                choice = resp.json()["choices"][0]
+                payload = resp.json()
+                if usage_tracker is not None and isinstance(payload, dict):
+                    usage_tracker.add(payload.get("usage"))
+                choice = payload["choices"][0]
                 msg = choice["message"]
             except (ValueError, KeyError, IndexError, TypeError):
                 yield "error", {"message": "无法解析大模型响应。"}
@@ -1875,7 +2000,7 @@ async def stream_answer(
                     except (ValueError, FileNotFoundError):
                         result = {"error": "工具参数无效，或对应数据已不存在。"}
                     except Exception:
-                        LOG.exception("GCAM chat tool failed: %s", name)
+                        LOG.error("GCAM chat tool failed: %s", name)
                         result = {"error": "无法读取该数据。"}
 
                 if not isinstance(result, dict):
@@ -1973,21 +2098,24 @@ async def stream_answer(
 
         # ---- phase 2: private draft collection (never emit unvalidated delta)
         yield "status", {"message": "正在生成回答"}
-        try:
-            async with client.stream(
-                "POST",
-                url,
-                headers=headers,
-                json={
-                    "model": model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "stream": True,
-                },
-            ) as resp:
+
+        async def _collect_stream(include_usage: bool) -> dict[str, Any]:
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "stream": True,
+            }
+            if include_usage:
+                payload["stream_options"] = {"include_usage": True}
+            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                # Some existing OpenAI-compatible providers reject the
+                # optional stream_options field. Retry once without it rather
+                # than disabling usage for every provider.
+                if include_usage and resp.status_code in (400, 422):
+                    return {"retry": True}
                 if resp.status_code >= 400:
-                    yield "error", {"message": _safe_stream_http_error(resp.status_code)}
-                    return
+                    return {"status": resp.status_code}
                 draft_parts: list[str] = []
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
@@ -1997,15 +2125,34 @@ async def stream_answer(
                         break
                     try:
                         chunk = json.loads(data)
-                        delta = chunk.get("choices", [{}])[0].get("delta", {})
-                        text = delta.get("content") or ""
                     except Exception:
                         continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if usage_tracker is not None:
+                        usage_tracker.add(chunk.get("usage"))
+                    choices = chunk.get("choices") or []
+                    if not choices or not isinstance(choices[0], dict):
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    text = delta.get("content") or ""
                     if text:
                         draft_parts.append(text)
+                return {"parts": draft_parts}
+
+        if usage_tracker is not None:
+            usage_tracker.mark_call()
+        try:
+            stream_result = await _collect_stream(True)
+            if stream_result.get("retry"):
+                stream_result = await _collect_stream(False)
         except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError):
             yield "error", {"message": "生成回答时连接中断，请重试。"}
             return
+        if "status" in stream_result:
+            yield "error", {"message": _safe_stream_http_error(int(stream_result["status"]))}
+            return
+        draft_parts = stream_result.get("parts") or []
 
         draft = "".join(draft_parts)
         if not draft.strip() and phase1_content.strip():

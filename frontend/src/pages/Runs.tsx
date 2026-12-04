@@ -21,6 +21,7 @@ import {
   CheckCircleOutlined,
   CheckOutlined,
   CodeOutlined,
+  ExclamationCircleOutlined,
   InfoCircleOutlined,
   QuestionCircleOutlined,
   UnorderedListOutlined,
@@ -34,8 +35,22 @@ import { useProfiles } from '../context/ProfileContext'
 import { useWorkflowStatus } from '../context/WorkflowStatusContext'
 import LogConsole from '../components/LogConsole'
 import { StepHeader } from '../components/WorkflowChrome'
-import { describeRunStatus, toneClass } from '../utils/runStatus'
-import type { Job, PreflightReport, RunInfo } from '../types'
+import {
+  EARLY_END_NO_DB_DETAIL,
+  EARLY_END_NO_DB_TITLE,
+  EARLY_STOP_NO_DB_NOTE,
+  describeRunStatus,
+  endedEarlyWithoutResults,
+  exitReasonLabel,
+  solverAlertDetail,
+  solverAlertText,
+  toneClass,
+} from '../utils/runStatus'
+import { fixToPath, issueFixes, splitIssueMessage } from '../utils/fixTargets'
+import type { Job, PreflightFix, PreflightIssue, PreflightReport, RunInfo } from '../types'
+import CcsStorageDetail, { ccsReminderText } from '../components/CcsStorageDetail'
+import '../components/PreflightPanel.css'
+import './RunsSolver.css'
 
 type RunMode = 'full' | 'fast' | 'dry'
 
@@ -145,6 +160,92 @@ function preflightBasis(report?: PreflightReport | null) {
   return `${kind}${source?.message ? ` · ${source.message}` : ''}${when ? ` · ${when}` : ''}`
 }
 
+/** 处理建议的原文：后端可能放在 hint 或 detail 里。 */
+function issueHint(issue: PreflightIssue) {
+  const raw = issue as PreflightIssue & { hint?: string }
+  return raw.hint || issue.detail || ''
+}
+
+/** 处理建议：默认只显示前两行，超出时给「展开 / 收起」（设计说明 §7）。 */
+function IssueHint({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  const [clipped, setClipped] = useState(false)
+  const ref = useRef<HTMLParagraphElement | null>(null)
+
+  useEffect(() => {
+    if (open) return
+    const el = ref.current
+    if (!el) return
+    const measure = () => {
+      if (el.scrollHeight - el.clientHeight > 1) setClipped(true)
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [open, text])
+
+  if (!text) return null
+  return (
+    <>
+      <p ref={ref} className={`pfx-hint${open ? '' : ' pfx-hint--clamp'}`}>
+        {text}
+      </p>
+      {(clipped || open) && (
+        <button
+          type="button"
+          className="pfx-hint__toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
+          {open ? '收起' : '展开'}
+        </button>
+      )}
+    </>
+  )
+}
+
+/** 「去修改」按钮行：主按钮对应 fixes[0]，其余 fixes 是次要文字按钮（§7）。 */
+function IssueFixButtons({ issue }: { issue: PreflightIssue }) {
+  const navigate = useNavigate()
+  const fixes = issueFixes(issue)
+  if (!fixes.length) return null
+  const go = (fix: PreflightFix) => {
+    const path = fixToPath(fix)
+    if (path) navigate(path)
+  }
+  const [primary, ...others] = fixes
+  return (
+    <div className="pfx-actions">
+      <button type="button" className="pfx-primary" onClick={() => go(primary)}>
+        去修改：{primary.label} →
+      </button>
+      {others.map((fix, index) => (
+        <button
+          type="button"
+          key={`${fix.view}-${index}`}
+          className="pfx-link"
+          onClick={() => go(fix)}
+        >
+          {fix.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/** 提醒项右侧的「去看看」：只在有跳转目标时出现。 */
+function ReminderFixButton({ issue }: { issue: PreflightIssue }) {
+  const navigate = useNavigate()
+  const fix = issueFixes(issue)[0]
+  const path = fix ? fixToPath(fix) : ''
+  if (!path) return null
+  return (
+    <button type="button" className="pfx-look" onClick={() => navigate(path)}>
+      去看看
+    </button>
+  )
+}
+
 function failureNote(run: RunInfo) {
   const raw = String(run.error || run.result_note || '').trim()
   if (!raw) return ''
@@ -181,6 +282,32 @@ const STOP_YEAR_OPTIONS = [2100, 2090, 2080, 2070, 2060, 2050, 2040, 2035, 2030,
   value: y,
   label: String(y),
 }))
+
+/** 「连续两期不收敛时自动停止」的说明按钮（单次运行与批量排队共用，B10）。 */
+function StopOnNonconvergenceHelp() {
+  return (
+    <Tooltip
+      overlayStyle={{ maxWidth: 320 }}
+      title={
+        <div className="gs-runs__tip">
+          <strong>连续两期不收敛时自动停止</strong>
+          <p>GCAM 某个计算期没有求解成功时，会带着这个问题继续往后算，后面的结果通常也不可信。</p>
+          <p className="gs-runs__tip-sub">
+            勾选后，同一次试算里连续两个计算期都没收敛，就自动停止这次运行，省下后面的时间。
+          </p>
+          <p className="gs-runs__tip-sub">不勾选也会在运行卡片上提示不收敛，只是不会自动停止。</p>
+          <p className="gs-runs__tip-sub">
+            {EARLY_STOP_NO_DB_NOTE}GCAM 只在正常算完时写入结果，已算完的年份也查不到。
+          </p>
+        </div>
+      }
+    >
+      <button type="button" className="gs-runs__help" aria-label="连续两期不收敛时自动停止是什么">
+        <QuestionCircleOutlined />
+      </button>
+    </Tooltip>
+  )
+}
 
 export default function Runs() {
   const nav = useNavigate()
@@ -361,6 +488,7 @@ export default function Runs() {
         stop_year: runMode === 'full' && !inputs.find_path ? v.stop_year || undefined : undefined,
         rebuild: !!v.rebuild,
         fast_mode: isFast,
+        stop_on_nonconvergence: isDry ? undefined : !!v.stop_on_nonconvergence,
       })
       if (isDry) setDryJobIds((prev) => ({ ...prev, [job.id]: true }))
       message.success(isDry ? '已加入仅检查队列（不会求解，将返回完整预检结果）' : '已加入运行队列')
@@ -419,6 +547,7 @@ export default function Runs() {
             config_revision: inputs.revision,
             stop_year: v.stop_year || undefined,
             dry_run: batchDryRun,
+            stop_on_nonconvergence: batchDryRun ? undefined : !!v.stop_on_nonconvergence,
           })
           queued += 1
         } catch (e: any) {
@@ -479,6 +608,7 @@ export default function Runs() {
   const liveName = liveRun ? profileNameMap.get(liveRun.profile_id) || liveRun.scenario_name || liveRun.profile_id : ''
   const liveRunName = liveRun?.scenario_name || liveRun?.run_id || ''
   const liveJobId = liveJob?.id
+  const liveAlert = liveRun?.solver_alert || null
 
   const jobsRef = useRef<Job[]>([])
   jobsRef.current = jobs
@@ -661,6 +791,7 @@ export default function Runs() {
                 <span className="gs-mono">{liveRunName}</span> ·{' '}
                 {liveRun.validation_only ? '快速验证' : '完整运行'}至 {liveStopYear ?? '—'} ·{' '}
                 {liveFindPath ? '已开启' : '未开启'}气候目标搜索
+                {liveRun.stop_on_nonconvergence ? ' · 不收敛自动停止' : ''}
               </span>
             </div>
             <div className="gs-runs__live-side">
@@ -706,6 +837,40 @@ export default function Runs() {
               </div>
             </div>
           </div>
+
+          {liveAlert && (
+            <div
+              className={`gs-runs__solver${liveAlert.severity === 'critical' ? ' gs-runs__solver--err' : ''}`}
+              role={liveAlert.severity === 'critical' ? 'alert' : 'status'}
+            >
+              {liveAlert.severity === 'critical' ? (
+                <WarningOutlined className="gs-runs__solver-icon" aria-hidden="true" />
+              ) : (
+                <ExclamationCircleOutlined className="gs-runs__solver-icon" aria-hidden="true" />
+              )}
+              <div className="gs-runs__solver-body">
+                <span className="gs-runs__solver-text">{solverAlertText(liveAlert)}</span>
+                {solverAlertDetail(liveAlert) && (
+                  <span className="gs-runs__solver-detail">{solverAlertDetail(liveAlert)}</span>
+                )}
+              </div>
+              {liveAlert.severity === 'critical' &&
+                (liveRun?.stop_on_nonconvergence ? (
+                  <span className="gs-runs__solver-note">
+                    已开启「连续两期不收敛时自动停止」，模型会自行停止这次运行。
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="gs-runs__solver-cancel"
+                    disabled={!liveJob}
+                    onClick={confirmCancelLive}
+                  >
+                    取消运行
+                  </button>
+                ))}
+            </div>
+          )}
 
           <PeriodProgress
             size="lg"
@@ -830,7 +995,12 @@ export default function Runs() {
             </div>
           )}
 
-          <Form form={form} layout="vertical" initialValues={{ rebuild: false }} className="gs-runs__form">
+          <Form
+            form={form}
+            layout="vertical"
+            initialValues={{ rebuild: false, stop_on_nonconvergence: false }}
+            className="gs-runs__form"
+          >
             <div className="gs-runs__fields">
               <Form.Item
                 name="scenario_name"
@@ -864,32 +1034,43 @@ export default function Runs() {
                   }
                 />
               </Form.Item>
-              <div className="gs-runs__rebuild">
-                <Form.Item name="rebuild" valuePropName="checked" noStyle>
-                  <Checkbox>强制重建 XML</Checkbox>
-                </Form.Item>
-                <Tooltip
-                  overlayStyle={{ maxWidth: 320 }}
-                  title={
-                    <div className="gs-runs__tip">
-                      <strong>强制重建 XML</strong>
-                      <p>
-                        不复用之前生成好的输入文件，先用 gcamdata 按当前 CSV 数据重新生成全部
-                        XML，再开始求解。
-                      </p>
-                      <p className="gs-runs__tip-sub">
-                        适合：手动改过 gcamdata 源数据，或怀疑上次生成的文件不完整、已过期。
-                      </p>
-                      <p className="gs-runs__tip-sub">
-                        平时不用勾：改了参数会自动重建。勾选后耗时明显更长；运行前检查会在重建完成后再做严格检查。
-                      </p>
-                    </div>
-                  }
-                >
-                  <button type="button" className="gs-runs__help" aria-label="强制重建 XML 是什么">
-                    <QuestionCircleOutlined />
-                  </button>
-                </Tooltip>
+              <div className="gs-runs__rebuild gs-runs__rebuild--stop">
+                <span className="gs-runs__opt">
+                  <Form.Item name="rebuild" valuePropName="checked" noStyle>
+                    <Checkbox>强制重建 XML</Checkbox>
+                  </Form.Item>
+                  <Tooltip
+                    overlayStyle={{ maxWidth: 320 }}
+                    title={
+                      <div className="gs-runs__tip">
+                        <strong>强制重建 XML</strong>
+                        <p>
+                          不复用之前生成好的输入文件，先用 gcamdata 按当前 CSV 数据重新生成全部
+                          XML，再开始求解。
+                        </p>
+                        <p className="gs-runs__tip-sub">
+                          适合：手动改过 gcamdata 源数据，或怀疑上次生成的文件不完整、已过期。
+                        </p>
+                        <p className="gs-runs__tip-sub">
+                          平时不用勾：改了参数会自动重建。勾选后耗时明显更长；运行前检查会在重建完成后再做严格检查。
+                        </p>
+                      </div>
+                    }
+                  >
+                    <button type="button" className="gs-runs__help" aria-label="强制重建 XML 是什么">
+                      <QuestionCircleOutlined />
+                    </button>
+                  </Tooltip>
+                </span>
+                {runMode !== 'dry' && (
+                  <span className="gs-runs__opt">
+                    <Form.Item name="stop_on_nonconvergence" valuePropName="checked" noStyle>
+                      <Checkbox>连续两期不收敛时自动停止</Checkbox>
+                    </Form.Item>
+                    <StopOnNonconvergenceHelp />
+                    <span className="gs-runs__opt-note">{EARLY_STOP_NO_DB_NOTE}</span>
+                  </span>
+                )}
               </div>
             </div>
           </Form>
@@ -924,28 +1105,50 @@ export default function Runs() {
             </div>
 
             {pfBlocking ? (
-              <div className="gs-runs__pf-errors" role="alert">
-                {pfErrors.map((issue, index) => (
-                  <div key={`${issue.code}-${index}`}>
-                    <p className="gs-runs__pf-err-text">{issue.message}</p>
-                    {(issue.detail || (issue as PreflightReport['errors'][number] & { hint?: string }).hint) && (
-                      <p className="gs-runs__pf-err-hint">
-                        {issue.detail || (issue as PreflightReport['errors'][number] & { hint?: string }).hint}
-                      </p>
-                    )}
-                  </div>
-                ))}
-              </div>
+              <>
+                <div className="pfx-issues" role="alert">
+                  {pfErrors.map((issue, index) => {
+                    const { title, detail } = splitIssueMessage(issue.message, issueHint(issue))
+                    return (
+                      <div key={`${issue.code}-${index}`}>
+                        <p className="pfx-issue__text pfx-issue__text--title">{title}</p>
+                        <IssueHint text={detail} />
+                        <IssueFixButtons issue={issue} />
+                      </div>
+                    )
+                  })}
+                </div>
+                {/* 画板 PreflightFix：必须处理的问题之下，照常列出提醒项和「去看看」 */}
+                {pfWarnings.length > 0 && (
+                  <ul className="pfx-list">
+                    {pfWarnings.map((issue, index) => (
+                      <li className="pfx-warn" key={`${issue.code}-${index}`}>
+                        <span className="gs-runs__pf-dot" aria-hidden="true" />
+                        <span className="pfx-warn__text">{ccsReminderText(issue, report?.ccs_storage)}</span>
+                        <ReminderFixButton issue={issue} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
             ) : pfReminders.length > 0 ? (
-              <ul className="gs-runs__pf-list">
+              <ul className="pfx-list">
                 {pfReminders.map((issue, index) => (
-                  <li key={`${issue.code}-${index}`}>
+                  <li className="pfx-warn" key={`${issue.code}-${index}`}>
                     <span className="gs-runs__pf-dot" aria-hidden="true" />
-                    <span>{issue.message}</span>
+                    <span className="pfx-warn__text">{ccsReminderText(issue, report?.ccs_storage)}</span>
+                    <ReminderFixButton issue={issue} />
                   </li>
                 ))}
               </ul>
             ) : null}
+
+            {report && (
+              <CcsStorageDetail
+                storage={report.ccs_storage}
+                alert={[...pfErrors, ...pfWarnings].some((issue) => issue.code === 'ccs_storage_capacity_risk')}
+              />
+            )}
 
             <span className="gs-runs__pf-note">
               有「必须处理」的问题时，开始按钮会变灰并写明原因；「仅检查配置」始终可用。
@@ -1081,8 +1284,22 @@ export default function Runs() {
               <tbody>
                 {pageRuns.map((run) => {
                   const view = describeRunStatus(run)
-                  const note = run.status === 'failed' || run.status === 'error' ? failureNote(run) : ''
+                  const failNote =
+                    run.status === 'failed' || run.status === 'error' ? failureNote(run) : ''
+                  // 「退出原因」（B10）只覆盖自动停止 / 进程异常 / 运行出错三种；
+                  // 其余（含 null、正常完成、用户取消）保持原来的失败原因文案。
+                  const exitLabel =
+                    run.exit_reason === 'nonconvergence_stop' ||
+                    run.exit_reason === 'process_exit' ||
+                    run.exit_reason === 'run_error'
+                      ? exitReasonLabel(run.exit_reason)
+                      : ''
+                  // 自动停止时后端 error 的首句与退出原因同义，不再重复。
+                  const exitDetail = run.exit_reason === 'nonconvergence_stop' ? '' : failNote
+                  const note = exitLabel ? `${exitLabel}${exitDetail ? `：${exitDetail}` : ''}` : failNote
+                  const alert = run.solver_alert || null
                   const canQuery = run.results_available ?? run.status === 'success'
+                  const noDb = !canQuery && endedEarlyWithoutResults(run)
                   const isDryRun = run.status === 'dry-run'
                   const solvedTo = run.calculated_through ?? run.stop_year
                   return (
@@ -1106,6 +1323,22 @@ export default function Runs() {
                           {view.run.label}
                           {note ? ` · ${note}` : ''}
                         </span>
+                        {alert && (
+                          <Tooltip
+                            title={
+                              <>
+                                <div>{solverAlertText(alert)}</div>
+                                {solverAlertDetail(alert) && <div>{solverAlertDetail(alert)}</div>}
+                              </>
+                            }
+                          >
+                            <span
+                              className={`gs-chip ${alert.severity === 'critical' ? 'gs-chip--err' : 'gs-chip--warn'} gs-runs__alert-chip`}
+                            >
+                              不收敛
+                            </span>
+                          </Tooltip>
+                        )}
                       </td>
                       <td>
                         {view.target ? (
@@ -1162,7 +1395,26 @@ export default function Runs() {
                                   {view.use?.key === 'diagnostic' ? '诊断查询' : '查看结果'}
                                 </button>
                               )}
-                              {canQuery && <span className="gs-runs__sep">|</span>}
+                              {noDb && (
+                                <Tooltip
+                                  overlayStyle={{ maxWidth: 320 }}
+                                  title={
+                                    <div className="gs-runs__tip">
+                                      <strong>{EARLY_END_NO_DB_TITLE}</strong>
+                                      <p className="gs-runs__tip-sub">{EARLY_END_NO_DB_DETAIL}</p>
+                                    </div>
+                                  }
+                                >
+                                  <span
+                                    className="gs-runs__nodb"
+                                    tabIndex={0}
+                                    aria-label={`${EARLY_END_NO_DB_TITLE}。${EARLY_END_NO_DB_DETAIL}`}
+                                  >
+                                    无结果库
+                                  </span>
+                                </Tooltip>
+                              )}
+                              {(canQuery || noDb) && <span className="gs-runs__sep">|</span>}
                               <button
                                 type="button"
                                 className="gs-linkbtn gs-runs__link-muted"
@@ -1240,6 +1492,17 @@ export default function Runs() {
               <span>{batchDryRun ? '仅检查配置（不启动 R/GCAM）' : '正式运行（预检不通过的情景会被拦截）'}</span>
             </Space>
           </Form.Item>
+          {!batchDryRun && (
+            <Form.Item>
+              <span className="gs-runs__opt">
+                <Form.Item name="stop_on_nonconvergence" valuePropName="checked" noStyle>
+                  <Checkbox>连续两期不收敛时自动停止</Checkbox>
+                </Form.Item>
+                <StopOnNonconvergenceHelp />
+                <span className="gs-runs__opt-note">{EARLY_STOP_NO_DB_NOTE}</span>
+              </span>
+            </Form.Item>
+          )}
         </Form>
         {!!batchProfileIds?.length && (
           <Table

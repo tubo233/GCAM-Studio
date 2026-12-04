@@ -2,6 +2,22 @@ import axios from 'axios'
 
 export const http = axios.create({ baseURL: '', timeout: 600000 })
 
+// An older backend answers unknown /api paths with its HTML fallback page (200).
+// Treat that as "endpoint not available" so pages can fall back gracefully.
+http.interceptors.response.use((res) => {
+  const url = String(res.config?.url || '')
+  const contentType = String(res.headers?.['content-type'] || '')
+  const binary = res.config?.responseType === 'blob' || res.config?.responseType === 'arraybuffer'
+  if (url.startsWith('/api/') && !binary && contentType.includes('text/html')) {
+    const err: any = new Error(`接口不存在：${url}`)
+    err.isAxiosError = true
+    err.config = res.config
+    err.response = { ...res, status: 404, data: { detail: '接口不存在' } }
+    return Promise.reject(err)
+  }
+  return res
+})
+
 export type ApiResult<T = any> = { ok: boolean; data: T; [k: string]: any }
 
 export async function apiGet<T = any>(url: string, params?: any): Promise<T> {

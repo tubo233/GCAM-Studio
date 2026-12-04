@@ -6,7 +6,14 @@ import { apiGet, apiPost } from '../api'
 import LogConsole from '../components/LogConsole'
 import { StepHeader } from '../components/WorkflowChrome'
 import { useProfiles } from '../context/ProfileContext'
-import { describeRunStatus, toneClass } from '../utils/runStatus'
+import {
+  EARLY_END_NO_DB_DETAIL,
+  EARLY_END_NO_DB_TITLE,
+  describeRunStatus,
+  endedEarlyWithoutResults,
+  exitReasonLabel,
+  toneClass,
+} from '../utils/runStatus'
 import Compare from './Compare'
 import type { Job, QueryItem, RunInfo } from '../types'
 
@@ -18,7 +25,8 @@ type ResultPreview = { columns: string[]; rows: Record<string, unknown>[]; total
 const PREVIEW_LIMIT = 300
 const CHART_LIMIT = 12
 
-const CHART_COLORS = ['#0E7C6B', '#D9622B', '#4F5BD5', '#B54A9C', '#2F8FBF', '#8A6D1E']
+/** §10.1：多序列图表的固定分类色顺序 */
+const CHART_COLORS = ['#257DE0', '#F47230', '#00B894', '#F2A600', '#EE7FAC', '#008A17', '#6A4CE2', '#EC4647']
 const CHART_FONT = '"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif'
 const KEY_YEARS = ['2030', '2050', '2060', '2100']
 
@@ -103,6 +111,15 @@ function PlayIcon() {
 function formatValue(value: number | null | undefined) {
   if (value == null || !Number.isFinite(value)) return '—'
   return value.toLocaleString('en-US', { maximumFractionDigits: 2 })
+}
+
+/** 链接指定、但不能用于分析的运行：提前结束的给出明确说明，其余沿用后端原因。 */
+function excludedRunNote(run: ResultRun): string {
+  if (endedEarlyWithoutResults(run)) {
+    const reason = exitReasonLabel(run.exit_reason) || '已取消'
+    return `${EARLY_END_NO_DB_TITLE}（${reason}）。${EARLY_END_NO_DB_DETAIL}`
+  }
+  return run.error || '该运行未完整求解或缺少有效 BaseX 结果数据库。'
 }
 
 function runLabelFor(run: ResultRun) {
@@ -434,7 +451,7 @@ export default function Results() {
         xAxis: {
           type: 'category',
           data: years,
-          axisLine: { lineStyle: { color: '#D0D5DD' } },
+          axisLine: { lineStyle: { color: '#CDD5DF' } },
           axisTick: { show: false },
           axisLabel: { color: '#5F6673', fontFamily: CHART_FONT, fontSize: 11 },
         },
@@ -443,7 +460,7 @@ export default function Results() {
           axisLine: { show: false },
           axisTick: { show: false },
           axisLabel: { color: '#5F6673', fontFamily: CHART_FONT, fontSize: 11 },
-          splitLine: { lineStyle: { color: '#EEF0F3' } },
+          splitLine: { lineStyle: { color: '#EDF1F5' } },
         },
         series,
       },
@@ -535,7 +552,7 @@ export default function Results() {
             <Note
               tone="warn"
               title={`指定的运行 ${excludedUrlRun.run_id} 当前不可用于查询分析`}
-              description={excludedUrlRun.error || '该运行未完整求解或缺少有效 BaseX 结果数据库。'}
+              description={excludedRunNote(excludedUrlRun)}
             />
           )}
           <section className="gs-card gs-results__empty">
@@ -710,7 +727,7 @@ export default function Results() {
               <Note
                 tone="warn"
                 title={`链接指定的运行 ${excludedUrlRun.run_id} 不可用于结果分析，已切换至其他可用运行`}
-                description={excludedUrlRun.error || '该运行未完整求解或缺少有效 BaseX 结果数据库。'}
+                description={excludedRunNote(excludedUrlRun)}
               />
             )}
 

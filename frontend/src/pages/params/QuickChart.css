@@ -1,0 +1,117 @@
+/* 2.1.1 数据旁边的图：左边表格（自适应），右边图表面板（360，sticky top 16）。
+   设计稿 Params21：表格卡 flex 1 1 560、面板卡 flex 0 0 360、gap 16，
+   所以宽度 >= 936（560 + 16 + 360）时两者并排，表格自己横向滚动；
+   再窄（例如 CSV 页签左边还有文件列表）时面板才落到表格下方。 */
+.gs-quickchart {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+/* 表格这一栏：不要 min-width: auto，让 antd Table 在栏内横向滚动而不是把面板挤下去 */
+.gs-quickchart__main {
+  flex: 1 1 560px;
+  min-width: 0;
+}
+
+.gs-quickchart__aside {
+  flex: 0 0 360px;
+  width: 360px;
+  max-width: 100%;
+  min-width: 0;
+  /* 和表格同高，面板里的 .gs-seriespanel--sticky 才有下滑的余地（sticky 的行程受父盒限制） */
+  align-self: stretch;
+}
+
+/* 表格下方的说明：已勾选几行 / 点行看图 */
+.gs-quickchart__hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--gs-text-3);
+}
+
+/* 点中的那一行（看图的行），背景用浅主色 */
+.gs-quickchart__row--picked > td,
+.gs-quickchart__row--picked:hover > td,
+.gs-quickchart__row--picked.ant-table-row-selected > td {
+  background: var(--gs-accent-soft) !important;
+}
+
+.gs-quickchart__row {
+  cursor: pointer;
+}
+
+/* ===== 当前值单元格：长得像纯文本的输入框（设计稿 Params21 的 .cell） ===== */
+/* 这一格上下留 6px，28 高的输入框不会把行撑高（设计稿 td padding 4px 6px） */
+.gs-param-tbl .ant-table .ant-table-tbody > tr > td.gs-param-cell-td {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.gs-param-cellwrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* 保存成功后 1.6 s 的「✓ 已保存」，在输入框左边 */
+.gs-param-cellwrap__saved {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--gs-ok-ink);
+  white-space: nowrap;
+}
+
+.gs-param-cellwrap__unit {
+  font-size: 11.5px;
+  color: var(--gs-muted-ink);
+  white-space: nowrap;
+}
+
+.gs-param-cell {
+  box-sizing: border-box;
+  width: 84px;
+  height: 28px;
+  padding: 0 8px;
+  text-align: right;
+  font: inherit;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--gs-text);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+}
+
+.gs-param-cell:hover:enabled {
+  border-color: var(--gs-input-border);
+  background: var(--gs-card);
+}
+
+.gs-param-cell:focus {
+  outline: 0;
+  border-color: var(--gs-accent);
+  background: var(--gs-card);
+  box-shadow: 0 0 0 3px var(--gs-accent-soft);
+}
+
+/* 保存中（禁用）：位置、颜色不变，只稍微淡一点 */
+.gs-param-cell:disabled {
+  opacity: 0.7;
+  cursor: default;
+  -webkit-text-fill-color: currentColor;
+}
+
+/* 改过的值：琥珀底 + 加粗 + 琥珀色字（设计说明 §4），悬停 / 聚焦时也保持 */
+.gs-param-cell--changed,
+.gs-param-cell--changed:hover:enabled,
+.gs-param-cell--changed:focus {
+  font-weight: 600;
+  color: var(--gs-warn-ink);
+  background: var(--gs-warn-soft);
+}

@@ -1,0 +1,288 @@
+{
+  "current": [
+    {
+      "path": "/",
+      "title": "工作台总览"
+    },
+    {
+      "path": "/profiles",
+      "title": "情景库"
+    },
+    {
+      "path": "/scenario",
+      "title": "情景设定"
+    },
+    {
+      "path": "/parameters?tab=xml",
+      "title": "2.1 快速调整 · 模型参数"
+    },
+    {
+      "path": "/parameters?tab=csv",
+      "title": "2.1 快速调整 · 底层源数据 CSV"
+    },
+    {
+      "path": "/parameters?tab=raw-xml",
+      "title": "2.1 快速调整 · 原始 XML 源码"
+    },
+    {
+      "path": "/parameters?view=atlas",
+      "title": "2.2 模型全景"
+    },
+    {
+      "path": "/parameters?view=atlas",
+      "title": "2.2 模型全景 · 电力模块展开",
+      "click": [{ "selector": ".gs-atlas__module", "text": "电力" }],
+      "waitMs": 1200
+    },
+    {
+      "path": "/parameters?view=sectors",
+      "title": "2.3 部门与技术"
+    },
+    {
+      "path": "/parameters?view=policy",
+      "title": "2.4 政策与碳市场"
+    },
+    {
+      "path": "/parameters?view=config",
+      "title": "2.5 配置文件与关联"
+    },
+    {
+      "path": "/runs",
+      "title": "检查与运行"
+    },
+    {
+      "path": "/results",
+      "title": "结果与对比"
+    },
+    {
+      "path": "/results?tab=compare",
+      "title": "结果与对比 · 多运行对比"
+    },
+    {
+      "path": "/agent",
+      "title": "AI 智能体"
+    },
+    {
+      "path": "/settings",
+      "title": "环境设置"
+    }
+  ],
+  "v0.1.1": [
+    {
+      "path": "/",
+      "title": "总览"
+    },
+    {
+      "path": "/profiles",
+      "title": "情景库"
+    },
+    {
+      "path": "/parameters",
+      "title": "参数中心"
+    },
+    {
+      "path": "/data",
+      "title": "数据文件"
+    },
+    {
+      "path": "/xml",
+      "title": "情景组件 XML"
+    },
+    {
+      "path": "/model-config",
+      "title": "模型配置"
+    },
+    {
+      "path": "/policy",
+      "title": "政策工作室"
+    },
+    {
+      "path": "/runs",
+      "title": "运行中心"
+    },
+    {
+      "path": "/results",
+      "title": "结果与导出"
+    },
+    {
+      "path": "/compare",
+      "title": "跨运行对比"
+    },
+    {
+      "path": "/settings",
+      "title": "设置与诊断"
+    }
+  ],
+  "v0.1.4": [
+    {
+      "path": "/",
+      "title": "总览"
+    },
+    {
+      "path": "/profiles",
+      "title": "情景库"
+    },
+    {
+      "path": "/model-config",
+      "title": "情景编辑"
+    },
+    {
+      "path": "/parameter-table",
+      "title": "统一参数表"
+    },
+    {
+      "path": "/data",
+      "title": "数据文件"
+    },
+    {
+      "path": "/xml",
+      "title": "情景组件 XML"
+    },
+    {
+      "path": "/parameters",
+      "title": "参数目录"
+    },
+    {
+      "path": "/policy",
+      "title": "政策工作室"
+    },
+    {
+      "path": "/runs",
+      "title": "运行中心"
+    },
+    {
+      "path": "/results",
+      "title": "结果与导出"
+    },
+    {
+      "path": "/compare",
+      "title": "跨运行对比"
+    },
+    {
+      "path": "/settings",
+      "title": "设置与诊断"
+    }
+  ],
+  "v0.1.5": [
+    {
+      "path": "/",
+      "title": "工作台总览"
+    },
+    {
+      "path": "/profiles",
+      "title": "① 选择情景"
+    },
+    {
+      "path": "/scenario",
+      "title": "② 情景与政策"
+    },
+    {
+      "path": "/parameters",
+      "title": "③ 参数与数据"
+    },
+    {
+      "path": "/runs",
+      "title": "④ 检查与运行"
+    },
+    {
+      "path": "/results",
+      "title": "⑤ 结果与对比"
+    },
+    {
+      "path": "/agent",
+      "title": "AI 智能体"
+    },
+    {
+      "path": "/settings",
+      "title": "环境设置与诊断"
+    }
+  ],
+  "v0.2.0": [
+    {
+      "path": "/",
+      "title": "工作台总览"
+    },
+    {
+      "path": "/profiles",
+      "title": "情景库"
+    },
+    {
+      "path": "/scenario",
+      "title": "情景设定"
+    },
+    {
+      "path": "/parameters",
+      "title": "参数与数据"
+    },
+    {
+      "path": "/runs",
+      "title": "检查与运行"
+    },
+    {
+      "path": "/results",
+      "title": "结果与对比"
+    },
+    {
+      "path": "/agent",
+      "title": "AI 智能体"
+    },
+    {
+      "path": "/settings",
+      "title": "环境设置"
+    }
+  ],
+  "design-v0.3": [
+    {
+      "path": "/Params21.dc.html",
+      "title": "2.1 快速调整"
+    },
+    {
+      "path": "/Params22.dc.html",
+      "title": "2.2 模型全景"
+    },
+    {
+      "path": "/Params23.dc.html",
+      "title": "2.3 部门与技术"
+    },
+    {
+      "path": "/Params24.dc.html",
+      "title": "2.4 政策与碳市场"
+    },
+    {
+      "path": "/Params25.dc.html",
+      "title": "2.5 配置文件与关联"
+    },
+    {
+      "path": "/AgentV3.dc.html",
+      "title": "AI 智能体"
+    },
+    {
+      "path": "/PreflightFix.dc.html",
+      "title": "运行前检查 · 去修改"
+    },
+    {
+      "path": "/Main.dc.html",
+      "title": "工作台总览"
+    },
+    {
+      "path": "/Scenario.dc.html",
+      "title": "1 情景设定"
+    },
+    {
+      "path": "/Runs.dc.html",
+      "title": "3 检查与运行"
+    },
+    {
+      "path": "/Results.dc.html",
+      "title": "4 结果与对比"
+    },
+    {
+      "path": "/Library.dc.html",
+      "title": "情景库"
+    },
+    {
+      "path": "/Settings.dc.html",
+      "title": "环境设置"
+    }
+  ]
+}

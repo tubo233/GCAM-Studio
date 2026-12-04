@@ -1,0 +1,616 @@
+/* ===== 2.4 政策与碳市场（设计说明 §5 / §10.1） =====
+   颜色一律走 --gs-* 变量；「成功 / 已连接」用 §10.1 新增的 --gs-ok* 系列。 */
+
+/* 多序列图表的固定分类色（§10.1）。图库需要具体色值，这里以变量形式给出，由 JS 读取。 */
+:root {
+  --gs-policy-c1: #257DE0;
+  --gs-policy-c2: #F47230;
+  --gs-policy-c3: #00B894;
+  --gs-policy-c4: #F2A600;
+  --gs-policy-c5: #EE7FAC;
+  --gs-policy-c6: #008A17;
+  --gs-policy-c7: #6A4CE2;
+  --gs-policy-c8: #EC4647;
+}
+
+.gs-policy {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* 无情景 / 加载中的占位卡 */
+.gs-policy__notice {
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+/* 碳市场还在读取时，碳市场页签里的占位（政策列表已先显示） */
+.gs-policy__pending {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+/* ---------- §5.1 顶部状态条 ---------- */
+.gs-policy__status {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--gs-divider);
+  overflow: hidden;
+}
+
+.gs-policy__stat {
+  background: var(--gs-card);
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.gs-policy__stat--target {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gs-policy__stat-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.gs-policy__stat-label {
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-policy__stat-value {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--gs-text);
+  line-height: 1.35;
+}
+
+.gs-policy__stat-value--sm {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.gs-policy__stat-unit {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--gs-text-3);
+}
+
+.gs-policy__stat-alert {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--gs-err-ink);
+}
+
+.gs-policy__link {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+  background: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gs-accent-ink);
+  white-space: nowrap;
+}
+
+.gs-policy__link:hover {
+  text-decoration: underline;
+}
+
+.gs-policy__link:focus-visible,
+.gs-policy__btn:focus-visible,
+.gs-policy__more:focus-visible,
+.gs-policy__row-main:focus-visible,
+.gs-policy__switch:focus-visible,
+.gs-policy__seg button:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+/* ---------- 主体两栏 ---------- */
+.gs-policy__cols {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+/* 左栏：政策库 */
+.gs-policy__library {
+  flex: 0 1 380px;
+  min-width: 300px;
+  padding: 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gs-policy__lib-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 6px;
+}
+
+.gs-policy__lib-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--gs-text);
+}
+
+.gs-policy__search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin: 0 6px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text-3);
+}
+
+.gs-policy__search:focus-within {
+  border-color: var(--gs-accent-mid);
+}
+
+.gs-policy__search input {
+  appearance: none;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--gs-text);
+  width: 100%;
+  min-width: 0;
+}
+
+.gs-policy__groups {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-height: 0;
+}
+
+.gs-policy__group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.gs-policy__group + .gs-policy__group {
+  margin-top: 6px;
+}
+
+.gs-policy__group-head {
+  padding: 8px 10px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gs-text-3);
+}
+
+.gs-policy__group-head .gs-num {
+  font-weight: 500;
+}
+
+.gs-policy__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  min-width: 0;
+}
+
+.gs-policy__row:hover {
+  background: var(--gs-subtle);
+}
+
+.gs-policy__row--on,
+.gs-policy__row--on:hover {
+  background: var(--gs-accent-soft);
+}
+
+.gs-policy__switch {
+  appearance: none;
+  flex: none;
+  cursor: pointer;
+  width: 32px;
+  height: 18px;
+  padding: 2px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--gs-input-border);
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  transition: background 160ms ease;
+}
+
+.gs-policy__switch[aria-checked='true'] {
+  background: var(--gs-accent);
+  justify-content: flex-end;
+}
+
+.gs-policy__switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.gs-policy__knob {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--gs-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
+.gs-policy__row-main {
+  appearance: none;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.gs-policy__file {
+  font-family: var(--gs-font-mono);
+  font-size: 13px;
+  color: var(--gs-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-policy__meta {
+  font-size: 11.5px;
+  color: var(--gs-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-policy__more {
+  appearance: none;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+  padding: 2px 10px 4px 52px;
+  font-size: 12px;
+  color: var(--gs-accent-ink);
+}
+
+.gs-policy__more:hover {
+  text-decoration: underline;
+}
+
+/* 右栏：详情 */
+.gs-policy__detail {
+  flex: 1 1 520px;
+  min-width: 0;
+  padding: 18px 22px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.gs-policy__body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.gs-policy__seg {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--gs-seg-bg);
+}
+
+.gs-policy__seg button {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--gs-text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.gs-policy__seg button[aria-pressed='true'] {
+  background: var(--gs-card);
+  color: var(--gs-text);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.1);
+}
+
+.gs-policy__detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gs-policy__detail-titlewrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.gs-policy__detail-title {
+  margin: 0;
+  font-family: var(--gs-font-mono);
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--gs-text);
+  word-break: break-all;
+}
+
+.gs-policy__detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--gs-text-3);
+}
+
+.gs-policy__type {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-ink);
+}
+
+.gs-plib__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gs-policy__btn {
+  appearance: none;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--gs-input-border);
+  background: var(--gs-card);
+  color: var(--gs-text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.gs-policy__btn:hover:not(:disabled) {
+  border-color: var(--gs-accent-mid);
+  color: var(--gs-accent-ink);
+}
+
+.gs-policy__btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.gs-policy__btn--sm {
+  height: 30px;
+  font-size: 12.5px;
+}
+
+.gs-policy__btn--primary,
+.gs-policy__btn--primary:hover:not(:disabled) {
+  background: var(--gs-accent);
+  border-color: var(--gs-accent);
+  color: var(--gs-card);
+}
+
+.gs-policy__block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gs-policy__sub {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--gs-text);
+}
+
+.gs-policy__note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--gs-muted-ink);
+}
+
+.gs-policy__note--indent {
+  padding: 4px 10px;
+}
+
+/* 表格：只有横线 */
+.gs-policy__tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  color: var(--gs-text);
+}
+
+.gs-policy__tbl th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--gs-text-3);
+  font-size: 12px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--gs-border);
+  white-space: nowrap;
+}
+
+.gs-policy__tbl td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--gs-divider);
+  vertical-align: middle;
+}
+
+.gs-policy__tbl tr:last-child td {
+  border-bottom: 0;
+}
+
+.gs-policy__mkt {
+  cursor: pointer;
+}
+
+.gs-policy__mkt:hover {
+  background: var(--gs-subtle);
+}
+
+.gs-policy__mkt--on,
+.gs-policy__mkt--on:hover {
+  background: var(--gs-accent-soft);
+}
+
+.gs-policy__mkt-name {
+  font-weight: 600;
+  color: var(--gs-text);
+}
+
+.gs-policy__mkt-file {
+  font-size: 12px;
+  color: var(--gs-text-2);
+  word-break: break-all;
+}
+
+.gs-policy__mkt-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--gs-text-2);
+}
+
+/* 31 省格子图（7 列，每格 44×32） */
+.gs-policy__prov-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(44px, 1fr));
+  gap: 5px;
+}
+
+.gs-policy__prov {
+  min-width: 44px;
+  height: 32px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.gs-policy__prov--linked {
+  background: var(--gs-ok-soft, var(--gs-accent-soft));
+  color: var(--gs-ok-ink, var(--gs-accent-ink));
+}
+
+.gs-policy__prov--unlinked {
+  background: var(--gs-err-soft);
+  color: var(--gs-err-ink);
+  border-color: var(--gs-err-border);
+}
+
+.gs-policy__prov--na {
+  background: var(--gs-muted-soft);
+  color: var(--gs-muted-ink);
+}
+
+.gs-policy__cov {
+  border-top: 1px solid var(--gs-divider);
+  padding-top: 14px;
+}
+
+.gs-policy__cov-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gs-policy__cov-text {
+  font-size: 13px;
+  color: var(--gs-text-2);
+}
+
+.gs-policy__bad {
+  color: var(--gs-err-ink);
+}
+
+/* 省级覆盖检查弹窗：面板本身是一张卡，弹窗里去掉外框 */
+.gs-policy__covwrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gs-policy__covwrap > .gs-card {
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  background: transparent;
+}
+
+/* 窄屏：两栏叠放，格子图退到 5 列 */
+@media (max-width: 900px) {
+  .gs-policy__status {
+    grid-template-columns: 1fr;
+  }
+
+  .gs-policy__prov-grid {
+    grid-template-columns: repeat(5, minmax(44px, 1fr));
+  }
+}
