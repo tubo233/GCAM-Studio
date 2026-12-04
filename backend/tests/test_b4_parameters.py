@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.app import api, config, db
-from backend.app.services import parameter_editor, parameter_series, profiles
+from backend.app.services import parameter_editor, parameter_index, parameter_series, profiles
 
 SRC = "input/gcamdata/xml/sample.xml"
 
@@ -689,7 +689,11 @@ def test_large_page_and_save_stop_before_unrelated_tail(china_model, monkeypatch
     first = page()
     target = first["rows"][0]
     assert first["more"] and target["value"] == "0.35"
-    assert len(scanned) == 8 and ("region", "unused") not in scanned
+    assert first["total"] == 3002
+    # The first request builds the shared persistent index for an exact total,
+    # so it streams the whole source once. Later pages and the save path below
+    # still stop before the unrelated tail.
+    assert ("region", "unused") in scanned
     scanned.clear()
     assert page() == first and scanned == []
 
@@ -727,7 +731,9 @@ def test_pages_and_series_share_budget_and_oversize_series_is_not_retained(china
     series = parameter_series.series(china_model, SEGMENTS_SRC, row_id)
     assert series["dims"]["market"] == "Market A"
     assert [point["value"] for point in series["points"]] == [0.2641, 0.32]
-    assert ("technology", "unused49") in scanned
+    # The whole file was indexed by the first page request; series reads it
+    # without walking the XML tail again.
+    assert scanned == []
     assert [(key[3], weight) for key, (weight, _) in parameter_editor._ROW_CACHE.items()] == [
         ("page", 1), ("series", 3),
     ]
@@ -743,7 +749,7 @@ def test_pages_and_series_share_budget_and_oversize_series_is_not_retained(china
     assert parameter_series.series(china_model, SEGMENTS_SRC, row_id)["points"][0]["value"] == 0.28
     assert scanned == []
     assert parameter_editor.search_rows(china_model, SEGMENTS_SRC, fields="efficiency", limit=1)["rows"][0]["id"] == row_id
-    assert scanned  # Shared budget evicted the first page when the second file was cached.
+    assert scanned == []  # The evicted page is served from the persistent index.
 
     parameter_series.clear_series_cache()
     monkeypatch.setattr(parameter_editor, "_ROW_CACHE_ENTRY_ROWS", 2)
@@ -751,7 +757,7 @@ def test_pages_and_series_share_budget_and_oversize_series_is_not_retained(china
         scanned.clear()
         result = parameter_series.series(china_model, SEGMENTS_SRC, row_id)
         assert [point["value"] for point in result["points"]] == [0.28, 0.32]
-        assert ("technology", "unused49") in scanned
+        assert scanned == []
         assert all(key[3] == "page" for key in parameter_editor._ROW_CACHE)
 
 
@@ -787,15 +793,15 @@ def test_series_rejects_a_change_between_scans(china_model, monkeypatch):
     path = config.PATHS.baseline_xml / "elec_segments_CHINA.xml"
     page = parameter_editor.search_rows(china_model, SEGMENTS_SRC, fields="efficiency", limit=1)
     row_id = page["rows"][0]["id"]
-    file_rows = parameter_editor.file_rows
+    collection = parameter_index.collection
 
-    def change_before_second_scan(source, *args, **kwargs):
-        if kwargs.get("include_path") and kwargs.get("row_ids") is None:
-            path.write_bytes(path.read_bytes().replace(b"0.2641", b"0.28641"))
-        return file_rows(source, *args, **kwargs)
+    def change_after_lookup(source, requested):
+        result = collection(source, requested)
+        path.write_bytes(path.read_bytes().replace(b"0.2641", b"0.28641"))
+        return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(parameter_editor, "file_rows", change_before_second_scan)
+        patch.setattr(parameter_index, "collection", change_after_lookup)
         with pytest.raises(ValueError, match="文件已变化"):
             parameter_series.series(china_model, SEGMENTS_SRC, row_id)
     assert all(key[3] == "page" for key in parameter_editor._ROW_CACHE)

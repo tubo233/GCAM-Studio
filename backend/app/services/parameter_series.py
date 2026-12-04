@@ -2,23 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 import re
 
 from . import parameter_editor
 
-_IDENTITY_KEYS = (
-    "region",
-    "supplysector",
-    "subsector",
-    "technology",
-    "input",
-    "policy",
-    "market",
-    "sector",
-    "resource",
-    "subresource",
-)
 _DIM_KEYS = (
     "region",
     "supplysector",
@@ -65,37 +52,20 @@ def _sort_key(year):
     return (1, str(year))
 
 
-def _group_key(row: dict) -> tuple:
-    identity = tuple(
-        (name, row.get(name)) for name in _IDENTITY_KEYS if row.get(name)
-    )
-    return (row["field"], row.get("_path"), identity, row.get("unit"))
-
-
 def clear_series_cache() -> None:
     parameter_editor.clear_row_cache("series")
 
 
 def _collect_series(path, row_id):
-    # Resolve the requested row (including any late market name), then scan
-    # only its field. The result grows with the matching group alone.
-    with closing(
-        parameter_editor.file_rows(path, include_path=True, row_ids={row_id})
-    ) as stream:
-        match = next(stream, None)
-    if match is None:
+    from . import parameter_index
+
+    collected = parameter_index.collection(path, row_id)
+    if collected is None:
         raise ValueError(_ROW_CHANGED)
-    target = match[2]
-    group = _group_key(target)
-    points = []
-    with closing(
-        parameter_editor.file_rows(path, {target["field"]}, include_path=True)
-    ) as stream:
-        for key, _, row in stream:
-            if _group_key(row) == group:
-                points.append((key, _year(row.get("year")), row["value"]))
-    points.sort(key=lambda point: _sort_key(point[1]))
-    return target, tuple(points)
+    target, points, _identity = collected
+    normalised = [(key, _year(year), value) for key, year, value in points]
+    normalised.sort(key=lambda point: _sort_key(point[1]))
+    return target, tuple(normalised)
 
 
 def series(pid: str, source: str, row_id: str) -> dict:
