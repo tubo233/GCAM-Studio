@@ -96,9 +96,9 @@ def test_the_other_ten_compressed_source_units_are_unchanged() -> None:
 
 
 def test_classification_table_matches_the_frontend_copy_when_present() -> None:
-    frontend = ROOT / "frontend" / "src" / "data" / "gcamdataZh.json"
+    frontend = ROOT / "frontend" / "src" / "catalog" / "gcamdataZh.json"
     if not frontend.is_file():
-        pytest.skip("frontend/src/data/gcamdataZh.json is not present in this worktree")
+        pytest.skip("frontend/src/catalog/gcamdataZh.json is not present in this worktree")
 
     raw = json.loads(frontend.read_text(encoding="utf-8"))
     expected = {model_modules.normalize_source_rel(key).casefold(): (value.get("m") or "")

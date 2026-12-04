@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from 'antd'
-import { configLabel } from '../../../data/configLabels'
+import { configLabel } from '../../../catalog/configLabels'
 import type { ConfigData, ConfigSetting, SettingsPatch } from './types'
 import './settings.css'
 

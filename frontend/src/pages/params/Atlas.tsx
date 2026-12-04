@@ -25,7 +25,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { apiGet } from '../../api'
 import { formatSeriesValue, type Series } from '../../components/SeriesChartPanel'
 import type { CatalogFile, FileInfo, XmlItem } from '../../types'
-import { loadGcamdataZh, normalizeTablePath, zhFor, type GcamdataZhEntry } from '../../data/gcamdataZh'
+import { loadGcamdataZh, normalizeTablePath, zhFor, type GcamdataZhEntry } from '../../catalog/gcamdataZh'
 import {
   ATLAS_MODULES,
   CATALOG_DIRECTORIES,
@@ -39,7 +39,7 @@ import {
   type AtlasIconName,
   type AtlasModule,
   type TechGroup,
-} from '../../data/modelAtlas'
+} from '../../catalog/modelAtlas'
 import { PROVINCES } from './sectors/regions'
 import './Atlas.css'
 

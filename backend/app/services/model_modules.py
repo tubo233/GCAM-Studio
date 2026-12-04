@@ -2,7 +2,7 @@
 
 The 12 module ids are the ones displayed by the 2.2 model-atlas page.  CSV
 source tables are classified by the frozen 920-key table imported from the
-frontend (``backend/app/data/gcamdataZh.json``); XML/configuration components
+frontend (``backend/app/catalog/gcamdataZh.json``); XML/configuration components
 are classified by a filename keyword table in this module.  Only files that
 are actually present and found in the table are counted; nothing is guessed
 from a directory name and ``gcam-usa``/``tests`` never belong to a module.
@@ -47,7 +47,7 @@ MODULE_LABELS: dict[str, str] = {
 # 12 Chinese-model modules.
 EXCLUDED_SOURCE_PREFIXES: tuple[str, ...] = ("gcam-usa", "tests")
 
-CLASSIFICATION_FILE = Path(__file__).resolve().parents[1] / "data" / "gcamdataZh.json"
+CLASSIFICATION_FILE = Path(__file__).resolve().parents[1] / "catalog" / "gcamdataZh.json"
 
 # Ordered filename keyword rules for XML inputs and scenario components.  The
 # first matching module wins; keep more specific modules before broader ones.

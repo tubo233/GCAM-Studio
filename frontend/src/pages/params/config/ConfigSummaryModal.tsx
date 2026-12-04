@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react'
 import { Modal } from 'antd'
-import { configLabel } from '../../../data/configLabels'
+import { configLabel } from '../../../catalog/configLabels'
 import type { CompRow, ConfigData } from './types'
 
 function escapeXml(text: string): string {

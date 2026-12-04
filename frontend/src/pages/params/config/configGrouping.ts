@@ -1,11 +1,11 @@
 /**
  * 2.5 的分组与路径小工具。
  *
- * 分组沿用 2.2 的 12 个模块（`data/modelAtlas.ts` 的关键词表），另加「求解器」「中国省级补充」「其他」。
+ * 分组沿用 2.2 的 12 个模块（`catalog/modelAtlas.ts` 的关键词表），另加「求解器」「中国省级补充」「其他」。
  * 组件没有 catalog 的 module 字段，所以只用关键词匹配：命中越长的关键词越优先，
  * 这样 `coal_vintage_CHINA.xml` 会归到电力（vintage）而不是资源（coal）。
  */
-import { ATLAS_MODULES } from '../../../data/modelAtlas'
+import { ATLAS_MODULES } from '../../../catalog/modelAtlas'
 
 export type ComponentGroup = { id: string; name: string }
 
