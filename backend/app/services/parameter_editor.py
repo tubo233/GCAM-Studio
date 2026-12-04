@@ -53,6 +53,10 @@ LABELS = {
     "share-of-sector-output": "部门产出占比",
 }
 EDIT_FORMAT_VERSION = "byte-edit-v1"
+# Full, ordered classification context, shared by row indexing and summaries.
+SECTOR_CONTEXT_KEYS = (
+    "supplysector", "subsector", "technology", "resource", "subresource", "sector",
+)
 
 
 def read_tree(path):
@@ -525,7 +529,7 @@ def source_for(pid, source, materialize=False):
 
 def search_rows(
     pid,
-    source,
+    source=None,
     query="",
     fields="",
     offset=0,
@@ -534,9 +538,8 @@ def search_rows(
     supplysector=None,
     subsector=None,
     technology=None,
+    node=None,
 ):
-    path = source_for(pid, source)
-    overrides = edits(pid).get(source, {})
     words = query.replace("四川", "SC").replace("重庆", "CQ").casefold().split()
     wanted = set(fields.split(",")) if fields else None
     filters = [
@@ -549,6 +552,11 @@ def search_rows(
         )
         if value not in (None, "")
     ]
+    if node is not None:
+        return _search_node_rows(pid, source, node, words, wanted, filters, offset, limit)
+
+    path = source_for(pid, source)
+    overrides = edits(pid).get(source, {})
     # With keywords, overlays can affect whether a row matches at all.
     # Scan that combination live rather than retaining overlay state in a cache.
     cache_key = None
@@ -588,6 +596,35 @@ def search_rows(
         "total": total,
         "source": source,
         "overrides": len(overrides),
+    }
+
+
+def _search_node_rows(pid, source, node, words, fields, filters, offset, limit):
+    from . import parameter_node_index, sector_tree
+
+    if node not in sector_tree.LEAF_IDS:
+        raise sector_tree.InvalidNode()
+    if source is None:
+        paths = {
+            key: path for key, path in sources(pid, materialize=False).items()
+            if path.is_file()
+        }
+    else:
+        paths = {source: source_for(pid, source)}
+    overrides = edits(pid)
+    found, total = parameter_node_index.query_page(
+        paths, node, words=words, fields=fields, filters=filters,
+        offset=offset, limit=limit, overrides=overrides, skip_invalid=source is None,
+    )
+    return {
+        "rows": [
+            dict(_display_row(key, row, overrides.get(name, {})), source=name)
+            for name, key, row in found
+        ],
+        "more": offset + len(found) < total,
+        "total": total,
+        "source": source,
+        "overrides": sum(len(overrides.get(name, {})) for name in paths),
     }
 
 

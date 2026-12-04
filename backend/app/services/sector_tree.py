@@ -670,14 +670,17 @@ TREE = (
 
 # Bump when any rule above changes; persisted per-file metrics are keyed by it.
 RULES_VERSION = "b4-sector-rules-v4"
-_CONTEXT_KEYS = (
-    "supplysector",
-    "subsector",
-    "technology",
-    "resource",
-    "subresource",
-    "sector",
+_CONTEXT_KEYS = parameter_editor.SECTOR_CONTEXT_KEYS
+LEAF_IDS = frozenset(
+    f"{group_id}/{leaf_id}"
+    for group_id, _, children in TREE
+    for leaf_id, _, _ in children
 )
+
+
+class InvalidNode(ValueError):
+    def __init__(self) -> None:
+        super().__init__("无效的部门树叶节点。")
 
 
 class _RuleRecord(dict):
@@ -710,14 +713,7 @@ def _build_metrics(records: tuple[dict, ...]) -> dict[str, dict]:
         rows = entry["rows"]
         if rows <= 0:
             continue
-        key = (
-            entry["supplysector"],
-            entry["subsector"],
-            entry["technology"],
-            entry["resource"],
-            entry["subresource"],
-            entry["sector"],
-        )
+        key = tuple(entry[name] for name in _CONTEXT_KEYS)
         for node_id in _leaf_matches(key):
             target = aggregated.get(node_id)
             if target is None:

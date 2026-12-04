@@ -17,6 +17,7 @@ from urllib.parse import quote, urlsplit
 from typing import Any
 
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from lxml import etree
 from pydantic import ValidationError
@@ -1667,7 +1668,7 @@ def api_input_change_detail(
 @app.get("/api/profiles/{pid}/parameter-rows")
 def api_parameter_rows(
     pid: str,
-    source: str,
+    source: str | None = None,
     query: str = "",
     fields: str = "",
     offset: int = Query(0, ge=0),
@@ -1676,7 +1677,15 @@ def api_parameter_rows(
     supplysector: str | None = None,
     subsector: str | None = None,
     technology: str | None = None,
+    node: str | None = None,
 ):
+    from .services import sector_tree
+
+    if source is None and node is None:
+        raise RequestValidationError([
+            {"type": "missing", "loc": ("query", "source"),
+             "msg": "Field required", "input": None}
+        ])
     _require_profile(pid)
     try:
         return _ok(
@@ -1691,8 +1700,11 @@ def api_parameter_rows(
                 supplysector=supplysector,
                 subsector=subsector,
                 technology=technology,
+                node=node,
             )
         )
+    except sector_tree.InvalidNode as exc:
+        raise CodedHTTPException(400, "invalid_node", str(exc)) from exc
     except etree.XMLSyntaxError as exc:
         raise ValueError(f"该文件需要在 XML 源码中编辑：{exc.msg}") from exc
 

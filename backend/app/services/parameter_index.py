@@ -227,6 +227,17 @@ def _read_meta(conn: sqlite3.Connection) -> dict[str, str]:
         return {}
 
 
+def _meta_matches(meta: dict[str, str], identity: tuple[Path, int, int]) -> bool:
+    path, size, stamp = identity
+    return (
+        meta.get("version") == INDEX_VERSION
+        and os.path.normcase(meta.get("source", "")) == os.path.normcase(str(path))
+        and meta.get("size") == str(size)
+        and meta.get("mtime_ns") == str(stamp)
+        and meta.get("complete") == "1"
+    )
+
+
 def _index_is_valid(path: Path, identity: tuple[Path, int, int]) -> bool:
     if not path.is_file():
         return False
@@ -241,15 +252,7 @@ def _index_is_valid(path: Path, identity: tuple[Path, int, int]) -> bool:
             }
     except (OSError, sqlite3.Error):
         return False
-    return (
-        {"rows"} <= tables
-        and meta.get("version") == INDEX_VERSION
-        and os.path.normcase(meta.get("source", ""))
-        == os.path.normcase(str(identity[0]))
-        and meta.get("size") == str(identity[1])
-        and meta.get("mtime_ns") == str(identity[2])
-        and meta.get("complete") == "1"
-    )
+    return "rows" in tables and _meta_matches(meta, identity)
 
 
 def _display_values(key: str, row: dict, overrides: dict | None) -> dict:
