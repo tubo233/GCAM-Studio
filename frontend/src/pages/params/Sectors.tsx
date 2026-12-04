@@ -46,6 +46,14 @@ function firstLeafId(nodes: SectorNode[]): string {
   return ''
 }
 
+/** 按节点读参数时后端只认叶节点（分组 ID 返回 400 invalid_node）：落在分组上时取它下面的第一个叶节点 */
+function leafUnder(nodes: SectorNode[], id: string): string {
+  const path = findNodePath(nodes, id)
+  const hit = path ? path[path.length - 1] : null
+  const children = hit?.children || []
+  return children.length ? firstLeafId(children) || id : id
+}
+
 /** URL 的 `cat`：短键（cost/eff/shr/life/elas）与完整键都认，未知值不预选 */
 const CAT_ALIASES: Record<string, string> = {
   cost: 'cost',
@@ -163,7 +171,7 @@ export default function Sectors({ pid }: { pid: string }) {
       const hint = fromUrl.current?.node || ''
       if (hint) {
         const hit = findNodeIdByHint(nodes, hint)
-        if (hit) return hit
+        if (hit) return leafUnder(nodes, hit)
       }
       return firstLeafId(nodes)
     })
@@ -238,6 +246,15 @@ export default function Sectors({ pid }: { pid: string }) {
   // 部门树可用时只按节点 id 筛行：后端用 /sectors 计数的同一套归类，行和 total 都与节点一致，
   // 前端不再按供给部门 / 子部门二次过滤（多值节点以前只能拿每个文件的前几行再筛，常常整页为空）
   const nodeId = treeState === 'ready' && node ? node.id : ''
+  // 按节点读时：没选文件就一次跨全部来源分页（每行带 source），选了文件只读这一个；
+  // 读不到部门树时照旧按来源文件逐个读（空字符串表示不传 source）
+  const plan = useMemo(
+    () => (nodeId ? [fileFilter && sourceList.includes(fileFilter) ? fileFilter : ''] : activeSources),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [nodeId, fileFilter, sourcesKey],
+  )
+  const planKey = plan.join('|')
+  const perPage = Math.max(1, Math.floor(PAGE_SIZE / Math.max(1, plan.length)))
 
   useEffect(() => {
     if (!pid || !activeSources.length) {
@@ -250,26 +267,25 @@ export default function Sectors({ pid }: { pid: string }) {
     let live = true
     setLoading(true)
     setError('')
-    const per = Math.max(1, Math.floor(PAGE_SIZE / activeSources.length))
     const query = [year, search.trim()].filter(Boolean).join(' ')
     const exact: Record<string, string> = {}
     if (region) exact.region = region
     if (nodeId) exact.node = nodeId
 
     Promise.all(
-      activeSources.map(async (source) => {
+      plan.map(async (source) => {
         try {
           const res = await apiGet<any>(`/api/profiles/${pid}/parameter-rows`, {
-            source,
+            ...(source ? { source } : {}),
             query,
             fields: fieldParam,
-            offset: page * per,
-            limit: per,
+            offset: page * perPage,
+            limit: perPage,
             ...exact,
           })
           const list: ParamRow[] = (Array.isArray(res?.rows) ? res.rows : []).map((row: ParamRow) => ({
             ...row,
-            __source: source,
+            __source: String((row as any).source || source),
           }))
           return {
             list,
@@ -277,8 +293,12 @@ export default function Sectors({ pid }: { pid: string }) {
             total: typeof res?.total === 'number' ? res.total : null,
             err: '',
           }
-        } catch (e) {
-          return { list: [] as ParamRow[], more: false, total: null, err: failure(e) }
+        } catch (e: any) {
+          const err =
+            e?.response?.data?.code === 'invalid_node'
+              ? '这个部门节点在当前部门树里找不到了，请刷新页面重新读取部门树。'
+              : failure(e)
+          return { list: [] as ParamRow[], more: false, total: null, err }
         }
       }),
     )
@@ -320,7 +340,7 @@ export default function Sectors({ pid }: { pid: string }) {
       live = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pid, sourcesKey, fieldParam, nodeId, region, year, search, page, version])
+  }, [pid, planKey, fieldParam, nodeId, region, year, search, page, version])
 
   useEffect(() => {
     if (!loading) {
@@ -399,7 +419,6 @@ export default function Sectors({ pid }: { pid: string }) {
   const chartSource = String(chartRow?.__source || activeSources[0] || '')
 
   const changedCount = rows.filter(isChanged).length
-  const perPage = Math.max(1, Math.floor(PAGE_SIZE / Math.max(1, activeSources.length)))
   // 行范围按画板写成「第 a–b 行 · 共 N 行」：总数未知时退回原有提示，总数是 0 时什么都不显示
   const rangeText = rows.length
     ? [
@@ -460,7 +479,12 @@ export default function Sectors({ pid }: { pid: string }) {
         nodes={nodes}
         state={treeState}
         selectedId={selectedId}
-        onSelect={setSelectedId}
+        onSelect={(id) => {
+          // 分组行只负责展开收起（SectorTree 里已切换），参数表留在原来的叶节点上
+          const hit = findNodePath(nodes, id)
+          if ((hit?.[hit.length - 1]?.children || []).length) return
+          setSelectedId(id)
+        }}
         query={treeQuery}
         onQueryChange={setTreeQuery}
       />
