@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.app import api, config, db
-from backend.app.services import profiles, sector_tree
+from backend.app.services import profiles, sector_summary, sector_tree
 
 SAMPLE = """<?xml version="1.0" encoding="UTF-8"?>
 <scenario><world><region name="SC">
@@ -279,6 +279,85 @@ def test_file_cache_is_reused_and_invalidated_by_size_and_mtime(model):
     os.utime(path, ns=(previous + 2_000_000, previous + 2_000_000))
     assert _leaf(_tree(model), "electricity/gas")["technologies"] == 2
     assert sector_tree._file_metrics.cache_info().misses > misses_before
+
+
+@pytest.mark.parametrize("variant", ["mixed-case-namespace", "utf16", "late-structure"])
+def test_solver_path_is_reclassified_from_content_after_stat_change(
+    model, monkeypatch, variant
+):
+    key = "input/solution/cal_broyden_config.xml"
+    path = config.PATHS.root / key
+    sector_tree._file_metrics.cache_clear()
+    sector_tree._scan.cache_clear()
+    sector_summary.clear_caches()
+    scanned = []
+    scan_source = sector_summary._scan_source
+
+    def track_scan(source):
+        scanned.append(source)
+        return scan_source(source)
+
+    monkeypatch.setattr(sector_summary, "_scan_source", track_scan)
+    custom_xml = (
+        '<custom:CustomSupplySector name="electricity">'
+        '<custom:SubSector name="oil">'
+        '<technology name="oil_tech"><efficiency>0.4</efficiency></technology>'
+        '</custom:SubSector></custom:CustomSupplySector>'
+    )
+    # For a large file, put the first structural tag past the probe limit.
+    padding = " " * 70000 if variant == "late-structure" else ""
+    custom_data = (
+        f'<scenario xmlns:custom="urn:b4">{padding}{custom_xml}</scenario>'
+    ).encode("utf-16" if variant == "utf16" else "ascii")
+    if variant != "late-structure":
+        path.write_bytes(path.read_bytes().ljust(len(custom_data)))
+
+    assert _leaf(_tree(model), "electricity/oil")["sources"] == []
+    assert {source.name for source in scanned} == {"sample.xml", "industry.xml"}
+    assert len(scanned) == 2
+
+    # The empty result also survives a cold process cache.
+    builds = sector_summary.stats()["builds"]
+    sector_tree._file_metrics.cache_clear()
+    sector_tree._scan.cache_clear()
+    sector_summary.clear_caches()
+    assert _leaf(_tree(model), "electricity/oil")["sources"] == []
+    assert len(scanned) == 2
+    assert sector_summary.stats()["builds"] == builds
+
+    previous = path.stat()
+    path.write_bytes(custom_data)
+    if variant == "late-structure":
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        assert path.stat().st_mtime_ns == previous.st_mtime_ns
+        assert path.stat().st_size != previous.st_size
+    else:
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000))
+        assert path.stat().st_size == previous.st_size
+        assert path.stat().st_mtime_ns != previous.st_mtime_ns
+
+    oil = _leaf(_tree(model), "electricity/oil")
+    assert oil["sources"] == [key]
+    assert oil["fields"] == ["efficiency"]
+    assert oil["rows"] == 1
+    assert scanned[2:] == [path.resolve()]
+
+
+def test_stale_snapshot_cannot_publish_metrics_for_a_new_version(model):
+    assert _leaf(_tree(model), "electricity/oil")["sources"] == []
+    path = (config.PATHS.baseline_xml / "sample.xml").resolve()
+    previous = path.stat()
+    # Leave the old contexts in memory after evicting the per-leaf metrics.
+    sector_tree._file_metrics.cache_clear()
+    path.write_text(SAMPLE.replace('name="gas"', 'name="oil"'), encoding="utf-8")
+    os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000))
+
+    with pytest.raises(OSError):
+        sector_tree._file_metrics(str(path), previous.st_size, previous.st_mtime_ns)
+
+    oil = _leaf(_tree(model), "electricity/oil")
+    assert oil["sources"] == ["input/gcamdata/xml/sample.xml"]
+    assert oil["rows"] == 1
 
 
 def test_sectors_route_is_readable_from_lan(model):

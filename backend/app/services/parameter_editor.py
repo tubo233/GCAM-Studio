@@ -125,26 +125,14 @@ def _row_context(node, landmark, parent, ordinal, inherited, include_path=False)
     name = node.get("name")
     if name:
         local = _local_name(tag)
-        if local == "region":
+        lowered = local.casefold()
+        if lowered == "region":
             context["region"] = name
-        if "sector" in local:
-            context["sector"] = name
-            # GCAM's pass-through-sector is a supply sector type; keep the
-            # original sector name so rows, series and the tree agree.
-            if "supplysector" in local or local.endswith("pass-through-sector"):
-                context["supplysector"] = name
-            elif "subsector" in local:
-                context["subsector"] = name
-        if "technology" in local:
-            context["technology"] = name
-        if "resource" in local:
-            if "subresource" in local:
-                context["subresource"] = name
-            else:
-                context["resource"] = name
-        if "policy" in local:
+        for field in _structural_context_keys(tag):
+            context[field] = name
+        if "policy" in lowered:
             context["policy"] = name
-        if local.startswith("input-") or local.endswith("-input"):
+        if lowered.startswith("input-") or lowered.endswith("-input"):
             context["input"] = name
     if node.get("year"):
         context["year"] = node.get("year")
@@ -162,8 +150,29 @@ def _local_name(tag):
     return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else tag
 
 
+@lru_cache(maxsize=4096)
+def _structural_context_keys(tag: str) -> tuple[str, ...]:
+    """Structural dimensions shared by parameter rows and sector summaries."""
+    lowered = _local_name(tag).casefold()
+    keys = []
+    if "sector" in lowered:
+        keys.append("sector")
+        if "supplysector" in lowered or lowered.endswith("pass-through-sector"):
+            keys.append("supplysector")
+        elif "subsector" in lowered:
+            keys.append("subsector")
+    if "technology" in lowered:
+        keys.append("technology")
+    # GCAM's renewable subresource tag spells out the sub- prefix.
+    if "subresource" in lowered or lowered == "sub-renewable-resource":
+        keys.append("subresource")
+    elif "resource" in lowered:
+        keys.append("resource")
+    return tuple(keys)
+
+
 def _is_input_container(tag):
-    local = _local_name(tag)
+    local = _local_name(tag).casefold()
     return local == "input" or local.endswith("-input")
 
 
@@ -557,34 +566,26 @@ def search_rows(
         path = cache_key[0]
     page = _cached_rows(cache_key) if cache_key is not None else None
     if page is None:
-        found = []
-        skipped = 0
-        more = False
-        with closing(file_rows(path, wanted)) as stream:
-            for key, _, row in stream:
-                if any(row.get(name) != value for name, value in filters):
-                    continue
-                if words:
-                    displayed = _display_row(key, row, overrides)
-                    context = " ".join(
-                        str(v) for v in [source, *displayed.values()] if v is not None
-                    ).casefold()
-                    if not all(word in context for word in words):
-                        continue
-                if skipped < offset:
-                    skipped += 1
-                    continue
-                if len(found) == limit:
-                    more = True
-                    break
-                found.append((key, row))
-        page = tuple(found), more
+        from . import parameter_index
+
+        found, total, more = parameter_index.query_page(
+            path,
+            source_key=source,
+            words=words,
+            fields=wanted,
+            filters=filters,
+            offset=offset,
+            limit=limit,
+            overrides=overrides,
+        )
+        page = (tuple(found), more, total)
         if cache_key is not None and _version_matches(cache_key[:3]):
             _cache_rows(cache_key, page, len(found))
-    found, more = page
+    found, more, total = page
     return {
         "rows": [_display_row(key, row, overrides) for key, row in found],
         "more": more,
+        "total": total,
         "source": source,
         "overrides": len(overrides),
     }

@@ -4,30 +4,30 @@ from __future__ import annotations
 
 from functools import lru_cache
 import re
+import threading
 from pathlib import Path
 
 from lxml import etree
 
-from . import parameter_editor
+from . import parameter_editor, sector_summary
 
-_FIELD_SET = set(parameter_editor.PARAMETER_FIELDS)
-_SCAN_TAGS = (
-    "supplysector",
-    "pass-through-sector",
-    "subsector",
-    "stub-technology",
-    "technology",
-    "resource",
-    "subresource",
-    *parameter_editor.PARAMETER_FIELDS,
+_CAMEL_BOUNDARY = re.compile(
+    r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
 )
+_PART_SPLIT = re.compile(r"[\s_\-/.,;:()\[\]{}]+")
 
 
+@lru_cache(maxsize=32768)
 def _norm(value: str) -> str:
-    return re.sub(r"[\s_\-/]+", " ", str(value).casefold()).strip()
+    text = _CAMEL_BOUNDARY.sub(" ", str(value))
+    return " ".join(
+        part for part in _PART_SPLIT.split(text.casefold()) if part
+    )
 
 
 def _names(record: dict) -> list[str]:
+    if isinstance(record, _RuleRecord):
+        return record.names
     return [
         _norm(record[key])
         for key in (
@@ -43,10 +43,14 @@ def _names(record: dict) -> list[str]:
 
 
 def _tokens(record: dict) -> set[str]:
+    if isinstance(record, _RuleRecord):
+        return record.tokens
     return {token for name in _names(record) for token in name.split() if token}
 
 
 def _top(record: dict) -> list[str]:
+    if isinstance(record, _RuleRecord):
+        return record.top
     return [
         _norm(record[key])
         for key in ("supplysector", "sector")
@@ -54,24 +58,41 @@ def _top(record: dict) -> list[str]:
     ]
 
 
-def _has_part(record: dict, *parts: str) -> bool:
-    return any(part in name for name in _names(record) for part in parts)
+def _top_tokens(record: dict) -> set[str]:
+    if isinstance(record, _RuleRecord):
+        return record.top_tokens
+    return {token for name in _top(record) for token in name.split() if token}
+
+
+def _has_phrase(record: dict, *phrases: str) -> bool:
+    return any(
+        f" {phrase} " in f" {name} "
+        for name in _names(record)
+        for phrase in phrases
+    )
 
 
 def _has_token(record: dict, *words: str) -> bool:
-    return any(word in _tokens(record) for word in words)
-
-
-def _top_part(record: dict, *parts: str) -> bool:
-    return any(part in name for name in _top(record) for part in parts)
+    return not _tokens(record).isdisjoint(words)
 
 
 def _top_token(record: dict, *words: str) -> bool:
+    return not _top_tokens(record).isdisjoint(words)
+
+
+def _has_prefix(record: dict, *prefixes: str) -> bool:
     return any(
-        word in token
-        for name in _top(record)
-        for token in name.split()
-        for word in words
+        token.startswith(prefix)
+        for token in _tokens(record)
+        for prefix in prefixes
+    )
+
+
+def _top_has_prefix(record: dict, *prefixes: str) -> bool:
+    return any(
+        token.startswith(prefix)
+        for token in _top_tokens(record)
+        for prefix in prefixes
     )
 
 
@@ -86,19 +107,25 @@ _GENERATION_SECTORS = {
     "base load generation",
     "intermediate load generation",
     "peak load generation",
+    "intermediate generation",
+    "subpeak generation",
+    "peak generation",
     "base load",
     "intermediate load",
     "peak load",
 }
 
 
+@lru_cache(maxsize=32768)
 def _is_generation_sector(name: str) -> bool:
-    return (
-        name in _GENERATION_SECTORS
-        or "electric" in name
-        or "elec" in name
-        or name.endswith("load generation")
-    )
+    if name in _GENERATION_SECTORS or name.endswith("load generation"):
+        return True
+    tokens = set(name.split())
+    if tokens & {"electric", "electricity"}:
+        return True
+    # water_td_elec_* is water transmission for electricity, not a generation
+    # or grid sector; the "elec" token alone must not pull basins into 电力.
+    return "elec" in tokens and not tokens & {"water", "td"}
 
 
 def _is_electricity(record: dict) -> bool:
@@ -106,19 +133,29 @@ def _is_electricity(record: dict) -> bool:
 
 
 def _is_transport(record: dict) -> bool:
-    return _top_part(record, "trn", "transport")
+    return _top_token(record, "trn", "transport", "transportation")
 
 
 def _is_passenger(record: dict) -> bool:
-    return _is_transport(record) and _has_part(record, "pass")
+    return _is_transport(record) and _has_token(
+        record, "pass", "passenger", "passengers"
+    )
 
 
 def _is_freight(record: dict) -> bool:
-    return _is_transport(record) and _has_part(record, "freight", "goods")
+    return _is_transport(record) and _has_token(record, "freight", "goods")
 
 
 def _is_building(record: dict) -> bool:
-    return _top_part(record, "resid", "comm", "building")
+    return _top_token(
+        record,
+        "resid",
+        "residential",
+        "comm",
+        "commercial",
+        "building",
+        "buildings",
+    )
 
 
 def _has_context(record: dict) -> bool:
@@ -129,57 +166,104 @@ def _has_context(record: dict) -> bool:
 
 
 def _is_resource(record: dict) -> bool:
-    return bool(record.get("resource") or record.get("subresource")) or _top_part(
-        record, "resource"
+    return bool(record.get("resource") or record.get("subresource")) or _top_token(
+        record, "resource", "resources"
     )
 
 
 def _is_csp(record: dict) -> bool:
     return (
         _has_token(record, "csp", "trough", "tower")
-        or _has_part(record, "concentrat")
+        or _has_prefix(record, "concentrat")
         or (_has_token(record, "solar") and _has_token(record, "thermal"))
     )
 
 
-_INDUSTRY_WORDS = (
+_INDUSTRY_TOKENS = (
     "iron",
     "steel",
+    "steels",
     "cement",
+    "cements",
     "chemical",
+    "chemicals",
     "petrochemical",
-    "alumin",
+    "petrochemicals",
+    "aluminum",
+    "aluminium",
+    "alumina",
     "paper",
+    "papers",
     "pulp",
+    "woodpulp",
     "food",
+    "foods",
     "beverage",
+    "beverages",
     "tobacco",
     "fertilizer",
+    "fertilizers",
+    "fertiliser",
+    "fertilisers",
     "ammonia",
     "nonroad",
-    "non road",
-    "off road",
     "offroad",
 )
+_INDUSTRY_PHRASES = ("non road", "off road")
 
 
-def _is_industry(record: dict) -> bool:
-    return _top_part(record, "industr", "manufactur") or (
-        _has_context(record) and _has_part(record, *_INDUSTRY_WORDS)
+def _has_industry_word(record: dict) -> bool:
+    return _has_token(record, *_INDUSTRY_TOKENS) or _has_phrase(
+        record, *_INDUSTRY_PHRASES
     )
 
 
-def _industry_rule(*parts: str):
+def _is_trade(record: dict) -> bool:
+    """Trade sectors are neither industry, hydrogen nor a basin resource."""
+    return _top_token(
+        record, "trade", "traded", "import", "imports", "export", "exports"
+    ) and not _top_has_prefix(record, "industr", "manufactur")
+
+
+def _is_industry(record: dict) -> bool:
+    if _is_trade(record):
+        return False
+    return _top_has_prefix(record, "industr", "manufactur") or (
+        _has_context(record) and _has_industry_word(record)
+    )
+
+
+def _industry_rule(*words: str):
     def match(record: dict) -> bool:
-        return _is_industry(record) and _has_part(record, *parts)
+        return _is_industry(record) and _has_token(record, *words)
 
     return match
+
+
+# GCAM China's Off_road file adds a "mobile" subsector to the agricultural,
+# mining and construction energy-use sectors.  That subsector appears nowhere
+# else in the model XML, so it is the structural signal for non-road machinery.
+_NONROAD_TOPS = ("agricultural", "mining", "construction")
+
+
+def _nonroad_rule(record: dict) -> bool:
+    if _is_industry(record) and (
+        _has_token(record, "nonroad", "offroad")
+        or _has_phrase(record, *_INDUSTRY_PHRASES)
+    ):
+        return True
+    return (
+        _has_context(record)
+        and _has_token(record, "mobile")
+        and _top_token(record, *_NONROAD_TOPS)
+        and not _is_transport(record)
+    )
 
 
 def _other_industry(record: dict) -> bool:
     return (
         _is_industry(record)
-        and not _has_part(record, *_INDUSTRY_WORDS)
+        and not _has_industry_word(record)
         and bool(record.get("sector") or record.get("subsector") or record.get("technology"))
     )
 
@@ -197,15 +281,32 @@ TREE = (
                 and _has_token(r, "gas", "ngcc")
                 and not _has_token(r, "coal", "oil"),
             ),
-            ("oil", "油电", lambda r: _is_electricity(r) and _has_token(r, "oil")),
+            (
+                "oil",
+                "油电",
+                lambda r: _is_electricity(r)
+                and (
+                    _has_token(r, "oil")
+                    # GCAM China models oil-fired generation as the
+                    # "refined liquids" subsector of the load-segment sectors.
+                    or _has_phrase(r, "refined liquids", "refined liquid")
+                ),
+            ),
             ("nuclear", "核电", lambda r: _is_electricity(r) and _has_token(r, "nuclear")),
-            ("hydro", "水电", lambda r: _is_electricity(r) and _has_token(r, "hydro")),
+            (
+                "hydro",
+                "水电",
+                lambda r: _is_electricity(r)
+                and _has_token(r, "hydro", "hydroelectric", "hydroelectricity"),
+            ),
             ("wind", "风电", lambda r: _is_electricity(r) and _has_token(r, "wind")),
             (
                 "solar_pv",
                 "光伏",
                 lambda r: _is_electricity(r)
-                and _has_token(r, "solar", "pv", "photovoltaic")
+                and _has_token(
+                    r, "solar", "pv", "photovoltaic", "photovoltaics"
+                )
                 and not _is_csp(r),
             ),
             ("solar_csp", "光热", lambda r: _is_electricity(r) and _is_csp(r)),
@@ -228,9 +329,11 @@ TREE = (
                     r,
                     "storage",
                     "battery",
+                    "batteries",
                     "transmission",
                     "distribution",
                     "grid",
+                    "grids",
                     "td",
                 ),
             ),
@@ -240,25 +343,51 @@ TREE = (
         "buildings",
         "建筑",
         (
-            ("residential", "住宅", lambda r: _is_building(r) and _has_part(r, "resid", "household", "dwelling")),
-            ("commercial", "商业", lambda r: _is_building(r) and _has_part(r, "comm")),
-            ("heating", "采暖", lambda r: _is_building(r) and _has_part(r, "heat")),
-            ("cooling", "制冷", lambda r: _is_building(r) and _has_part(r, "cool")),
+            (
+                "residential",
+                "住宅",
+                lambda r: _is_building(r)
+                and _has_token(
+                    r, "resid", "residential", "household", "households", "dwelling", "dwellings"
+                ),
+            ),
+            (
+                "commercial",
+                "商业",
+                lambda r: _is_building(r) and _has_token(r, "comm", "commercial"),
+            ),
+            (
+                "heating",
+                "采暖",
+                lambda r: _is_building(r) and _has_token(r, "heat", "heating"),
+            ),
+            (
+                "cooling",
+                "制冷",
+                lambda r: _is_building(r) and _has_token(r, "cool", "cooling"),
+            ),
             (
                 "hot_water_cooking",
                 "热水炊事",
                 lambda r: _is_building(r)
                 and (
-                    _has_part(r, "hot water", "hotwater", "water heating")
-                    or _has_token(r, "cooking", "cook")
+                    _has_phrase(r, "hot water", "water heating")
+                    or _has_token(r, "hotwater", "cooking", "cook")
                 ),
             ),
-            ("lighting", "照明", lambda r: _is_building(r) and _has_part(r, "light")),
+            (
+                "lighting",
+                "照明",
+                lambda r: _is_building(r) and _has_token(r, "light", "lighting"),
+            ),
             (
                 "appliances",
                 "电器",
                 lambda r: _is_building(r)
-                and _has_part(r, "appliance", "plug load", "electric equipment"),
+                and (
+                    _has_token(r, "appliance", "appliances")
+                    or _has_phrase(r, "plug load", "electric equipment")
+                ),
             ),
         ),
     ),
@@ -272,34 +401,42 @@ TREE = (
                 "passenger_light_duty",
                 "轻型车",
                 lambda r: _is_passenger(r)
-                and _has_part(r, "ldv", "light duty", "lightduty", "car"),
+                and (
+                    _has_token(r, "ldv", "lightduty", "car", "cars")
+                    or _has_phrase(r, "light duty")
+                ),
             ),
-            ("passenger_bus", "大巴", lambda r: _is_passenger(r) and _has_token(r, "bus")),
-            ("passenger_rail", "铁路", lambda r: _is_passenger(r) and _has_token(r, "rail")),
+            ("passenger_bus", "大巴", lambda r: _is_passenger(r) and _has_token(r, "bus", "buses")),
+            ("passenger_rail", "铁路", lambda r: _is_passenger(r) and _has_token(r, "rail", "railway", "railways")),
             (
                 "passenger_air",
                 "航空",
-                lambda r: _is_passenger(r) and _has_part(r, "air", "aviation"),
+                lambda r: _is_passenger(r) and _has_token(r, "air", "aviation"),
             ),
             (
                 "passenger_three_wheel",
                 "三轮",
                 lambda r: _is_passenger(r)
-                and _has_part(r, "three wheel", "threewheel", "3 wheel")
-                or _is_passenger(r) and _has_token(r, "3w"),
+                and (
+                    _has_phrase(r, "three wheel", "3 wheel", "threewheel")
+                    or _has_token(r, "3w")
+                ),
             ),
             (
                 "freight_truck",
                 "卡车",
                 lambda r: _is_freight(r)
-                and _has_part(r, "truck", "heavy duty", "road freight"),
+                and (
+                    _has_token(r, "truck", "trucks")
+                    or _has_phrase(r, "heavy duty", "road freight")
+                ),
             ),
-            ("freight_rail", "铁路", lambda r: _is_freight(r) and _has_token(r, "rail")),
+            ("freight_rail", "铁路", lambda r: _is_freight(r) and _has_token(r, "rail", "railway", "railways")),
             (
                 "freight_ship",
                 "船舶",
                 lambda r: _is_freight(r)
-                and _has_part(r, "ship", "navigation"),
+                and _has_token(r, "ship", "ships", "shipping", "navigation"),
             ),
         ),
     ),
@@ -307,23 +444,43 @@ TREE = (
         "industry",
         "工业",
         (
-            ("iron_steel", "钢铁", _industry_rule("iron", "steel")),
-            ("cement", "水泥", _industry_rule("cement")),
-            ("chemicals", "化工", _industry_rule("chemical", "petrochemical")),
-            ("aluminum", "铝", _industry_rule("alumin")),
-            ("paper", "造纸", _industry_rule("paper", "pulp")),
-            ("food_processing", "食品加工", _industry_rule("food", "beverage", "tobacco")),
-            ("fertilizer", "化肥", _industry_rule("fertilizer", "ammonia")),
+            ("iron_steel", "钢铁", _industry_rule("iron", "steel", "steels")),
+            ("cement", "水泥", _industry_rule("cement", "cements")),
+            (
+                "chemicals",
+                "化工",
+                _industry_rule(
+                    "chemical", "chemicals", "petrochemical", "petrochemicals"
+                ),
+            ),
+            (
+                "aluminum",
+                "铝",
+                _industry_rule("aluminum", "aluminium", "alumina"),
+            ),
+            ("paper", "造纸", _industry_rule("paper", "papers", "pulp", "woodpulp")),
+            (
+                "food_processing",
+                "食品加工",
+                _industry_rule("food", "foods", "beverage", "beverages", "tobacco"),
+            ),
+            (
+                "fertilizer",
+                "化肥",
+                _industry_rule(
+                    "fertilizer",
+                    "fertilizers",
+                    "fertiliser",
+                    "fertilisers",
+                    "ammonia",
+                ),
+            ),
             (
                 "other_industry",
                 "其他工业",
                 _other_industry,
             ),
-            (
-                "nonroad",
-                "非道路",
-                _industry_rule("nonroad", "non road", "off road", "offroad"),
-            ),
+            ("nonroad", "非道路", _nonroad_rule),
         ),
     ),
     (
@@ -334,7 +491,8 @@ TREE = (
                 "hydrogen",
                 "氢能",
                 lambda r: _has_context(r)
-                and (_has_part(r, "hydrogen") or _has_token(r, "h2")),
+                and not _is_trade(r)
+                and _has_token(r, "hydrogen", "h2"),
             ),
         ),
     ),
@@ -345,7 +503,8 @@ TREE = (
             (
                 "refining",
                 "液体燃料与炼油",
-                lambda r: _top_part(r, "refin", "liquid", "biofuel"),
+                lambda r: _top_has_prefix(r, "refin")
+                or _top_token(r, "liquid", "liquids", "biofuel", "biofuels"),
             ),
         ),
     ),
@@ -384,9 +543,16 @@ TREE = (
                 "solar",
                 "光",
                 lambda r: _is_resource(r)
-                and _has_token(r, "solar", "pv", "photovoltaic"),
+                and _has_token(
+                    r, "solar", "pv", "photovoltaic", "photovoltaics"
+                ),
             ),
-            ("hydro", "水", lambda r: _is_resource(r) and _has_token(r, "hydro")),
+            (
+                "hydro",
+                "水",
+                lambda r: _is_resource(r)
+                and _has_token(r, "hydro", "hydroelectric", "hydroelectricity"),
+            ),
             (
                 "biomass",
                 "生物质",
@@ -403,13 +569,11 @@ TREE = (
                 "ccs",
                 "碳捕集与封存",
                 lambda r: _has_context(r)
-                and _has_part(
-                    r,
-                    "ccs",
-                    "carbon capture",
-                    "carbon storage",
-                    "co2 storage",
-                    "sequestration",
+                and (
+                    _has_token(r, "ccs", "sequestration")
+                    or _has_phrase(
+                        r, "carbon capture", "carbon storage", "co2 storage"
+                    )
                 ),
             ),
         ),
@@ -423,10 +587,39 @@ TREE = (
                 "农业与土地",
                 lambda r: _has_context(r)
                 and (
-                    _has_part(
-                        r, "agricultur", "aglu", "forest", "crop", "pasture", "livestock"
+                    _has_prefix(r, "agricultur")
+                    or _has_token(
+                        r,
+                        "aglu",
+                        "forest",
+                        "forests",
+                        "crop",
+                        "crops",
+                        "fibercrop",
+                        "misccrop",
+                        "oilcrop",
+                        "sugarcrop",
+                        "wheat",
+                        "corn",
+                        "rice",
+                        "soybean",
+                        "tuber",
+                        "fodder",
+                        "foddergrass",
+                        "fodderherb",
+                        "residue",
+                        "residues",
+                        "pasture",
+                        "pastures",
+                        "livestock",
+                        "beef",
+                        "dairy",
+                        "pork",
+                        "poultry",
+                        "sheep",
+                        "goat",
                     )
-                    or _has_token(r, "land")
+                    or _has_token(r, "land", "lands")
                 ),
             ),
         ),
@@ -439,7 +632,8 @@ TREE = (
                 "water",
                 "水资源",
                 lambda r: _has_context(r)
-                and _has_part(r, "water")
+                and not _is_trade(r)
+                and _has_token(r, "water", "waters")
                 and not _is_electricity(r),
             ),
         ),
@@ -453,18 +647,20 @@ TREE = (
                 "非 CO2 排放",
                 lambda r: _has_context(r)
                 and (
-                    _has_part(
+                    _has_token(
                         r,
                         "emission",
+                        "emissions",
                         "nonco2",
-                        "non co2",
                         "methane",
                         "nitrous",
                         "fluorinated",
                         "so2",
                         "nox",
+                        "ch4",
+                        "n2o",
                     )
-                    or _has_token(r, "ch4", "n2o")
+                    or _has_phrase(r, "non co2")
                 ),
             ),
         ),
@@ -472,165 +668,142 @@ TREE = (
 )
 
 
-def _context_field(tag: str) -> str:
-    local = tag.rsplit("}", 1)[-1]
-    if "supplysector" in local or local.endswith("pass-through-sector"):
-        return "supplysector"
-    if "subsector" in local:
-        return "subsector"
-    if "technology" in local:
-        return "technology"
-    if "resource" in local:
-        return "subresource" if "subresource" in local else "resource"
-    if "sector" in local:
-        return "sector"
-    return ""
+# Bump when any rule above changes; persisted per-file metrics are keyed by it.
+RULES_VERSION = "b4-sector-rules-v4"
+_CONTEXT_KEYS = (
+    "supplysector",
+    "subsector",
+    "technology",
+    "resource",
+    "subresource",
+    "sector",
+)
 
 
-@lru_cache(maxsize=8192)
-def _may_contain_sector(path_text: str, size: int, stamp: int) -> bool:
-    import mmap
+class _RuleRecord(dict):
+    """Reuse normalized names across every rule for this context."""
 
-    if not size:
-        return False
-    with (
-        Path(path_text).open("rb") as stream,
-        mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data,
-    ):
-        return any(data.find(b"<" + tag.encode()) >= 0 for tag in _SCAN_TAGS)
+    def __init__(self, values: tuple) -> None:
+        super().__init__(zip(_CONTEXT_KEYS, values))
+        self.names = [_norm(name) for name in values if name]
+        self.top = [_norm(name) for name in (values[0], values[-1]) if name]
+        self.tokens = {token for name in self.names for token in name.split()}
+        self.top_tokens = {token for name in self.top for token in name.split()}
 
 
-@lru_cache(maxsize=1024)
-def _scan(path_text: str, size: int, stamp: int) -> tuple[dict, ...]:
-    records: dict[tuple, dict] = {}
-    context: dict[str, str] = {}
-    undo: list = []
-
-    def record() -> dict:
-        key = tuple(
-            context.get(name)
-            for name in (
-                "supplysector",
-                "subsector",
-                "technology",
-                "resource",
-                "subresource",
-                "sector",
-            )
-        )
-        entry = records.get(key)
-        if entry is None:
-            entry = {"fields": set(), "rows": 0}
-            records[key] = entry
-        return entry
-
-    parser = etree.iterparse(
-        path_text,
-        events=("start", "end"),
-        no_network=True,
-        resolve_entities=False,
-        huge_tree=True,
-    )
-    for event, element in parser:
-        tag = element.tag
-        if not isinstance(tag, str):
-            continue
-        if event == "start":
-            undo.append(None)
-            name = element.get("name")
-            if name:
-                field_name = _context_field(tag)
-                if field_name:
-                    undo.append((field_name, context.get(field_name)))
-                    context[field_name] = name
-                    record()
-            continue
-        value = (element.text or "").strip()
-        has_element_child = any(
-            isinstance(child.tag, str) for child in element
-        )
-        if value and not has_element_child:
-            entry = record()
-            entry["rows"] += 1
-            if tag in _FIELD_SET:
-                entry["fields"].add(tag)
-        while undo and undo[-1] is not None:
-            field_name, old = undo.pop()
-            if old is None:
-                context.pop(field_name, None)
-            else:
-                context[field_name] = old
-        if undo:
-            undo.pop()
-        element.clear()
-        parent = element.getparent()
-        if parent is not None:
-            while element.getprevious() is not None:
-                del parent[0]
-
+@lru_cache(maxsize=262144)
+def _leaf_matches(values: tuple) -> tuple[str, ...]:
+    """Rule results depend only on the six context names, not on rows/fields."""
+    record = _RuleRecord(values)
     return tuple(
-        {
-            "supplysector": key[0],
-            "subsector": key[1],
-            "technology": key[2],
-            "resource": key[3],
-            "subresource": key[4],
-            "sector": key[5],
-            "fields": frozenset(entry["fields"]),
-            "rows": entry["rows"],
-        }
-        for key, entry in records.items()
+        f"{group_id}/{leaf_id}"
+        for group_id, _, children in TREE
+        for leaf_id, _, rule in children
+        if rule(record)
     )
+
+
+def _build_metrics(records: tuple[dict, ...]) -> dict[str, dict]:
+    aggregated: dict[str, dict] = {}
+    for entry in records:
+        # Delete markers and other empty context nodes carry no data.
+        rows = entry["rows"]
+        if rows <= 0:
+            continue
+        key = (
+            entry["supplysector"],
+            entry["subsector"],
+            entry["technology"],
+            entry["resource"],
+            entry["subresource"],
+            entry["sector"],
+        )
+        for node_id in _leaf_matches(key):
+            target = aggregated.get(node_id)
+            if target is None:
+                target = aggregated[node_id] = {
+                    "supplysectors": set(),
+                    "subsectors": set(),
+                    "fields": set(),
+                    "technologies": set(),
+                    "rows": 0,
+                }
+            if entry["supplysector"]:
+                target["supplysectors"].add(entry["supplysector"])
+            if entry["subsector"]:
+                target["subsectors"].add(entry["subsector"])
+            if entry["technology"]:
+                target["technologies"].add(
+                    (
+                        entry["supplysector"],
+                        entry["subsector"],
+                        entry["resource"],
+                        entry["subresource"],
+                        entry["technology"],
+                    )
+                )
+            target["fields"].update(entry["fields"])
+            target["rows"] += rows
+    return {
+        node_id: {
+            "supplysectors": tuple(sorted(target["supplysectors"])),
+            "subsectors": tuple(sorted(target["subsectors"])),
+            "fields": frozenset(target["fields"]),
+            "technologies": tuple(sorted(target["technologies"], key=repr)),
+            "rows": target["rows"],
+        }
+        for node_id, target in aggregated.items()
+    }
+
+
+@lru_cache(maxsize=32)
+def _scan(path_text: str, size: int, stamp: int) -> tuple[dict, ...]:
+    return sector_summary.contexts(Path(path_text))
 
 
 @lru_cache(maxsize=1024)
 def _file_metrics(path_text: str, size: int, stamp: int) -> dict:
-    """Per-leaf metrics for one file version, reused across tree requests."""
-    try:
-        if not _may_contain_sector(path_text, size, stamp):
-            return {}
-        records = _scan(path_text, size, stamp)
-    except (etree.XMLSyntaxError, OSError, ValueError):
-        return {}
-    result: dict[str, dict] = {}
-    for group_id, _, children in TREE:
-        for leaf_id, _, rule in children:
-            supplysectors: set[str] = set()
-            subsectors: set[str] = set()
-            fields: set[str] = set()
-            technologies: set[tuple] = set()
-            rows = 0
-            matched = False
-            for entry in records:
-                # Delete markers and other empty context nodes carry no data.
-                if entry["rows"] <= 0 or not rule(entry):
-                    continue
-                matched = True
-                if entry["supplysector"]:
-                    supplysectors.add(entry["supplysector"])
-                if entry["subsector"]:
-                    subsectors.add(entry["subsector"])
-                if entry["technology"]:
-                    technologies.add(
-                        (
-                            entry["supplysector"],
-                            entry["subsector"],
-                            entry["resource"],
-                            entry["subresource"],
-                            entry["technology"],
-                        )
-                    )
-                fields.update(entry["fields"])
-                rows += entry["rows"]
-            if matched:
-                result[f"{group_id}/{leaf_id}"] = {
-                    "supplysectors": tuple(sorted(supplysectors)),
-                    "subsectors": tuple(sorted(subsectors)),
-                    "fields": frozenset(fields),
-                    "technologies": tuple(sorted(technologies, key=repr)),
-                    "rows": rows,
-                }
-    return result
+    """Per-leaf metrics for one file version, reused across tree requests.
+
+    A disk hit never parses the XML and never touches the parameter row index.
+    Failures propagate, so lru_cache does not remember them; the next request
+    retries the file.
+    """
+    return sector_summary.metrics(
+        Path(path_text),
+        RULES_VERSION,
+        lambda: _scan(path_text, size, stamp),
+        _build_metrics,
+        expected_version=(size, stamp),
+    )
+
+
+class _TreeFlight:
+    """One in-progress tree build that simultaneous requests can share."""
+
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: list[dict] | None = None
+        self.error: BaseException | None = None
+
+
+_TREE_LOCK = threading.Lock()
+_TREE_FLIGHTS: dict[tuple, _TreeFlight] = {}
+
+
+def _sources_key(paths) -> tuple:
+    snapshot = []
+    for key, path in paths.items():
+        try:
+            stat = path.stat()
+            snapshot.append(
+                (key, str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+            )
+        except OSError:
+            snapshot.append((key, str(path.resolve()), None, None))
+    return (RULES_VERSION, tuple(snapshot))
 
 
 def _empty_metrics() -> dict:
@@ -645,16 +818,58 @@ def _empty_metrics() -> dict:
 
 
 def sectors(pid: str) -> list[dict]:
-    paths = parameter_editor.sources(pid)
+    # Parameter overrides change values only, never sector structure; reading
+    # the effective materialized copy would build a separate per-profile index
+    # for every edit. Component overlays are still resolved by ``sources``.
+    paths = parameter_editor.sources(pid, materialize=False)
+    key = _sources_key(paths)
+    # Cold concurrent requests must do one aggregation, not one per request.
+    # The leader builds; waiters block on its event and share the result.  A
+    # failed flight is forgotten, so the next request retries from scratch.
+    with _TREE_LOCK:
+        flight = _TREE_FLIGHTS.get(key)
+        leader = flight is None
+        if leader:
+            flight = _TREE_FLIGHTS[key] = _TreeFlight()
+    if not leader:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        assert flight.result is not None
+        return flight.result
+    try:
+        flight.result = _build_tree(paths)
+        return flight.result
+    except BaseException as error:
+        flight.error = error
+        raise
+    finally:
+        with _TREE_LOCK:
+            del _TREE_FLIGHTS[key]
+            flight.event.set()
+
+
+def _snapshot_metrics(item):
+    _, path_text, size, stamp = item
+    if size is None:
+        return {}
+    try:
+        return _file_metrics(path_text, size, stamp)
+    except (OSError, etree.XMLSyntaxError, ValueError):
+        # An invalid component is retried on the next request.
+        return {}
+
+
+def _build_tree(paths) -> list[dict]:
     aggregated: dict[str, dict] = {}
-    for key, path in paths.items():
-        if not path.is_file():
-            continue
-        try:
-            stat = path.stat()
-            per_leaf = _file_metrics(str(path), stat.st_size, stat.st_mtime_ns)
-        except OSError:
-            continue
+    _, snapshot = _sources_key(paths)
+    # Start the most expensive reads first and collect in deterministic order.
+    jobs = {
+        item[0]: sector_summary.SUMMARY_POOL.submit(_snapshot_metrics, item)
+        for item in sorted(snapshot, key=lambda item: item[2] or 0, reverse=True)
+    }
+    for key in paths:
+        per_leaf = jobs[key].result()
         for node_id, metrics in per_leaf.items():
             entry = aggregated.setdefault(
                 node_id,
