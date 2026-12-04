@@ -14,10 +14,8 @@ import {
   formatNumberInput,
   isChanged,
   nodeFields,
-  nodeFilters,
   nodeSources,
   normalizeNodes,
-  subSectorText,
   type ParamRow,
   type SectorNode,
 } from './sectors/types'
@@ -237,8 +235,9 @@ export default function Sectors({ pid }: { pid: string }) {
   const sourcesKey = activeSources.join('|')
 
   /* ---------- 参数行 ---------- */
-  const filters = useMemo(() => nodeFilters(node), [node])
-  const filtersKey = `${filters.supplysector || ''}/${filters.subsector || ''}/${filters.subsectors.join(',')}`
+  // 部门树可用时只按节点 id 筛行：后端用 /sectors 计数的同一套归类，行和 total 都与节点一致，
+  // 前端不再按供给部门 / 子部门二次过滤（多值节点以前只能拿每个文件的前几行再筛，常常整页为空）
+  const nodeId = treeState === 'ready' && node ? node.id : ''
 
   useEffect(() => {
     if (!pid || !activeSources.length) {
@@ -255,9 +254,7 @@ export default function Sectors({ pid }: { pid: string }) {
     const query = [year, search.trim()].filter(Boolean).join(' ')
     const exact: Record<string, string> = {}
     if (region) exact.region = region
-    if (filters.supplysector) exact.supplysector = filters.supplysector
-    if (filters.subsector) exact.subsector = filters.subsector
-    const subsectors = filters.subsectors
+    if (nodeId) exact.node = nodeId
 
     Promise.all(
       activeSources.map(async (source) => {
@@ -295,11 +292,9 @@ export default function Sectors({ pid }: { pid: string }) {
           setError(failed.err)
           return
         }
+        // 年份是按文字搜的（后端没有年份精确筛选），这里只把文字碰巧含这个数的其他年份去掉
         const merged = interleave(parts.map((part) => part.list)).filter(
-          (row) =>
-            (!region || !row.region || String(row.region).toUpperCase() === region) &&
-            (!subsectors.length || !subSectorText(row) || subsectors.includes(subSectorText(row))) &&
-            (!year || row.year == null || String(row.year) === year),
+          (row) => !year || row.year == null || String(row.year) === year,
         )
         setRows(merged)
         setMore(parts.some((part) => part.more))
@@ -325,7 +320,7 @@ export default function Sectors({ pid }: { pid: string }) {
       live = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pid, sourcesKey, fieldParam, filtersKey, region, year, search, page, version])
+  }, [pid, sourcesKey, fieldParam, nodeId, region, year, search, page, version])
 
   useEffect(() => {
     if (!loading) {

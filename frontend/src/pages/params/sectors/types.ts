@@ -170,21 +170,3 @@ export function nodeSources(node: SectorNode | null): string[] {
   ;(node.children || []).forEach((child) => nodeSources(child).forEach((s) => list.includes(s) || list.push(s)))
   return list
 }
-
-/** 节点（含子孙）的精确过滤维度：只取恰好一个值的那些，多值的在前端过滤 */
-export function nodeFilters(node: SectorNode | null): { supplysector?: string; subsector?: string; subsectors: string[] } {
-  if (!node) return { subsectors: [] }
-  const supplies = new Set<string>()
-  const subs = new Set<string>()
-  const walk = (n: SectorNode) => {
-    ;(n.supplysectors || []).forEach((v) => supplies.add(v))
-    ;(n.subsectors || []).forEach((v) => subs.add(v))
-    ;(n.children || []).forEach(walk)
-  }
-  walk(node)
-  return {
-    supplysector: supplies.size === 1 ? Array.from(supplies)[0] : undefined,
-    subsector: subs.size === 1 ? Array.from(subs)[0] : undefined,
-    subsectors: Array.from(subs),
-  }
-}
