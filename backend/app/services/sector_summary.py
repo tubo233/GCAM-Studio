@@ -31,18 +31,12 @@ from lxml import etree
 from ..config import PATHS
 from . import parameter_editor, parameter_index
 
-# v4 assigns renewable subresource rows using their parent resource context.
-METRICS_VERSION = "b4-sector-metrics-v4"
+# v5 also routes XML with NUL bytes (e.g. UTF-16 without a BOM) to libxml2.
+METRICS_VERSION = "b4-sector-metrics-v5"
 CACHE_DIRNAME = "sector-summary"
 
-_CONTEXT_KEYS = (
-    "supplysector",
-    "subsector",
-    "technology",
-    "resource",
-    "subresource",
-    "sector",
-)
+_CONTEXT_KEYS = parameter_editor.SECTOR_CONTEXT_KEYS
+_CONTEXT_POSITIONS = {name: index for index, name in enumerate(_CONTEXT_KEYS)}
 _EMPTY_CONTEXT = (None,) * len(_CONTEXT_KEYS)
 _FIELD_BITS = {
     name: 1 << index for index, name in enumerate(parameter_editor.PARAMETER_FIELDS)
@@ -181,7 +175,7 @@ def _named_context(parent: tuple, tag: str, name: str | None) -> tuple:
         return parent
     values = list(parent)
     for key in keys:
-        values[_CONTEXT_KEYS.index(key)] = name
+        values[_CONTEXT_POSITIONS[key]] = name
     return tuple(values)
 
 
@@ -202,12 +196,7 @@ def _record(agg: dict[tuple, list], context: tuple, tag: str) -> None:
 def _records(agg: dict[tuple, list]) -> tuple[dict, ...]:
     return tuple(
         {
-            "supplysector": context[0],
-            "subsector": context[1],
-            "technology": context[2],
-            "resource": context[3],
-            "subresource": context[4],
-            "sector": context[5],
+            **dict(zip(_CONTEXT_KEYS, context)),
             "fields": frozenset(
                 name for name, bit in _FIELD_BITS.items() if mask & bit
             ),
@@ -468,7 +457,8 @@ def _scan_ascii(source: Path) -> dict[tuple, list]:
             # Outside comments, CDATA, PI and entities, every literal '<'
             # begins markup. An extra literal '>' signals attribute or text
             # that the simple tag boundaries below cannot safely delimit.
-            if not data.isascii() or b"&" in data or data.count(b"<") != data.count(b">"):
+            if (not data.isascii() or b"\0" in data or b"&" in data
+                    or data.count(b"<") != data.count(b">")):
                 raise _NeedsNativeXML
             parser.Parse(data, False)
             cursor = 0
