@@ -785,7 +785,7 @@ MODEL_ALIAS = Path(os.environ.get("GCAM_STUDIO_MODEL_ALIAS", "R:/"))
 def _needs_alias() -> bool:
     """Only Chinese/non-ASCII roots need the SUBST alias.
 
-    On an ASCII root (for example D:\GCAM_CHINA\GCAM_TOOL) using the real path
+    On an ASCII root (for example D:\\GCAM_CHINA\\GCAM_TOOL) using the real path
     avoids application-control policies that do not resolve SUBST drives.
     """
     if os.environ.get("GCAM_STUDIO_FORCE_ALIAS") == "1":
