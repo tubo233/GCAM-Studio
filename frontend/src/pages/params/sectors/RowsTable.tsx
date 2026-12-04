@@ -70,6 +70,7 @@ function ValueInput({
 export default function RowsTable({
   rows,
   loading,
+  loadingTip = '',
   error,
   emptyText,
   selectedId,
@@ -87,6 +88,8 @@ export default function RowsTable({
 }: {
   rows: ParamRow[]
   loading: boolean
+  /** 读得慢时盖在表上的说明（第一次读文件要建索引）；空字符串时只转圈 */
+  loadingTip?: string
   error: string
   emptyText: string
   selectedId: string
@@ -170,7 +173,7 @@ export default function RowsTable({
             className="gs-sct__tbl"
             size="small"
             rowKey="id"
-            loading={loading}
+            loading={loadingTip ? { spinning: loading, tip: loadingTip } : loading}
             dataSource={rows}
             columns={columns as any}
             pagination={false}

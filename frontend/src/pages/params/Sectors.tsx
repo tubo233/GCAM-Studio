@@ -123,6 +123,8 @@ export default function Sectors({ pid }: { pid: string }) {
   const [total, setTotal] = useState<number | null>(null)
   const [years, setYears] = useState<string[]>([])
   const [loading, setLoading] = useState(false)
+  // 读参数超过 3 秒多半是这些文件第一次读、正在建立索引（实测每份 15–30 秒，几份同时读最慢约 3 分钟）
+  const [slowLoad, setSlowLoad] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [selection, setSelection] = useState<React.Key[]>([])
@@ -325,6 +327,15 @@ export default function Sectors({ pid }: { pid: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pid, sourcesKey, fieldParam, filtersKey, region, year, search, page, version])
 
+  useEffect(() => {
+    if (!loading) {
+      setSlowLoad(false)
+      return
+    }
+    const timer = window.setTimeout(() => setSlowLoad(true), 3000)
+    return () => window.clearTimeout(timer)
+  }, [loading])
+
   /* ---------- 保存 ---------- */
   /** 返回是否保存成功：失败时单元格要退回原值，不能留着没存上的数字 */
   const save = async (updates: { row: ParamRow; value: string }[]): Promise<boolean> => {
@@ -428,8 +439,8 @@ export default function Sectors({ pid }: { pid: string }) {
           .filter(Boolean)
           .join(' · ')
       : treeState === 'loading'
-        ? // 部门树只缓存在内存里：每次启动后第一次打开要扫描全部输入文件（实测约 2.5 分钟），之后不到 1 秒
-          '正在读取部门树，启动后第一次打开要扫描全部输入文件，可能需要几分钟'
+        ? // 部门树按文件持久缓存：每个情景第一次打开要建立索引（实测 57–60 秒），之后包括重启后约 1 秒
+          '正在读取部门树：这个情景第一次打开要建立索引，约需 1 分钟，之后 1 秒左右'
         : '部门树没有读到，先按来源文件浏览参数'
 
   const emptyText = !sourceList.length
@@ -586,6 +597,7 @@ export default function Sectors({ pid }: { pid: string }) {
         <RowsTable
           rows={rows}
           loading={loading}
+          loadingTip={slowLoad ? '第一次读取这些文件要先建立索引，可能要半分钟到几分钟；之后会很快' : ''}
           error={error}
           emptyText={emptyText}
           selectedId={chartRow?.id || ''}
