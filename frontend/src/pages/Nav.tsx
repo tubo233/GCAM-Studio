@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import ReactECharts from 'echarts-for-react'
 import * as echarts from 'echarts'
@@ -17,6 +17,8 @@ import { describeWorkflowSteps, useWorkflowStatus } from '../context/WorkflowSta
 import { useCapabilities } from '../context/CapabilitiesContext'
 import { isLocalConsole } from '../localAccess'
 import { describeRunStatus } from '../utils/runStatus'
+import { apiGet } from '../api'
+import { ATLAS_MODULES, type AtlasModule } from '../catalog/modelAtlas'
 import './Nav.css'
 
 /* ============================================================================
@@ -92,6 +94,16 @@ function shortStamp(value?: string | null): string {
   return m ? `${m[2]}-${m[3]} ${m[4]}:${m[5]}` : s.slice(0, 5) || '—'
 }
 
+/** `/api/model/overview` 的返回结构（只取导航舱用到的部分）。 */
+type ModelOverview = {
+  source_data?: {
+    files?: number
+    rows?: number
+    by_module?: { module: string; label?: string; files?: number; rows?: number }[]
+  }
+  modules?: { id: string; files?: number; rows?: number; components?: number; xml?: number }[]
+}
+
 export default function Nav() {
   const nav = useNavigate()
   const { profiles, active } = useProfiles()
@@ -101,16 +113,33 @@ export default function Nav() {
 
   const { refresh, runs, results, health } = status
 
+  // 模型规模概览（与 2.2 模型全景同一个接口）：源数据目录分类 + 12 个模块的规模
+  const [overview, setOverview] = useState<ModelOverview | null>(null)
+
   // 与总览页一样，进页面刷一次；其余数据由 WorkflowStatusContext 统一维护
   useEffect(() => {
     refresh()
   }, [refresh])
 
-  const steps = useMemo(() => describeWorkflowSteps(status), [status])
+  useEffect(() => {
+    let alive = true
+    apiGet<ModelOverview>('/api/model/overview', { profile_id: active?.id || undefined })
+      .then((data) => {
+        if (alive) setOverview(data && typeof data === 'object' ? data : null)
+      })
+      .catch(() => {
+        // 接口不可用时用静态兜底清单，不影响导航舱其余内容
+      })
+    return () => {
+      alive = false
+    }
+  }, [active?.id])
+
+  const steps = useMemo(() => describeWorkflowSteps(status), status ? [status] : [status])
   const doneCount = steps.filter((s) => s.done).length
   const progress = Math.round((doneCount / Math.max(1, steps.length)) * 100)
 
-  /* ===================== 左列：情景库 / 结果用途 / 运行耗时 ===================== */
+  /* ===================== 左列：情景库 / 数据导入种类 / 功能模块 ===================== */
 
   const libraryDonut = useMemo(() => {
     const data = [
@@ -153,116 +182,124 @@ export default function Nav() {
     }
   }, [profiles.length, runs.length, results.length])
 
-  // 结果用途分布：按全局结果列表统计（与右侧「结果数据规模」同口径）。
-  // `status.resultCounts` 只统计当前情景，这里要展示全量，所以自己算一遍。
+  // 数据导入的种类：与 2.2「模型全景」的源数据覆盖同口径（gcamdata 数据目录）。
+  // 优先用后端 `/api/model/overview` 的 source_data.by_module，取不到时退回静态目录清单。
   const usageSplit = useMemo(() => {
-    const runById = new Map(runs.map((r) => [r.run_id, r]))
-    let conclusive = 0
-    let diagnostic = 0
-    for (const item of results) {
-      const run = runById.get(String(item?.run_id || ''))
-      if (!run) {
-        // 找不到对应运行记录时按「可用于结论」计，避免全部落进诊断
-        conclusive += 1
-        continue
-      }
-      const view = describeRunStatus(run)
-      if (view.diagnostic) diagnostic += 1
-      else conclusive += 1
+    const byModule = overview?.source_data?.by_module || []
+    if (byModule.length) {
+      const rows = byModule
+        .map((item) => ({
+          id: item.module,
+          name: item.label || item.module,
+          value: Number(item.files || 0),
+          rows: Number(item.rows || 0),
+        }))
+        .filter((item) => item.value > 0)
+        .sort((a, b) => b.value - a.value)
+      return { rows, total: rows.reduce((s, d) => s + d.value, 0) }
     }
-    return { conclusive, diagnostic, total: conclusive + diagnostic }
-  }, [runs, results])
+    // 兜底：静态目录清单（与 2.2 的 CATALOG_DIRECTORIES 同样的 7 类）
+    const fallback = [
+      { id: 'gcam-china', name: '中国省级', files: 157, rows: 1_522_618 },
+      { id: 'energy', name: '能源供应与转换', files: 435, rows: 863_368 },
+      { id: 'aglu', name: '农业与土地利用', files: 98, rows: 16_558_820 },
+      { id: 'water', name: '水资源', files: 67, rows: 44_435 },
+      { id: 'emissions', name: '排放', files: 128, rows: 1_614_369 },
+      { id: 'socioeconomics', name: '社会经济', files: 32, rows: 596_742 },
+      { id: 'common', name: '通用映射', files: 3, rows: 480 },
+    ]
+    return {
+      rows: fallback.map((f) => ({ id: f.id, name: f.name, value: f.files, rows: f.rows })),
+      total: fallback.reduce((s, d) => s + d.files, 0),
+    }
+  }, [overview])
 
+  // 用横向条形图而不是环形图：7 个分类名较长，横向排列比图例更好读
   const usageDonut = useMemo(() => {
-    const data = [
-      { name: '可用于结论', value: usageSplit.conclusive },
-      { name: '仅供诊断', value: usageSplit.diagnostic },
-    ].filter((d) => d.value > 0)
-    const total = usageSplit.total
+    const colors = [C.cyan, C.ok, C.warn, '#C284E0', '#F472B6', '#5EEAD4', '#FDBA74']
+    // 从大到小排，横轴自下而上
+    const rows = [...usageSplit.rows].reverse()
     return {
-      tooltip: { trigger: 'item' },
-      legend: {
-        bottom: 0,
-        itemWidth: 9,
-        itemHeight: 9,
-        itemGap: 12,
-        textStyle: { color: C.dim, fontSize: 11 },
-      },
-      series: [
-        {
-          type: 'pie',
-          radius: ['52%', '76%'],
-          center: ['50%', '42%'],
-          label: {
-            show: true,
-            position: 'center',
-            formatter: `{a|${total}}\n{b|份结果}`,
-            rich: {
-              a: { color: C.text, fontSize: 21, fontWeight: 700, lineHeight: 27 },
-              b: { color: C.faint, fontSize: 10.5 },
-            },
-          },
-          emphasis: { label: { show: true } },
-          data: data.map((d, i) => ({
-            ...d,
-            itemStyle: { color: [C.ok, C.warn][i % 2] },
-          })),
-        },
-      ],
-    }
-  }, [usageSplit.conclusive, usageSplit.diagnostic, usageSplit.total])
-
-  const runCostBar = useMemo(() => {
-    const recent = [...runs]
-      .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')))
-      .slice(-5)
-    // 标签用「日期 + 情景名首词」；太长时截断，避免旋转后溢出面板
-    const labels = recent.map((r) => {
-      const day = shortStamp(r.created_at).split(' ')[0]
-      const scene = r.scenario_name || String(r.run_id).slice(-6)
-      return `${day} ${scene}`.length > 13 ? `${day} ${scene.slice(0, 8)}…` : `${day} ${scene}`
-    })
-    const values = recent.map((r) => Number(r.elapsed_sec || 0) / 60)
-    const colors = recent.map((r) => {
-      const view = describeRunStatus(r)
-      return toneColor(view.run.tone === 'plain' ? (r.status === 'success' ? 'ok' : 'muted') : view.run.tone)
-    })
-    return {
-      grid: { left: 34, right: 10, top: 16, bottom: 46 },
+      grid: { left: 86, right: 42, top: 10, bottom: 18 },
       tooltip: {
         trigger: 'axis',
-        valueFormatter: (v: number) => `${Number(v).toFixed(1)} 分钟`,
+        axisPointer: { type: 'shadow' },
+        formatter: (ps: any) => {
+          const hit = rows[ps[0]?.dataIndex ?? 0]
+          if (!hit) return ''
+          return `${hit.name}<br/>${hit.value} 张源数据表<br/>${(hit.rows / 10000).toFixed(1)} 万行`
+        },
       },
       xAxis: {
-        type: 'category',
-        data: labels,
-        axisLabel: {
-          color: C.dim,
-          fontSize: 9.5,
-          interval: 0,
-          rotate: 34,
-          hideOverlap: true,
-          formatter: (v: string) => (v.length > 12 ? `${v.slice(0, 12)}…` : v),
-        },
-        axisTick: { show: false },
-        axisLine: { lineStyle: { color: C.grid } },
+        type: 'value',
+        name: '张',
+        nameTextStyle: { color: C.faint, fontSize: 9.5 },
+        axisLabel: { color: C.dim, fontSize: 9.5 },
+        splitLine: { lineStyle: { color: C.grid } },
       },
       yAxis: {
-        type: 'value',
-        name: '分钟',
-        nameTextStyle: { color: C.faint, fontSize: 10, padding: [0, 0, 0, -10] },
-        axisLabel: { color: C.dim, fontSize: 10 },
-        splitLine: { lineStyle: { color: C.grid } },
+        type: 'category',
+        data: rows.map((d) => d.name),
+        axisLabel: { color: C.dim, fontSize: 10, width: 80, overflow: 'truncate' },
+        axisTick: { show: false },
+        axisLine: { lineStyle: { color: C.grid } },
       },
       series: [
         {
           type: 'bar',
-          barWidth: '46%',
-          data: values.map((v, i) => ({ value: v, itemStyle: { color: colors[i], borderRadius: [3, 3, 0, 0] } })),
+          barWidth: '52%',
+          itemStyle: { borderRadius: [0, 3, 3, 0] },
+          label: {
+            show: true,
+            position: 'right',
+            color: C.text,
+            fontSize: 10,
+            formatter: (p: any) => `${p.value}`,
+          },
+          data: rows.map((d, i) => ({ value: d.value, itemStyle: { color: colors[i % colors.length] } })),
         },
       ],
     }
-  }, [runs])
+  }, [usageSplit])
+
+  /* ===================== 12 个功能模块快捷链接（对应 2.2 模型全景） ===================== */
+
+  /** 2.2 里每个功能模块的规模数字；接口没给就留空，链接照样能用。 */
+  const moduleScale = useMemo(() => {
+    const map = new Map<string, { files: number; rows: number }>()
+    for (const m of overview?.modules || []) {
+      map.set(m.id, { files: Number(m.files || 0), rows: Number(m.rows || 0) })
+    }
+    return map
+  }, [overview])
+
+  /** 12 个功能模块：点击直接进 2.2「模型全景」里该模块的详情面板。 */
+  const moduleLinks = useMemo(
+    () =>
+      ATLAS_MODULES.map((mod: AtlasModule, index: number) => {
+        const scale = moduleScale.get(mod.id)
+        // 气候、政策与市场不来自 gcamdata 源数据表，这时给分辨率而不是 0
+        // 行数不足 1 万时写「<1 万行」，不要四舍五入成 0
+        const rowsText =
+          scale && scale.rows > 0
+            ? scale.rows < 10000
+              ? '<1 万行'
+              : `${Math.round(scale.rows / 10000)} 万行`
+            : ''
+        const hint =
+          scale && scale.files > 0 ? `${scale.files} 表 · ${rowsText}` : mod.resolution
+        return {
+          id: mod.id,
+          name: mod.name,
+          resolution: mod.resolution,
+          desc: mod.desc,
+          index: index + 1,
+          hint,
+          to: `/parameters?view=atlas&module=${mod.id}`,
+        }
+      }),
+    [moduleScale],
+  )
 
   /* ===================== 右列：结果规模 / 运行状态演化 ===================== */
 
@@ -413,8 +450,8 @@ export default function Nav() {
         </div>
 
         <div className="gs-nav__brand">
-          <span className="gs-nav__brand-title">情景与数据工作台</span>
-          <span className="gs-nav__brand-sub">SCENARIO &amp; DATA WORKBENCH</span>
+          <span className="gs-nav__brand-title">非线性社会经济政策减污降碳智能平台导航舱</span>
+          <span className="gs-nav__brand-sub">GCAM-CHINA-SCROR</span>
         </div>
 
         <div className="gs-nav__top-right">
@@ -451,25 +488,53 @@ export default function Nav() {
           </section>
 
           <section className="gs-nav__panel">
-            <h2 className="gs-nav__panel-title">结果用途分布</h2>
+            <h2 className="gs-nav__panel-title">
+              数据导入的种类
+              <span className="gs-nav__panel-side">{usageSplit.total} 张源数据表</span>
+            </h2>
             <div className="gs-nav__chart">
               {usageSplit.total > 0 ? (
                 <ReactECharts option={usageDonut} notMerge opts={{ renderer: 'canvas' }} style={{ height: '100%', width: '100%' }} />
               ) : (
-                <div className="gs-nav__empty">还没有可查询的结果，先完成一次运行</div>
+                <div className="gs-nav__empty">还没有读到源数据目录（检查模型数据目录是否就绪）</div>
               )}
             </div>
+            {/* canvas 里的文字读不出来，这里补一份给读屏软件与检索用的纯文本摘要 */}
+            <p className="gs-nav__sr-only">
+              数据导入的种类共 {usageSplit.total} 张源数据表：
+              {usageSplit.rows.map((d) => `${d.name} ${d.value} 张`).join('；')}
+            </p>
           </section>
 
-          <section className="gs-nav__panel">
-            <h2 className="gs-nav__panel-title">最近运行耗时</h2>
-            <div className="gs-nav__chart">
-              {runs.length > 0 ? (
-                <ReactECharts option={runCostBar} notMerge opts={{ renderer: 'canvas' }} style={{ height: '100%', width: '100%' }} />
-              ) : (
-                <div className="gs-nav__empty">还没有运行记录</div>
-              )}
-            </div>
+          {/* ---------- 12 个功能模块快捷链接（跳到 2.2 模型全景的对应模块） ---------- */}
+          <section className="gs-nav__panel gs-nav__panel--modules">
+            <h2 className="gs-nav__panel-title">
+              12 个功能模块
+              <span className="gs-nav__panel-side">点击进入 2.2 模型全景</span>
+            </h2>
+            <ul className="gs-nav__modules">
+              {moduleLinks.map((m) => (
+                <li key={m.id}>
+                  <button
+                    type="button"
+                    className="gs-nav__module"
+                    onClick={() => nav(m.to)}
+                    title={`${m.desc}｜${m.hint}`}
+                  >
+                    <span className="gs-nav__module-num gs-num" aria-hidden="true">
+                      {m.index}
+                    </span>
+                    <span className="gs-nav__module-body">
+                      <span className="gs-nav__module-name">{m.name}</span>
+                      <span className="gs-nav__module-hint">{m.hint}</span>
+                    </span>
+                    <span className="gs-nav__module-arrow" aria-hidden="true">
+                      →
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
           </section>
         </div>
 
