@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react'
 import { Button, Input, Popover } from 'antd'
 import {
+  AppstoreOutlined,
   CheckOutlined,
   DashboardOutlined,
   FolderOpenOutlined,
@@ -44,10 +45,11 @@ export default function Sidebar() {
   const onPath = (prefixes: string[]) =>
     prefixes.some((p) => pathname === p || pathname.startsWith(`${p}/`))
 
-  const overviewActive = pathname === '/'
+  const overviewActive = onPath(['/overview'])
   const libraryActive = onPath(['/profiles'])
   const agentActive = onPath(['/agent'])
   const settingsActive = onPath(['/settings'])
+  const navActive = onPath(['/nav'])
 
   const filteredProfiles = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -188,9 +190,20 @@ export default function Sidebar() {
       <div className="gs-side__group">
         <button
           type="button"
+          className={`gs-side__item${navActive ? ' gs-side__item--active' : ''}`}
+          aria-current={navActive ? 'page' : undefined}
+          onClick={() => nav('/nav')}
+        >
+          <span className="gs-side__item-icon" aria-hidden="true">
+            <AppstoreOutlined />
+          </span>
+          <span>导航大厅</span>
+        </button>
+        <button
+          type="button"
           className={`gs-side__item${overviewActive ? ' gs-side__item--active' : ''}`}
           aria-current={overviewActive ? 'page' : undefined}
-          onClick={() => nav('/')}
+          onClick={() => nav('/overview')}
         >
           <span className="gs-side__item-icon" aria-hidden="true">
             <DashboardOutlined />

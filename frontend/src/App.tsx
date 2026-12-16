@@ -5,6 +5,7 @@ import { CapabilitiesProvider, useCapabilities } from './context/CapabilitiesCon
 import { ProfileProvider } from './context/ProfileContext'
 import { WorkflowStatusProvider } from './context/WorkflowStatusContext'
 import Dashboard from './pages/Dashboard'
+import Nav from './pages/Nav'
 import Profiles from './pages/Profiles'
 import ParameterHub from './pages/ParameterHub'
 import ConfigEditor from './pages/ConfigEditor'
@@ -38,7 +39,7 @@ function LegacyRedirect({
 function AgentRoute() {
   const { loaded, canUseAgent } = useCapabilities()
   if (!loaded) return null
-  return canUseAgent ? <Agent /> : <Navigate to="/" replace />
+  return canUseAgent ? <Agent /> : <Navigate to="/overview" replace />
 }
 
 export default function App() {
@@ -47,8 +48,12 @@ export default function App() {
       <WorkflowStatusProvider>
         <CapabilitiesProvider>
           <Routes>
+            {/* 导航大厅：全屏独立页，位于工作台总览之前 */}
+            <Route path="/" element={<Nav />} />
+            <Route path="/nav" element={<Nav />} />
+
             <Route element={<AppLayout />}>
-              <Route index element={<Dashboard />} />
+              <Route path="/overview" element={<Dashboard />} />
               <Route path="/profiles" element={<Profiles />} />
               <Route path="/scenario" element={<ConfigEditor />} />
               <Route path="/model-config" element={<ConfigEditor />} />
@@ -56,7 +61,7 @@ export default function App() {
               <Route path="/runs" element={<Runs />} />
               <Route path="/results" element={<Results />} />
               <Route path="/agent" element={<AgentRoute />} />
-              <Route path="/settings" element={isLocalConsole() ? <Settings /> : <Navigate to="/" replace />} />
+              <Route path="/settings" element={isLocalConsole() ? <Settings /> : <Navigate to="/overview" replace />} />
 
               {/* 无损兼容旧路径 */}
               <Route path="/chat" element={<LegacyRedirect target="/agent" />} />
@@ -69,7 +74,7 @@ export default function App() {
               <Route path="/xml" element={<LegacyRedirect target="/parameters" preset={{ tab: 'raw-xml' }} />} />
               <Route path="/compare" element={<LegacyRedirect target="/results" preset={{ tab: 'compare' }} />} />
 
-              <Route path="*" element={<Navigate to="/" replace />} />
+              <Route path="*" element={<Navigate to="/overview" replace />} />
             </Route>
           </Routes>
         </CapabilitiesProvider>

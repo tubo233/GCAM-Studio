@@ -1,0 +1,519 @@
+/* ============================================================================
+ * 导航大厅（/nav）的独立样式。
+ *
+ * 全部类名以 gs-nav__ 前缀限定，不影响其它页面已有的样式。
+ * 配色沿用全局令牌语义，但按深色底重新取值。
+ * ========================================================================== */
+
+.gs-nav {
+  --nav-text: #e4f2ff;
+  --nav-dim: #8cb4d4;
+  --nav-faint: #5d89ad;
+  --nav-cyan: #38bdf8;
+  --nav-cyan-soft: #7dd3fc;
+  --nav-ok: #34d399;
+  --nav-warn: #fbbf24;
+  --nav-err: #f87171;
+  --nav-panel: rgba(9, 30, 52, 0.72);
+  --nav-panel-strong: rgba(7, 24, 43, 0.92);
+  --nav-line: rgba(56, 189, 248, 0.24);
+  --nav-line-strong: rgba(56, 189, 248, 0.55);
+
+  min-height: 100vh;
+  box-sizing: border-box;
+  padding: 14px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  color: var(--nav-text);
+  font-family: var(--gs-font);
+  background:
+    radial-gradient(1100px 620px at 50% -10%, rgba(31, 78, 140, 0.42), transparent 62%),
+    radial-gradient(760px 460px at 88% 108%, rgba(14, 116, 144, 0.28), transparent 60%),
+    linear-gradient(180deg, #061827 0%, #041120 58%, #030d19 100%);
+}
+
+/* ===== 顶栏 ===== */
+
+.gs-nav__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 9px 16px;
+  border: 1px solid var(--nav-line);
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(9, 34, 58, 0.9), rgba(6, 22, 39, 0.72));
+  box-shadow: inset 0 0 26px rgba(56, 189, 248, 0.07);
+}
+
+.gs-nav__top-left,
+.gs-nav__top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.gs-nav__top-right {
+  justify-content: flex-end;
+}
+
+.gs-nav__tab {
+  padding: 4px 11px;
+  border: 1px solid var(--nav-line);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--nav-dim);
+  white-space: nowrap;
+  background: rgba(56, 189, 248, 0.06);
+}
+
+.gs-nav__tab.is-active {
+  color: var(--nav-text);
+  border-color: var(--nav-line-strong);
+  background: rgba(56, 189, 248, 0.16);
+}
+
+.gs-nav__brand {
+  flex: 0 0 auto;
+  text-align: center;
+  padding: 0 12px;
+}
+
+.gs-nav__brand-title {
+  display: block;
+  font-size: 25px;
+  font-weight: 700;
+  letter-spacing: 5px;
+  color: #ffffff;
+  text-shadow: 0 0 18px rgba(56, 189, 248, 0.55);
+}
+
+.gs-nav__brand-sub {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  letter-spacing: 3.4px;
+  color: var(--nav-faint);
+}
+
+.gs-nav__badge {
+  padding: 3px 10px;
+  border: 1px solid var(--nav-line);
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--nav-dim);
+  white-space: nowrap;
+}
+
+.gs-nav__badge.is-ok {
+  color: var(--nav-ok);
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.1);
+}
+
+.gs-nav__live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 11px;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  border-radius: 999px;
+  background: rgba(43, 102, 194, 0.22);
+  color: var(--nav-cyan-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.gs-nav__live:hover {
+  background: rgba(43, 102, 194, 0.34);
+}
+
+.gs-nav__live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--nav-cyan);
+  box-shadow: 0 0 8px var(--nav-cyan);
+  animation: gsNavPulse 1.5s ease-in-out infinite;
+}
+
+.gs-nav__enter {
+  padding: 5px 14px;
+  border: 1px solid var(--nav-line-strong);
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--nav-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.gs-nav__enter:hover {
+  background: rgba(56, 189, 248, 0.3);
+}
+
+/* ===== 主体三栏 ===== */
+
+.gs-nav__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr) 300px;
+  gap: 14px;
+}
+
+.gs-nav__col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.gs-nav__col--center {
+  gap: 12px;
+}
+
+/* ===== 面板 ===== */
+
+.gs-nav__panel {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px 8px;
+  border: 1px solid var(--nav-line);
+  border-radius: 12px;
+  background: var(--nav-panel);
+  box-shadow: inset 0 0 22px rgba(56, 189, 248, 0.06);
+}
+
+/* 四角装饰线 */
+.gs-nav__panel::before,
+.gs-nav__panel::after {
+  content: '';
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  border: 1px solid var(--nav-line-strong);
+  pointer-events: none;
+}
+
+.gs-nav__panel::before {
+  top: -1px;
+  left: -1px;
+  border-right: 0;
+  border-bottom: 0;
+  border-top-left-radius: 12px;
+}
+
+.gs-nav__panel::after {
+  right: -1px;
+  bottom: -1px;
+  border-left: 0;
+  border-top: 0;
+  border-bottom-right-radius: 12px;
+}
+
+.gs-nav__panel--center {
+  flex: 1 1 auto;
+  padding-bottom: 4px;
+}
+
+.gs-nav__panel--plain {
+  flex: 0 0 auto;
+}
+
+.gs-nav__panel-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 1.1px;
+  color: var(--nav-text);
+}
+
+.gs-nav__chart {
+  flex: 1 1 auto;
+  min-height: 150px;
+}
+
+.gs-nav__empty {
+  height: 100%;
+  min-height: 150px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--nav-faint);
+  text-align: center;
+  padding: 0 12px;
+}
+
+/* ===== 中列星图 ===== */
+
+.gs-nav__center-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 2px;
+}
+
+.gs-nav__progress {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.gs-nav__progress-label {
+  font-size: 12px;
+  color: var(--nav-dim);
+  white-space: nowrap;
+}
+
+.gs-nav__progress-track {
+  flex: 1 1 auto;
+  max-width: 320px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  overflow: hidden;
+}
+
+.gs-nav__progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--nav-cyan), var(--nav-cyan-soft));
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.6);
+  transition: width 0.4s ease;
+}
+
+.gs-nav__progress-value {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--nav-cyan-soft);
+}
+
+.gs-nav__hint {
+  font-size: 11.5px;
+  color: var(--nav-faint);
+  white-space: nowrap;
+}
+
+.gs-nav__constellation {
+  width: 100%;
+  height: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: block;
+  align-self: stretch;
+}
+
+.gs-nav__node {
+  cursor: pointer;
+}
+
+.gs-nav__node:hover polygon {
+  fill: rgba(24, 74, 122, 0.92);
+}
+
+.gs-nav__node:focus {
+  outline: none;
+}
+
+.gs-nav__node:focus-visible polygon {
+  stroke: var(--nav-cyan-soft);
+  stroke-width: 2.6;
+}
+
+.gs-nav__node-title {
+  fill: var(--nav-text);
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 1px;
+  font-family: var(--gs-font);
+}
+
+.gs-nav__node-num {
+  font-size: 12px;
+  font-weight: 700;
+  font-family: var(--gs-font);
+}
+
+.gs-nav__node-sub {
+  fill: var(--nav-faint);
+  font-size: 12px;
+  font-family: var(--gs-font);
+}
+
+.gs-nav__node-kicker {
+  fill: var(--nav-faint);
+  font-size: 13px;
+  letter-spacing: 3px;
+  font-family: var(--gs-font);
+}
+
+.gs-nav__node-center {
+  fill: #ffffff;
+  font-size: 27px;
+  font-weight: 700;
+  font-family: var(--gs-font);
+}
+
+.gs-nav__dash {
+  animation: gsNavDash 2.4s linear infinite;
+}
+
+/* ===== 底部工具六边形 ===== */
+
+.gs-nav__hexrow {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+
+.gs-nav__hex {
+  position: relative;
+  width: 118px;
+  height: 50px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  /* 六边形：上下两条水平边 + 四条斜边 */
+  clip-path: polygon(16% 0, 84% 0, 100% 50%, 84% 100%, 16% 100%, 0 50%);
+}
+
+.gs-nav__hex-inner {
+  position: absolute;
+  inset: 1px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  clip-path: polygon(16% 0, 84% 0, 100% 50%, 84% 100%, 16% 100%, 0 50%);
+  background: linear-gradient(180deg, rgba(21, 62, 104, 0.95), rgba(8, 30, 54, 0.95));
+  color: var(--nav-text);
+  transition: background 0.18s ease, color 0.18s ease;
+}
+
+.gs-nav__hex:hover .gs-nav__hex-inner {
+  background: linear-gradient(180deg, rgba(38, 106, 172, 0.98), rgba(15, 52, 90, 0.98));
+}
+
+.gs-nav__hex:focus-visible {
+  outline: 2px solid var(--nav-cyan-soft);
+  outline-offset: 2px;
+}
+
+.gs-nav__hex--accent .gs-nav__hex-inner {
+  background: linear-gradient(180deg, rgba(43, 102, 194, 0.95), rgba(21, 62, 104, 0.95));
+}
+
+.gs-nav__hex-icon {
+  font-size: 15px;
+  color: var(--nav-cyan-soft);
+  line-height: 1;
+}
+
+.gs-nav__hex-label {
+  font-size: 12px;
+  letter-spacing: 0.6px;
+  white-space: nowrap;
+}
+
+/* ===== 右列事实清单 ===== */
+
+.gs-nav__facts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gs-nav__facts li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--nav-dim);
+}
+
+.gs-nav__facts .anticon {
+  color: var(--nav-cyan);
+  font-size: 13px;
+}
+
+.gs-nav__fact-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gs-nav__fact-value {
+  flex: 0 0 auto;
+  color: var(--nav-text);
+  font-weight: 600;
+}
+
+/* ===== 动画 ===== */
+
+@keyframes gsNavDash {
+  to {
+    stroke-dashoffset: -32;
+  }
+}
+
+@keyframes gsNavPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gs-nav__dash,
+  .gs-nav__live-dot {
+    animation: none;
+  }
+}
+
+/* ===== 窄屏 ===== */
+
+@media (max-width: 1180px) {
+  .gs-nav__body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .gs-nav__col {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .gs-nav__col > .gs-nav__panel {
+    flex: 1 1 280px;
+  }
+
+  .gs-nav__col--center {
+    flex-direction: column;
+  }
+}
