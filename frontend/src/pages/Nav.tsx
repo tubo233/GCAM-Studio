@@ -115,6 +115,8 @@ export default function Nav() {
 
   // 模型规模概览（与 2.2 模型全景同一个接口）：源数据目录分类 + 12 个模块的规模
   const [overview, setOverview] = useState<ModelOverview | null>(null)
+  // 接口的读取状态：读取中与读取失败各有提示，绝不拿写死的数字冒充真实数据
+  const [overviewState, setOverviewState] = useState<'loading' | 'ready' | 'error'>('loading')
 
   // 与总览页一样，进页面刷一次；其余数据由 WorkflowStatusContext 统一维护
   useEffect(() => {
@@ -125,10 +127,15 @@ export default function Nav() {
     let alive = true
     apiGet<ModelOverview>('/api/model/overview', { profile_id: active?.id || undefined })
       .then((data) => {
-        if (alive) setOverview(data && typeof data === 'object' ? data : null)
+        if (!alive) return
+        setOverview(data && typeof data === 'object' ? data : null)
+        setOverviewState('ready')
       })
       .catch(() => {
-        // 接口不可用时用静态兜底清单，不影响导航舱其余内容
+        // 接口不可用：只影响「数据导入的种类」与模块规模数字，导航舱其余内容照常
+        if (!alive) return
+        setOverview(null)
+        setOverviewState('error')
       })
     return () => {
       alive = false
@@ -183,35 +190,18 @@ export default function Nav() {
   }, [profiles.length, runs.length, results.length])
 
   // 数据导入的种类：与 2.2「模型全景」的源数据覆盖同口径（gcamdata 数据目录）。
-  // 优先用后端 `/api/model/overview` 的 source_data.by_module，取不到时退回静态目录清单。
+  // 只用后端 `/api/model/overview` 的 source_data.by_module；读取中或读不到时显示提示，不写死数字。
   const usageSplit = useMemo(() => {
-    const byModule = overview?.source_data?.by_module || []
-    if (byModule.length) {
-      const rows = byModule
-        .map((item) => ({
-          id: item.module,
-          name: item.label || item.module,
-          value: Number(item.files || 0),
-          rows: Number(item.rows || 0),
-        }))
-        .filter((item) => item.value > 0)
-        .sort((a, b) => b.value - a.value)
-      return { rows, total: rows.reduce((s, d) => s + d.value, 0) }
-    }
-    // 兜底：静态目录清单（与 2.2 的 CATALOG_DIRECTORIES 同样的 7 类）
-    const fallback = [
-      { id: 'gcam-china', name: '中国省级', files: 157, rows: 1_522_618 },
-      { id: 'energy', name: '能源供应与转换', files: 435, rows: 863_368 },
-      { id: 'aglu', name: '农业与土地利用', files: 98, rows: 16_558_820 },
-      { id: 'water', name: '水资源', files: 67, rows: 44_435 },
-      { id: 'emissions', name: '排放', files: 128, rows: 1_614_369 },
-      { id: 'socioeconomics', name: '社会经济', files: 32, rows: 596_742 },
-      { id: 'common', name: '通用映射', files: 3, rows: 480 },
-    ]
-    return {
-      rows: fallback.map((f) => ({ id: f.id, name: f.name, value: f.files, rows: f.rows })),
-      total: fallback.reduce((s, d) => s + d.files, 0),
-    }
+    const rows = (overview?.source_data?.by_module || [])
+      .map((item) => ({
+        id: item.module,
+        name: item.label || item.module,
+        value: Number(item.files || 0),
+        rows: Number(item.rows || 0),
+      }))
+      .filter((item) => item.value > 0)
+      .sort((a, b) => b.value - a.value)
+    return { rows, total: rows.reduce((s, d) => s + d.value, 0) }
   }, [overview])
 
   // 用横向条形图而不是环形图：7 个分类名较长，横向排列比图例更好读
@@ -490,20 +480,26 @@ export default function Nav() {
           <section className="gs-nav__panel">
             <h2 className="gs-nav__panel-title">
               数据导入的种类
-              <span className="gs-nav__panel-side">{usageSplit.total} 张源数据表</span>
+              {usageSplit.total > 0 && (
+                <span className="gs-nav__panel-side">{usageSplit.total} 张源数据表</span>
+              )}
             </h2>
             <div className="gs-nav__chart">
               {usageSplit.total > 0 ? (
                 <ReactECharts option={usageDonut} notMerge opts={{ renderer: 'canvas' }} style={{ height: '100%', width: '100%' }} />
+              ) : overviewState === 'loading' ? (
+                <div className="gs-nav__empty">正在读取源数据目录…</div>
               ) : (
                 <div className="gs-nav__empty">还没有读到源数据目录（检查模型数据目录是否就绪）</div>
               )}
             </div>
             {/* canvas 里的文字读不出来，这里补一份给读屏软件与检索用的纯文本摘要 */}
-            <p className="gs-nav__sr-only">
-              数据导入的种类共 {usageSplit.total} 张源数据表：
-              {usageSplit.rows.map((d) => `${d.name} ${d.value} 张`).join('；')}
-            </p>
+            {usageSplit.total > 0 && (
+              <p className="gs-nav__sr-only">
+                数据导入的种类共 {usageSplit.total} 张源数据表：
+                {usageSplit.rows.map((d) => `${d.name} ${d.value} 张`).join('；')}
+              </p>
+            )}
           </section>
 
           {/* ---------- 12 个功能模块快捷链接（跳到 2.2 模型全景的对应模块） ---------- */}
