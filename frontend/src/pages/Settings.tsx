@@ -283,7 +283,7 @@ export default function Settings() {
           unsaved={unsaved}
           saving={saving}
           onSave={() => void saveDrafts()}
-          onBack={() => nav('/')}
+          onBack={() => nav('/overview')}
           showSources={showSources}
         />
       </div>
